@@ -75,9 +75,15 @@ class Excerpt(HTMLParser):
 
 
 def fetch_excerpt(url):
+    parts = urlsplit(url)
+    embed_url = url
+    if parts.hostname in {"x.com", "twitter.com", "www.x.com", "www.twitter.com"}:
+        match = re.fullmatch(r"/i/web/status/([0-9]{1,20})/?", parts.path)
+        if match:
+            embed_url = "https://x.com/i/status/" + match[1]
     response = requests.get(
         "https://publish.x.com/oembed",
-        params={"url": url, "omit_script": "true", "dnt": "true"},
+        params={"url": embed_url, "omit_script": "true", "dnt": "true"},
         allow_redirects=False,
         timeout=(5, 10),
     )

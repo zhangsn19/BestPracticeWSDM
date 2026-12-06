@@ -27,6 +27,12 @@ class ReaderSourceTests(TestCase):
         )
 
     @patch("note_writer.reader_sources.requests.get")
+    def test_web_status_link_uses_supported_embed_path(self, get):
+        get.return_value.status_code = 404
+        self.assertIsNone(fetch_excerpt("https://x.com/i/web/status/30"))
+        self.assertEqual(get.call_args.kwargs["params"]["url"], "https://x.com/i/status/30")
+
+    @patch("note_writer.reader_sources.requests.get")
     def test_embedded_paragraph_alone_enters_research(self, get):
         r = get.return_value
         r.status_code = 200

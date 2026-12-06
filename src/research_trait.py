@@ -23,6 +23,11 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS research_trait_cases(
             model TEXT,post TEXT,arm TEXT,prior_hashes TEXT,outcome TEXT,drafted INTEGER DEFAULT 0,
             PRIMARY KEY(model,post));
+        CREATE TABLE IF NOT EXISTS qualification_plan_setup(
+            model TEXT,name TEXT,generation INTEGER,control TEXT,candidate TEXT,eligible INTEGER,excluded INTEGER,
+            PRIMARY KEY(model,name));
+        CREATE TABLE IF NOT EXISTS qualification_plan_inputs(
+            model TEXT,post TEXT,name TEXT,links TEXT,cited INTEGER DEFAULT 0,PRIMARY KEY(model,post));
     """)
 
 
@@ -79,6 +84,7 @@ def freeze(db, model, paths, log):
             """
         SELECT post FROM work WHERE mode=:work AND retry_at IS NULL
         EXCEPT SELECT post FROM submissions WHERE mode='test'
+        EXCEPT SELECT post FROM qualification_plan_inputs WHERE model=:model
         EXCEPT SELECT post FROM pairs WHERE generation=:gen
         EXCEPT SELECT post FROM quality_assignments WHERE mode='test' AND generation=:gen
         EXCEPT SELECT post FROM revision_pilot_inputs WHERE model=:model AND NOT EXISTS
@@ -128,22 +134,23 @@ def freeze(db, model, paths, log):
         )
 
 
-def pending(db, model):
+def pending(db, model, plan=""):
     return {
         p: (arm, json.loads(hashes), due)
         for p, arm, hashes, due in db.execute(
             """
         SELECT c.post,c.arm,c.prior_hashes,w.retry_at FROM research_trait_cases c
         LEFT JOIN work w ON w.post=c.post AND w.mode=?
-        WHERE c.model=? AND (c.outcome IS NULL OR c.outcome='error')
+        LEFT JOIN qualification_plan_inputs i ON i.model=c.model AND i.post=c.post
+        WHERE c.model=? AND coalesce(i.name,'')=? AND (c.outcome IS NULL OR c.outcome='error')
         AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='test' AND s.post=c.post)
     """,
-            ("test/" + model + "/" + PHASE, model),
+            ("test/" + model + "/" + PHASE, model, plan),
         )
     }
 
 
-def select(db, model, posts, reservations, limit):
+def select(db, model, posts, reservations, limit, plan=""):
     now = time.time()
     targets = {}
     for post in posts:
@@ -154,10 +161,16 @@ def select(db, model, posts, reservations, limit):
                 break
     if not targets:
         return None
-    gen, control, candidate = db.execute(
-        "SELECT generation,control,candidate FROM research_trait_setup WHERE model=?",
-        (model,),
-    ).fetchone()
+    if plan:
+        gen, control, candidate = db.execute(
+            "SELECT generation,control,candidate FROM qualification_plan_setup WHERE model=? AND name=?",
+            (model, plan),
+        ).fetchone()
+    else:
+        gen, control, candidate = db.execute(
+            "SELECT generation,control,candidate FROM research_trait_setup WHERE model=?",
+            (model,),
+        ).fetchone()
     return (
         targets,
         "test/" + model + "/" + PHASE,
@@ -165,23 +178,30 @@ def select(db, model, posts, reservations, limit):
     )
 
 
-def results(db, model):
-    setup = db.execute(
-        "SELECT trait,eligible,excluded FROM research_trait_setup WHERE model=?",
-        (model,),
-    ).fetchone()
+def results(db, model, plan=""):
+    if plan:
+        setup = db.execute(
+            "SELECT name,eligible,excluded FROM qualification_plan_setup WHERE model=? AND name=?",
+            (model, plan),
+        ).fetchone()
+    else:
+        setup = db.execute(
+            "SELECT trait,eligible,excluded FROM research_trait_setup WHERE model=?",
+            (model,),
+        ).fetchone()
     if not setup:
         return {}
     groups = {}
-    for arm, outcome, drafted, confirmed, grade in db.execute(
+    for arm, outcome, drafted, confirmed, grade, cited in db.execute(
         """
         SELECT c.arm,c.outcome,c.drafted,s.note_id,
-               CASE WHEN s.receipt_digest IS NULL OR s.receipt_digest=s.draft_digest THEN q.value END
+               CASE WHEN s.receipt_digest IS NULL OR s.receipt_digest=s.draft_digest THEN q.value END, i.cited
         FROM research_trait_cases c
+        LEFT JOIN qualification_plan_inputs i ON i.model=c.model AND i.post=c.post
         LEFT JOIN submissions s ON s.mode='test' AND s.post=c.post AND s.stage='confirmed' AND s.arm=(?||'/'||c.arm)
-        LEFT JOIN official_quality q ON q.post=s.post AND q.mode=s.mode WHERE c.model=?
+        LEFT JOIN official_quality q ON q.post=s.post AND q.mode=s.mode WHERE c.model=? AND coalesce(i.name,'')=?
     """,
-        (PHASE, model),
+        (PHASE + ("/" + plan if plan else ""), model, plan),
     ):
         counts, grades = groups.setdefault(arm, (Counter(), []))
         counts.update(
@@ -192,6 +212,8 @@ def results(db, model):
             x_positive=int(outcome == "positive"),
             unchanged=int(outcome == "PREVIOUSLY SCORED DRAFT"),
         )
+        if plan:
+            counts["verified_drafts_citing_lead"] += int(bool(cited))
         if confirmed:
             grades.append(grade)
     return {

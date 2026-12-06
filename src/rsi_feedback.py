@@ -245,6 +245,25 @@ def operational(directory, mode):
                 feedback["same_source_public_wording"]["blinded_detail"] = public["blinded_detail"]
         except (ValueError, KeyError, TypeError):
             pass
+    source_validation = directory / "public-source-validation.json"
+    if source_validation.is_file():
+        try:
+            public = json.loads(source_validation.read_text())
+            feedback["archived_source_validation"] = {
+                key: public[key]
+                for key in (
+                    "index_as_of",
+                    "population",
+                    "endpoint",
+                    "limits",
+                    "selected_method_from_discovery",
+                    "discovery",
+                    "holdout",
+                    "holdout_for_selected_method",
+                )
+            }
+        except (ValueError, TypeError, KeyError):
+            pass
     citation_benchmark = directory / "public-citation-host-validation.json"
     if citation_benchmark.is_file():
         try:
@@ -387,6 +406,10 @@ def operational(directory, mode):
                                 "speech_model",
                                 "audio_status",
                                 "arm_drafted",
+                                "method",
+                                "indexed_notes",
+                                "eligible_with_leads",
+                                "receipt_recall",
                                 "distinct_donor_posts",
                                 "verified_drafts_citing_a_retrieved_url",
                             )
@@ -516,6 +539,18 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
     ]
     if mode == "test":
         quality = receipts.get("recent_triple_high", {})
+        for name, plan in (
+            receipts.get("qualification_research_plans", {}).get(model, {}).items()
+        ):
+            for arm, counts in plan["arms"].items():
+                grade = counts["official_three_high"]
+                lines.append(
+                    f"Research plan {name} ({arm}) has {counts['attempted']}/{counts['assigned']} "
+                    f"attempts, {counts['drafted']} drafts, {counts['verified_drafts_citing_lead']} "
+                    f"verified drafts citing a retrieved URL, and {grade['successful']}/{grade['resolved']} "
+                    f"three-High results with {grade['pending_or_unknown']} pending."
+                )
+            lines.append("")
         if trial := receipts.get("research_trait_trial", {}).get(model):
             for arm, stats in trial["arms"].items():
                 grade = stats["official_three_high"]

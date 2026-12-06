@@ -21,6 +21,7 @@ import author_context
 import evidence_retry
 import public_corpus
 import quality
+import research_plan
 import research_trait
 import revision_pilot
 import rsi
@@ -228,6 +229,17 @@ def sync(db, log, mode):
         metrics["research_trait_trial"] = {
             m: research_trait.results(db, m) for (m,) in db.execute("SELECT model FROM research_trait_setup")
         }
+        metrics["qualification_research_plans"] = {
+            m: {
+                name: research_trait.results(db, m, name)
+                for (name,) in db.execute(
+                    "SELECT name FROM qualification_plan_setup WHERE model=?", (m,)
+                )
+            }
+            for (m,) in db.execute(
+                "SELECT DISTINCT model FROM qualification_plan_setup"
+            )
+        }
         metrics["historical_post_recovery"] = recovery_results(db)
         metrics["failed_evidence_research"] = evidence_retry.results(db)
         metrics["revision_pilot"] = revision_pilot.results(db)
@@ -418,10 +430,11 @@ def research_score_stratum(post, log, band, prior_hashes):
     return result, None, f"{score_retry.PHASE}/{band}", result
 
 
-def research_assigned_trait(post, log, trial, arm, hashes):
-    policy = trial.challenger if arm == "detail" else trial.incumbent
+def research_assigned_trait(post, log, trial, arm, hashes, plan="", links=()):
+    policy = research_plan.policy_for(trial, arm, links)
     draft = assess(post, log, policy, mode="test", previously_scored_hashes=hashes)
-    return draft, None, research_trait.PHASE + "/" + arm, draft
+    tag = "/".join(part for part in (research_trait.PHASE, plan, arm) if part)
+    return draft, None, tag, draft
 
 
 def pilot_revision(post, log, trait, arm, previous):
@@ -507,6 +520,7 @@ def remember(
     with db:
         if mode == "test":
             if trial.phase == research_trait.PHASE:
+                research_plan.finish(db, trial.model, post_id, decision)
                 db.execute(
                     "UPDATE research_trait_cases SET outcome=?,drafted=max(drafted,?) WHERE model=? AND post=?",
                     (decision.outcome, int(decision.generated), trial.model, post_id),
@@ -573,7 +587,8 @@ def remember(
                 trial.challenger if arm.startswith("challenger") else trial.incumbent
             )
             if trial.phase == research_trait.PHASE:
-                policy = trial.challenger if arm.endswith("/detail") else trial.incumbent
+                links = research_plan.links_for(db, trial.model, post_id)
+                policy = research_plan.policy_for(trial, arm.rsplit("/",1)[-1], links)
             elif trial.phase == revision_pilot.PHASE:
                 policy = TRAITS[trial.incumbent] if arm.endswith("/guided") else ""
             elif trial.phase == author_context.PHASE:
@@ -885,10 +900,20 @@ def batch(db, args):
     research_cases = {}
     recovery = None
     unreserved = posts
-    if mode == "test" and not candidates and getattr(args, "test_trait_replays", None):
-        research_cases = research_trait.pending(db, args.model)
-        recovery = research_trait.select(db, args.model, posts, research_cases, min(args.workers, args.posts))
-        unreserved = [p for p in posts if p.post.post_id not in research_cases]
+    research_name = ""
+    if mode == "test" and not candidates:
+        plans = ([""] if getattr(args, "test_trait_replays", None) else []) + list(
+            getattr(args, "research_plans", ())
+        )
+        for name in plans:
+            cases = research_trait.pending(db, args.model, name)
+            if not recovery:
+                recovery = research_trait.select(
+                    db, args.model, posts, cases, min(args.workers, args.posts), name
+                )
+                if recovery:
+                    research_cases, research_name = cases, name
+            unreserved = [p for p in unreserved if p.post.post_id not in cases]
     other_posts = unreserved
     if retry_pilot and not candidates and not recovery:
         reserved = {p for (p,) in db.execute("SELECT post FROM score_retry_cases WHERE model=?", (args.model,))}
@@ -1017,7 +1042,12 @@ def batch(db, args):
                     assigned_jobs[job] = arm
                 elif trial.phase == research_trait.PHASE:
                     arm, hashes, _ = research_cases[post_id]
-                    job = pool.submit(research_assigned_trait, post, args.log, trial, arm, hashes)
+                    links = (
+                        research_plan.links_for(db, trial.model, post_id)
+                        if research_name
+                        else ()
+                    )
+                    job = pool.submit(research_assigned_trait, post, args.log, trial, arm, hashes,research_name,links)
                 elif trial.phase == score_retry.PHASE:
                     band, hashes = db.execute("SELECT band,prior_hashes FROM score_retry_cases WHERE model=? AND post=?",
                                               (args.model, post_id)).fetchone()
@@ -1131,6 +1161,7 @@ def run(args):
         if args.learn_from_feedback:
             restore_qualification_history(db, args.log)
             evidence_retry.import_logs(db, getattr(args, "evidence_history", []))
+        args.research_plans = []
         if not (args.publish_when_admitted and setting(db, "admitted", False)):
             if paths := getattr(args, "test_revision_pilot", None):
                 args.revision_pilot = revision_pilot.from_replays(
@@ -1142,6 +1173,17 @@ def run(args):
                 except (OSError, ValueError, KeyError) as error:
                     record(args.log, event="research_trait_setup_deferred", error=type(error).__name__)
                     args.test_trait_replays = None
+            for path in getattr(args, "test_research_plan", []):
+                try:
+                    args.research_plans.append(
+                        research_plan.register(db, args.model, path, args.log)
+                    )
+                except (OSError, KeyError, TypeError, ValueError) as error:
+                    record(
+                        args.log,
+                        event="research_plan_setup_deferred",
+                        error=type(error).__name__,
+                    )
             if audit := getattr(args, "test_score_retry", None):
                 args.score_retry = score_retry.load(db, args.model, audit, args.log)
         os.environ["NOTE_MODEL_NAME"] = args.model
@@ -1155,6 +1197,7 @@ def run(args):
             model=args.model,
             live_enabled=args.publish_when_admitted,
             test_author_context=getattr(args, "test_author_context", False),
+            test_research_plans=args.research_plans,
             test_trait_research=bool(getattr(args, "test_trait_replays", None)),
             test_score_retry=getattr(getattr(args, "score_retry", None), "threshold", None),
             test_revision_pilot=getattr(
@@ -1227,6 +1270,7 @@ if __name__ == "__main__":
         help="Trial a verified source record before composition",
     )
     parser.add_argument("--publish-when-admitted", action="store_true")
+    parser.add_argument("--test-research-plan",type=Path,action="append",default=[],help="Run preassigned research comparisons on idle qualification pages")
     parser.add_argument("--test-trait-replays", type=Path, nargs=2, metavar=("DISCOVERY","HOLDOUT"),
                         help="Use a frozen, disjoint cohort to collect official qualification grades for a research instruction.")
     parser.add_argument("--test-score-retry", type=Path, metavar="AUDIT",

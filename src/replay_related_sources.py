@@ -87,8 +87,8 @@ def related_sources(contexts, seeds, eligible):
     return candidates
 
 
-def compare(pid, post, match, base, log, seed):
-    similarity, donor, links = match
+def assess_links(post, links, base, log, seed):
+    pid = post.post.post_id
     guidance = base.instruction + "\n" + GUIDANCE
     hints = {
         "control": guidance,
@@ -103,6 +103,12 @@ def compare(pid, post, match, base, log, seed):
         )
         for arm in arms
     }
+    return drafts
+
+
+def compare(pid, post, match, base, log, seed):
+    similarity, donor, links = match
+    drafts = assess_links(post, links, base, log, seed)
     outcomes = {arm: draft.outcome for arm, draft in drafts.items()}
     # Count only leads cited in drafts that passed independent verification.
     used = {
