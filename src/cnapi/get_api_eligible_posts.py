@@ -27,7 +27,7 @@ def _fetch_posts_eligible_for_notes(
         "/2/notes/search/posts_eligible_for_notes"
         f"?test_mode={'true' if test_mode else 'false'}"
         f"&max_results={max_results}"
-        "&tweet.fields=author_id,created_at,referenced_tweets,media_metadata,note_tweet,note_request_suggestions,suggested_source_links_with_counts"
+        "&tweet.fields=author_id,created_at,public_metrics,referenced_tweets,media_metadata,note_tweet,note_request_suggestions,suggested_source_links_with_counts"
         f"&expansions={expansions}"
         "&media.fields=alt_text,duration_ms,height,media_key,preview_image_url,public_metrics,type,url,width,variants"
     )
@@ -55,6 +55,8 @@ def _parse_individual_post(item: Dict, media_by_key: Dict[str, Dict], users: Dic
     if note_tweet_text:
         text = note_tweet_text
 
+    metrics = item.get("public_metrics")
+    impressions = metrics.get("impression_count") if isinstance(metrics, dict) else None
     post = Post(
         post_id=item["id"],
         author_id=item["author_id"],
@@ -64,6 +66,7 @@ def _parse_individual_post(item: Dict, media_by_key: Dict[str, Dict], users: Dic
             item["created_at"].replace("Z", "+00:00")
         ),
         text=text,
+        impression_count=impressions if type(impressions) is int and impressions >= 0 else None,
         media=media_objs,
     )
     return post

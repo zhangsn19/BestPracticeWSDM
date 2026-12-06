@@ -48,6 +48,11 @@ class AuthorContextTests(TestCase):
         )
         [without_users] = _parse_posts_eligible_response({"data": [raw]})
         self.assertEqual(author_context.labels(without_users), [])
+        self.assertIsNone(without_users.post.impression_count)
+        [with_metrics] = _parse_posts_eligible_response({
+            "data": [dict(raw, public_metrics={"impression_count": 0})]
+        })
+        self.assertEqual(with_metrics.post.impression_count, 0)
 
     @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_eligible_page")

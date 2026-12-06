@@ -103,6 +103,9 @@ def rate(values):
 
 def initialize(db):
     db.executescript("""
+        CREATE TABLE IF NOT EXISTS public_feed_impressions (
+            post TEXT PRIMARY KEY, seen_at REAL NOT NULL, created REAL NOT NULL, impressions INTEGER
+        );
         CREATE TABLE IF NOT EXISTS quality_assignments (
             generation INTEGER, mode TEXT, post TEXT, arm TEXT, outcome TEXT, at REAL, generated INTEGER DEFAULT 0,
             PRIMARY KEY(generation,mode,post)
@@ -234,6 +237,42 @@ def crh_by_post_age_at_writing(db, start, end, now):
             band = "8h_or_more"
         groups.setdefault(band, []).append(value)
     return {band: rate(values) for band, values in groups.items()}
+
+
+def crh_by_initial_impressions(db, start, end, now):
+    """Use only the first pre-research observation and the note's frozen 72h outcome."""
+    rows = db.execute(
+        """SELECT i.impressions,i.seen_at-i.created,q.rating
+           FROM submissions s LEFT JOIN public_feed_impressions i ON i.post=s.post AND i.seen_at<=s.at
+           LEFT JOIN official_quality q ON q.post=s.post AND q.mode='public'
+           WHERE s.mode='public' AND s.stage='confirmed' AND s.at>=? AND s.at<? AND s.at<=?""",
+        (start, end, now - PUBLIC_AGE),
+    )
+    groups = {}
+    for impressions, age, rating in rows:
+        if impressions is None:
+            band = "unknown"
+        elif impressions < 10000:
+            band = "under_10k"
+        elif impressions < 100000:
+            band = "10k_to_under_100k"
+        else:
+            band = "100k_or_more"
+        ratings, ages = groups.setdefault(band, (Counter(), []))
+        ratings[rating or "unknown"] += 1
+        if age is not None and age >= 0:
+            ages.append(age / 3600)
+    report = {}
+    for band, (ratings, ages) in groups.items():
+        observed = ratings.total() - ratings["unknown"]
+        report[band] = {
+            "mature_submissions": ratings.total(),
+            "observed_at_72h": observed,
+            "rating_counts": dict(ratings),
+            "crh_per_observed_rating": ratings["CRH"] / observed if observed else None,
+            "median_post_age_hours_at_observation": round(median(ages), 2) if ages else None,
+        }
+    return report
 
 
 def rating_reasons(notes):

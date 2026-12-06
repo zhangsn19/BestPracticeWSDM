@@ -249,6 +249,10 @@ def sync(db, log, mode):
         )
     if mode == "public":
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
+        metrics["crh_by_initial_impressions"] = {
+            "before_scoring": quality.crh_by_initial_impressions(db, 0, START, time.time()),
+            "scoring_window": quality.crh_by_initial_impressions(db, START, END, time.time()),
+        }
         metrics["crh_by_post_age_at_writing"] = {
             "before_scoring": quality.crh_by_post_age_at_writing(db, 0, START, time.time()),
             "scoring_window": quality.crh_by_post_age_at_writing(db, START, END, time.time()),
@@ -876,6 +880,7 @@ def recovery_batch(db, args, posts, mode):
 
 def batch(db, args):
     mode, posts, cursor = fetch(db, args)
+    feed_at = time.time()
     if mode == "test" and (pilot := getattr(args, "revision_pilot", None)):
         revision_pilot.freeze_inputs(db, pilot, args.model)
     if time.time() >= setting(db, "sync_after_" + mode, 0):
@@ -922,6 +927,13 @@ def batch(db, args):
         ):
             continue
         candidates[post.post.post_id] = post
+    if mode == "public" and candidates:
+        with db:
+            db.executemany(
+                "INSERT OR IGNORE INTO public_feed_impressions(post,seen_at,created,impressions) VALUES(?,?,?,?)",
+                [(p.post.post_id, feed_at, p.post.created_at.timestamp(), p.post.impression_count)
+                 for p in candidates.values()],
+            )
     retry_pilot = getattr(args, "score_retry", None) if mode == "test" else None
     research_cases = {}
     recovery = None

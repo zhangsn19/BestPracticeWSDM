@@ -236,13 +236,27 @@ class CompetitionTests(TestCase):
             note_id = str(((int(at * 1000) - 1288834974657) << 22) + int(post))
             notes.append({"id": note_id, "info": {"post_id": post, "rating_status": status}})
         fetch.return_value = notes
+        self.db.executemany(
+            "INSERT INTO public_feed_impressions VALUES(?,?,?,?)",
+            [(pid, mature - 60, mature - 3660, count) for pid, count in (("1", 0), ("2", 10000), ("4", 100000))]
+            + [("3", now, mature, 42)],  # Later snapshots cannot reconstruct pre-submission exposure.
+        )
         with patch("compete.time.time", return_value=now):
-            groups = compete.sync(self.db, self.log, "public")["crh_by_post_age_at_writing"]
+            report = compete.sync(self.db, self.log, "public")
+        groups = report["crh_by_post_age_at_writing"]
         self.assertEqual(groups["before_scoring"], {})
         self.assertEqual(groups["scoring_window"], {
             "under_1h": quality.rate([1]), "1_to_under_4h": quality.rate([0]),
             "unknown": quality.rate([0]), "4_to_under_8h": quality.rate([None]),
         })
+        bands = report["crh_by_initial_impressions"]["scoring_window"]
+        self.assertEqual({k: v["rating_counts"] for k, v in bands.items()}, {
+            "under_10k": {"CRH": 1}, "10k_to_under_100k": {"NMR": 1},
+            "100k_or_more": {"unknown": 1}, "unknown": {"NMR": 1},
+        })
+        self.assertEqual(bands["under_10k"]["median_post_age_hours_at_observation"], 1.0)
+        self.assertEqual(bands["10k_to_under_100k"]["crh_per_observed_rating"], 0)
+        self.assertIsNone(bands["100k_or_more"]["crh_per_observed_rating"])
 
     @patch("compete.get_notes_written")
     def test_public_yield_deduplicates_drafts_and_keeps_period_and_ratings(self, fetch):
@@ -461,6 +475,9 @@ class CompetitionTests(TestCase):
         self.post.post.created_at = datetime.fromtimestamp(before, UTC)
         newer = self.post.model_copy(deep=True)
         newer.post.post_id = "new"
+        newer.post.impression_count = 1234
+        later_snapshot = newer.model_copy(deep=True)
+        later_snapshot.post.impression_count = 5678
         newest = self.post.model_copy(deep=True)
         newest.post.post_id = "next"
         stale = self.post.model_copy(deep=True)
@@ -481,8 +498,8 @@ class CompetitionTests(TestCase):
             RuntimeError("HTTP 403"),
             [self.post],
             [newer, self.post, stale],
-            [newest, newer],
-            [newest, newer],
+            [newest, later_snapshot],
+            [newest, later_snapshot],
         ]
         with patch("compete.time.time", return_value=before):
             compete.batch(self.db, self.args)
@@ -502,6 +519,8 @@ class CompetitionTests(TestCase):
             [("new", False), ("next", False)],
         )
         self.assertEqual(test_page.call_count, 1)
+        self.assertEqual(dict(reopened.execute("SELECT post,impressions FROM public_feed_impressions")),
+                         {"new": 1234, "next": None})
         self.assertEqual(
             [tuple(row) for row in reopened.execute(
                 "SELECT mode,stage,note_id FROM submissions ORDER BY note_id"
