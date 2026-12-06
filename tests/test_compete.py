@@ -340,6 +340,7 @@ class CompetitionTests(TestCase):
         self.assertIsNone(
             compete.recovery_batch(self.db, self.args, [self.post], "test")
         )
+
         self.db.execute(
             "UPDATE experiments SET phase='quality' WHERE generation=?",
             (new.generation,),
@@ -365,6 +366,90 @@ class CompetitionTests(TestCase):
         self.assertIsNone(
             compete.recovery_batch(self.db, self.args, [self.post], "test")
         )
+
+    def test_unpaired_completed_work_can_be_recovered_without_entering_quality_trial(
+        self,
+    ):
+        self.args.model, self.args.public_corpus, self.args.learn_from_feedback = (
+            "fixture",
+            False,
+            True,
+        )
+        initial = rsi.policy(self.db, "fixture")
+        p = self.post.post.post_id
+        self.db.execute("INSERT INTO work VALUES('test/fixture',?,NULL)", (p,))
+        # Historical logs can contain interleaved experiment modes and a partially written final line.
+        rows = [
+            {
+                "event": "batch",
+                "generation": initial.generation,
+                "phase": "screen",
+                "mode": "test",
+            },
+            {
+                "event": "decision",
+                "post_id": p,
+                "generation": initial.generation,
+                "mode": "test",
+                "outcome": "skipped",
+            },
+            {"event": "started", "model": "fixture"},
+            {
+                "event": "decision",
+                "post_id": "stale",
+                "generation": initial.generation,
+                "mode": "test",
+                "outcome": "skipped",
+            },
+            {
+                "event": "batch",
+                "generation": initial.generation,
+                "phase": "quality",
+                "mode": "public",
+            },
+            {
+                "event": "decision",
+                "post_id": "public",
+                "generation": initial.generation,
+                "mode": "public",
+                "outcome": "skipped",
+            },
+        ]
+        self.log.write_text("\n".join(map(json.dumps, rows)) + "\n{")
+        compete.restore_qualification_history(self.db, self.log)
+        compete.restore_qualification_history(self.db, self.log)
+        self.assertEqual(
+            [r[0] for r in self.db.execute("SELECT post FROM qualification_history")],
+            [p],
+        )
+        self.db.execute("UPDATE experiments SET phase='retained'")
+        current = rsi.policy(self.db, "fixture", propose=lambda *_: "new research")
+        self.db.execute(
+            "UPDATE experiments SET phase='quality' WHERE generation=?",
+            (current.generation,),
+        )
+        targets, key, trial = compete.recovery_batch(
+            self.db, self.args, [self.post], "test"
+        )
+        self.assertEqual(list(targets), [p])
+        note = public_corpus.match(self.post, [self.entry])
+        passed = compete.Draft("positive", note, 0.7, True)
+        compete.remember(
+            self.db, "test", self.post, trial, (passed, None, "incumbent", passed), key
+        )
+        self.db.execute("UPDATE submissions SET stage='confirmed'")
+        self.db.execute("INSERT INTO official_quality VALUES('test',?,1,NULL,0)", (p,))
+        (outcome,) = compete.recovery_results(self.db)
+        self.assertEqual(
+            (outcome["attempted_posts"], outcome["triple_high_posts"]), (1, 1)
+        )
+        self.assertIsNone(
+            compete.recovery_batch(self.db, self.args, [self.post], "test")
+        )
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM quality_assignments").fetchone()[0], 0
+        )
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pairs").fetchone()[0], 0)
 
     @patch("compete.submit_note")
     def test_uncertain_write_reconciles_without_resend(self, submit):

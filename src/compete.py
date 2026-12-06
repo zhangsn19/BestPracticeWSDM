@@ -45,6 +45,10 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS work (
             mode TEXT, post TEXT, retry_at REAL, PRIMARY KEY(mode,post)
         );
+        CREATE TABLE IF NOT EXISTS qualification_history (
+            post TEXT, generation INTEGER, phase TEXT, outcome TEXT NOT NULL,
+            PRIMARY KEY(post,generation,phase)
+        );
         CREATE TABLE IF NOT EXISTS submissions (
             mode TEXT, post TEXT, generation INTEGER, arm TEXT, body TEXT,
             stage TEXT, at REAL, created REAL, note_id TEXT, rating TEXT, retry_at REAL DEFAULT 0,
@@ -66,6 +70,73 @@ def setting(db, key, default=None):
 def save(db, key, value):
     with db:
         db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, json.dumps(value)))
+
+
+def restore_qualification_history(db, log):
+    if not log.is_file() or setting(db, "qualification_history_restored", False):
+        return
+    batch_key = None
+    with db, log.open() as source:
+        for line in source:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            kind = row.get("event")
+            if kind == "started":
+                batch_key = None
+            elif kind == "batch":
+                batch_key = (row.get("mode"), row.get("generation"), row.get("phase"))
+            elif kind == "decision" and batch_key and batch_key[0] == "test":
+                if row.get("mode") != "test" or row.get("generation") != batch_key[1]:
+                    continue
+                if (
+                    row.get("post_id")
+                    and batch_key[1]
+                    and batch_key[2]
+                    and row.get("outcome")
+                ):
+                    db.execute(
+                        "INSERT OR REPLACE INTO qualification_history VALUES(?,?,?,?)",
+                        (row["post_id"], batch_key[1], batch_key[2], row["outcome"]),
+                    )
+        db.execute(
+            "INSERT OR REPLACE INTO state VALUES('qualification_history_restored','true')"
+        )
+
+
+def recovery_results(db):
+    results = []
+    for (
+        generation,
+        attempts,
+        errors,
+        positives,
+        confirmed,
+        resolved,
+        successes,
+    ) in db.execute("""
+        SELECT h.generation,count(*),sum(h.outcome='error'),sum(h.outcome='positive'),count(s.post),
+               count(q.value),coalesce(sum(q.value),0)
+        FROM qualification_history h
+        LEFT JOIN submissions s ON s.post=h.post AND s.generation=h.generation
+            AND s.mode='test' AND s.stage='confirmed' AND h.outcome='positive'
+        LEFT JOIN official_quality q ON s.post=q.post AND q.mode=s.mode
+        WHERE h.phase='recovery' GROUP BY h.generation ORDER BY h.generation DESC LIMIT 4
+    """):
+        results.append(
+            {
+                "generation": generation,
+                "attempted_posts": attempts,
+                "error_posts": errors,
+                "positive_posts": positives,
+                "confirmed_posts": confirmed,
+                "resolved_posts": resolved,
+                "pending": confirmed - resolved,
+                "triple_high_posts": successes,
+            }
+        )
+    return results
 
 
 def http_status(exc):
@@ -111,6 +182,7 @@ def sync(db, log, mode):
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
     if mode == "test":
+        metrics["historical_post_recovery"] = recovery_results(db)
         metrics["admission_window"] = quality.admission_window(notes)
         metrics["recent_triple_high"] = quality.rate(
             [quality.triple_high(n) for n in recent]
@@ -118,8 +190,12 @@ def sync(db, log, mode):
     if mode == "public":
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
         metrics["reader_feedback"] = {
-            "before_scoring": quality.rating_reasons([n for n in notes if receipt_time(n) < START]),
-            "scoring_window": quality.rating_reasons([n for n in notes if START <= receipt_time(n) < END]),
+            "before_scoring": quality.rating_reasons(
+                [n for n in notes if receipt_time(n) < START]
+            ),
+            "scoring_window": quality.rating_reasons(
+                [n for n in notes if START <= receipt_time(n) < END]
+            ),
         }
         metrics["crh_at_72h"] = quality.rate(
             [
@@ -283,6 +359,11 @@ def remember(
     initial, alternate, arm, decision = result
     post_id = post.post.post_id
     with db:
+        if mode == "test":
+            db.execute(
+                "INSERT OR REPLACE INTO qualification_history VALUES(?,?,?,?)",
+                (post_id, trial.generation, trial.phase, decision.outcome),
+            )
         if learn:
             rsi_feedback.remember_examples(db, mode, post, trial, result)
         if assignment:
@@ -513,24 +594,29 @@ def recovery_batch(db, args, posts, mode):
         pid = post.post.post_id
         eligible = db.execute(
             """
-            SELECT 1 FROM pairs p JOIN experiments e USING(generation)
-            JOIN work w ON w.mode=? AND w.post=p.post AND w.retry_at IS NULL
-            WHERE p.model=? AND p.post=? AND p.generation<? AND e.challenger<>? AND e.incumbent<>?
-              AND NOT EXISTS (SELECT 1 FROM submissions WHERE mode='test' AND post=p.post)
-              AND NOT EXISTS (SELECT 1 FROM quality_assignments WHERE generation=? AND mode='test' AND post=p.post)
-              AND NOT EXISTS (SELECT 1 FROM work WHERE mode=? AND post=p.post AND (retry_at IS NULL OR retry_at>?))
+            WITH prior AS (
+                SELECT generation FROM qualification_history WHERE post=:post AND outcome<>'error'
+                UNION SELECT generation FROM pairs WHERE model=:model AND post=:post
+            ), exposures AS (
+                SELECT e.* FROM prior p JOIN experiments e USING(generation) WHERE e.model=:model
+            )
+            SELECT 1 FROM work w WHERE w.mode=:work AND w.post=:post AND w.retry_at IS NULL
+              AND EXISTS (SELECT 1 FROM exposures WHERE generation<:generation)
+              AND NOT EXISTS (SELECT 1 FROM exposures WHERE generation>=:generation
+                              OR incumbent=:policy OR challenger=:policy)
+              AND NOT EXISTS (SELECT 1 FROM submissions WHERE mode='test' AND post=:post)
+              AND NOT EXISTS (SELECT 1 FROM quality_assignments WHERE generation=:generation AND mode='test' AND post=:post)
+              AND NOT EXISTS (SELECT 1 FROM work WHERE mode=:key AND post=:post AND (retry_at IS NULL OR retry_at>:now))
         """,
-            (
-                "test/" + args.model,
-                args.model,
-                pid,
-                generation,
-                policy,
-                policy,
-                generation,
-                key,
-                time.time(),
-            ),
+            {
+                "work": "test/" + args.model,
+                "model": args.model,
+                "post": pid,
+                "generation": generation,
+                "policy": policy,
+                "key": key,
+                "now": time.time(),
+            },
         ).fetchone()
         if eligible:
             targets[pid] = post
@@ -773,6 +859,8 @@ def run(args):
             raise SystemExit("Another competition writer already owns this database")
         db = rsi.connect(args.db)
         initialize(db)
+        if args.learn_from_feedback:
+            restore_qualification_history(db, args.log)
         os.environ["NOTE_MODEL_NAME"] = args.model
         if not args.public_corpus and not model_api_key():
             raise SystemExit("Model credential missing")
