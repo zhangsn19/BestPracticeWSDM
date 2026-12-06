@@ -21,6 +21,7 @@ import author_context
 import evidence_retry
 import public_corpus
 import public_draft_ranker
+import qualification_gate
 import quality
 import replay_recheck
 import research_plan
@@ -61,6 +62,7 @@ def initialize(db):
     evidence_retry.initialize(db)
     revision_pilot.initialize(db)
     revision_sources.initialize(db)
+    qualification_gate.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS work (
@@ -209,6 +211,8 @@ def sync(db, log, mode):
                           receipt_digest=coalesce(excluded.receipt_digest,submissions.receipt_digest)""",
                 (mode, str(post), receipt_time(note), note_id, rating, digest),
             )
+            if mode == "test":
+                qualification_gate.observe(db, note, str(post))
     recent = sorted(notes, key=lambda n: int(n["id"]), reverse=True)[:50]
     for note in recent:
         for item in _evaluation_outcomes(note):
@@ -227,6 +231,7 @@ def sync(db, log, mode):
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
     if mode == "test":
+        metrics["qualification_score_band"] = qualification_gate.results(db)
         metrics["revision_source_scope"] = {
             m: revision_sources.results(db, m) for (m,) in db.execute("SELECT model FROM revision_source_runs")
         }
@@ -1338,6 +1343,10 @@ def batch(db, args):
             else:
                 record(args.log, event="feedback_diagnosis", mode=mode, groups=groups)
     if mode == "test":
+        if (getattr(args, "test_qualify_score_band", False) and not args.public_corpus and time.time() < END
+                and qualification_gate.step(db, args.model, posts, args.log)):
+            flush(db, args.log, "test")
+            save(db, "sync_after_test", 0)
         if not repeat_page:
             save(db, "cursor", cursor)
         if getattr(args, "test_page_size", None):
@@ -1415,6 +1424,8 @@ def run(args):
             if getattr(args, "test_revision_sources", False):
                 revision_sources.freeze(db, args.model, args.log, getattr(args, "evidence_history", []),
                                         getattr(args, "revision_pilot", None))
+            if getattr(args, "test_qualify_score_band", False) and not args.public_corpus:
+                qualification_gate.freeze(db, args.model, getattr(args, "evidence_history", []))
         os.environ["NOTE_MODEL_NAME"] = args.model
         if not args.public_corpus and not model_api_key():
             raise SystemExit("Model credential missing")
@@ -1425,6 +1436,7 @@ def run(args):
             event="started",
             model=args.model,
             live_enabled=args.publish_when_admitted,
+            test_qualify_score_band=getattr(args, "test_qualify_score_band", False),
             test_revision_sources=getattr(args, "test_revision_sources", False),
             public_scan_entries=getattr(args, "public_page_size", None) or args.posts,
             batch_research_limit=args.posts,
@@ -1515,6 +1527,8 @@ if __name__ == "__main__":
                         help="Compare fresh research on historical first-score strata using a retry_yield audit.")
     parser.add_argument("--test-author-context", action="store_true",
                         help="Compare research with and without account attribution on idle test pages.")
+    parser.add_argument("--test-qualify-score-band", action="store_true",
+                        help="Collect up to three sequential official test grades near the X precheck cutoff before 50 submissions.")
     parser.add_argument("--test-revision-sources", action="store_true",
                         help="Compare original-only citations with expanded citation search on archived test drafts.")
     parser.add_argument(
