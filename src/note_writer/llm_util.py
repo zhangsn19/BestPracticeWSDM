@@ -105,6 +105,9 @@ def get_grok_search_json_response(
     }
     if not search:
         del payload["tools"]
+    elif custom_gateway and payload["model"].startswith("gpt-"):
+        payload["tools"] = [{"type": "web_search"}]
+        payload["tool_choice"] = "required"
     result = _make_request(payload).strip()
     try:
         return _parse_object(result, schema, custom_gateway)
