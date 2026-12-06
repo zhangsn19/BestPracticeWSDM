@@ -10,6 +10,7 @@ from cnapi.submit_note import submit_note
 from cnapi.xurl_util import check_xurl_ready
 from data_models import NoteResult, Post, PostWithContext
 import dotenv
+from note_writer.llm_util import model_api_key
 from note_writer.write_note import research_post_and_write_note
 
 
@@ -22,8 +23,8 @@ def _xurl_error_details(exc: Exception) -> str:
 
 def _check_setup() -> None:
     """Fail early, with a clear message, on the most common setup problems."""
-    if not os.getenv("XAI_API_KEY"):
-        sys.exit("XAI_API_KEY is not set. Copy .env.example to .env and fill in your xAI API key.")
+    if not model_api_key():
+        sys.exit("No model API key configured. See .env.example.")
     xurl_problem = check_xurl_ready()
     if xurl_problem:
         sys.exit(xurl_problem)

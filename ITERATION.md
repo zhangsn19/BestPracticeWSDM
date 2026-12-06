@@ -24,3 +24,7 @@ uv run --locked python src/check_scores.py
 下一轮在同一批样本上对比官方 starter 和双阶段版本，记录证据核验通过率、跳过率、每条草稿耗时和服务端评分。正式赛目标是提高 CRH 条数，同时观察提交量和每条获评 CRH 的成本。Grok 版用于总榜，开放权重专项需更换研究和验证后端。
 
 已有 OAuth 1.0a 的旧应用可在本地 .env 设置 X_AUTH_MODE=oauth1 和四个 X 凭据字段，运行同样的命令。资格赛 feed 已用旧应用做只读验证。官方公告给出的旧应用迁移截止日为 2027 年 1 月 31 日。
+
+## 第三方模型网关
+
+将 `NOTE_MODEL_BASE_URL`、`NOTE_MODEL_API_KEY` 和 `NOTE_MODEL_NAME` 配置在本地 .env。非默认网关只使用自己的密钥。模型必须能通过 Responses API 检索并返回可解析的 JSON。模型列表中出现的名称不代表账户有可用渠道。接入新的网关时，先用公开的合成样本验证，再用资格赛 feed 做 dry run。使用 Grok 走总榜。
