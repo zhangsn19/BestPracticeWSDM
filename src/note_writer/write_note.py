@@ -35,7 +35,7 @@ community note, then do not write a note, and instead set decision to "{NO_NOTE_
 "{NOT_ENOUGH_EVIDENCE}".
 
 If a note is justified, then please write \
-a very good community note, which is concise (at most 280 characters), interesting and clear to read, \
+a very good community note, which is concise (prefer 110–220 characters and never exceed 280 characters), interesting and clear to read, \
 contains no unnecessary words, is backed by very solid evidence from sources that would be most likely \
 to be found trustworthy by people on both sides of the political spectrum (citing URL(s)), and is \
 written in a way that would be most likely to be found trustworthy by people on both sides of the \
@@ -136,9 +136,9 @@ def research_post_and_write_note(post_with_context: PostWithContext) -> NoteResu
         tags = response["misleading_tags"]
         prose = URL_PATTERN.sub("", draft).strip()
         if not tags or not prose or not URL_PATTERN.search(draft) or len(prose) > 280:
-            return NoteResult(**context, refusal="DRAFT FAILED FORMAT CHECK")
+            return NoteResult(**context, draft=draft, refusal="DRAFT FAILED FORMAT CHECK")
         if not _verify_note(description, draft):
-            return NoteResult(**context, refusal="DRAFT FAILED EVIDENCE CHECK")
+            return NoteResult(**context, draft=draft, refusal="DRAFT FAILED EVIDENCE CHECK")
 
         note = ProposedMisleadingNote(
             post_id=post_with_context.post.post_id,

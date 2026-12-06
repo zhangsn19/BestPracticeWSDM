@@ -56,6 +56,7 @@ class PostWithContext(BaseModel):
 
 
 class NoteResult(BaseModel):
+    draft: Optional[str] = None
     note: Optional[ProposedMisleadingNote] = None
     refusal: Optional[str] = None
     error: Optional[str] = None

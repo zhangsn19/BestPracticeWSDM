@@ -28,3 +28,7 @@ uv run --locked python src/check_scores.py
 ## 第三方模型网关
 
 将 `NOTE_MODEL_BASE_URL`、`NOTE_MODEL_API_KEY` 和 `NOTE_MODEL_NAME` 配置在本地 .env。非默认网关只使用自己的密钥。模型必须能通过 Responses API 检索并返回可解析的 JSON。模型列表中出现的名称不代表账户有可用渠道。接入新的网关时，先用公开的合成样本验证，再用资格赛 feed 做 dry run。使用 Grok 走总榜。
+
+## 持续质量试跑
+
+`uv run --locked python src/iterate.py --evaluate` 读取资格赛 feed，交替测试配置的模型，并把帖子 ID、草稿和每项判断追加到 .run/quality.jsonl。至少一条草稿通过格式与证据核验后结束本轮，另外可向 X 请求 claim-opinion 分数。这个入口不发布注释。每轮从当前 feed 取样，日志保留在本地。
