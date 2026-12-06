@@ -393,6 +393,7 @@ def assess(
     revision_hint="",
     require_changed_text=False,
     previously_scored_hashes=(),
+    trace_stage=None,
     revision_source_scope=None,
 ):
     strategy = rsi.ResearchStrategy.decode(hint)
@@ -461,7 +462,7 @@ def assess(
         event="draft_attempt",
         mode=mode,
         post_id=post.post.post_id,
-        stage="rewrite" if rejected is not None else "initial",
+        stage=trace_stage or ("rewrite" if rejected is not None else "initial"),
         attached_images=len(image_inputs),
         research_model=research_model or os.getenv("NOTE_MODEL_NAME", "grok-4.3"),
         **({"error_stage": result.error} if result.error else {}),
@@ -1343,8 +1344,10 @@ def batch(db, args):
             else:
                 record(args.log, event="feedback_diagnosis", mode=mode, groups=groups)
     if mode == "test":
-        if (getattr(args, "test_qualify_score_band", False) and not args.public_corpus and time.time() < END
-                and qualification_gate.step(db, args.model, posts, args.log)):
+        band_enabled = (getattr(args, "test_qualify_score_band", False) or getattr(args, "test_fresh_score_band", False)) and not args.public_corpus and time.time() < END
+        if band_enabled and getattr(args, "test_fresh_score_band", False) and not candidates:
+            qualification_gate.research_fresh(db, args.model, posts, args.log, assess, min(args.workers, args.posts))
+        if band_enabled and qualification_gate.step(db, args.model, posts, args.log):
             flush(db, args.log, "test")
             save(db, "sync_after_test", 0)
         if not repeat_page:
@@ -1424,8 +1427,10 @@ def run(args):
             if getattr(args, "test_revision_sources", False):
                 revision_sources.freeze(db, args.model, args.log, getattr(args, "evidence_history", []),
                                         getattr(args, "revision_pilot", None))
-            if getattr(args, "test_qualify_score_band", False) and not args.public_corpus:
+            if (getattr(args, "test_qualify_score_band", False) or getattr(args, "test_fresh_score_band", False)) and not args.public_corpus:
                 qualification_gate.freeze(db, args.model, getattr(args, "evidence_history", []))
+                if getattr(args, "test_fresh_score_band", False):
+                    qualification_gate.freeze_fresh(db,args.model,args.log)
         os.environ["NOTE_MODEL_NAME"] = args.model
         if not args.public_corpus and not model_api_key():
             raise SystemExit("Model credential missing")
@@ -1437,6 +1442,7 @@ def run(args):
             model=args.model,
             live_enabled=args.publish_when_admitted,
             test_qualify_score_band=getattr(args, "test_qualify_score_band", False),
+            test_fresh_score_band=getattr(args, "test_fresh_score_band", False),
             test_revision_sources=getattr(args, "test_revision_sources", False),
             public_scan_entries=getattr(args, "public_page_size", None) or args.posts,
             batch_research_limit=args.posts,
@@ -1527,6 +1533,8 @@ if __name__ == "__main__":
                         help="Compare fresh research on historical first-score strata using a retry_yield audit.")
     parser.add_argument("--test-author-context", action="store_true",
                         help="Compare research with and without account attribution on idle test pages.")
+    parser.add_argument("--test-fresh-score-band", action="store_true",
+                        help="Independently research a disjoint near-cutoff cohort on idle qualification pages, sharing the three-submission calibration cap.")
     parser.add_argument("--test-qualify-score-band", action="store_true",
                         help="Collect up to three sequential official test grades near the X precheck cutoff before 50 submissions.")
     parser.add_argument("--test-revision-sources", action="store_true",

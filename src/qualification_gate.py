@@ -1,11 +1,13 @@
-"""Collect bounded test-mode labels near the serving score cutoff on exact archived texts."""
+"""Collect bounded test-mode labels on reverified archived and independently regenerated drafts."""
 
 import json
 import math
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from hashlib import sha256
 
+import rsi
 from data_models import MisleadingTag, ProposedMisleadingNote
 from iterate import evaluate, record
 from note_writer.llm_util import get_grok_search_json_response
@@ -17,6 +19,7 @@ from note_writer.write_note import (
 )
 from quality import REQUIRED, rate
 from replay_rewrites import rejected_drafts
+from retry_yield import read_events, scored_versions
 
 ARM = "qualification_gate_band_v1"
 LOWER = -0.25
@@ -31,6 +34,9 @@ def initialize(db):
             ON qualification_gate_cases(post) WHERE queued=1;
         CREATE TABLE IF NOT EXISTS qualification_gate_grades(
             note_id TEXT,evaluator TEXT,bucket TEXT NOT NULL,PRIMARY KEY(note_id,evaluator));
+        CREATE TABLE IF NOT EXISTS qualification_fresh_runs(model TEXT PRIMARY KEY,policy TEXT, frozen_at REAL);
+        CREATE TABLE IF NOT EXISTS qualification_fresh_cases(model TEXT,post TEXT,history_score REAL,seen_hashes TEXT,
+            outcome TEXT,generated INTEGER DEFAULT 0,initial_score REAL,retry_at REAL DEFAULT 0,PRIMARY KEY(model,post));
     """)
 
 
@@ -106,7 +112,7 @@ def observe(db, note, post):
                 )
 
 
-def outcomes(db):
+def outcomes(db, cohort=None, near=None):
     grades = {}
     for note_id, evaluator, bucket in db.execute(
         "SELECT note_id,evaluator,bucket FROM qualification_gate_grades"
@@ -117,9 +123,11 @@ def outcomes(db):
         """
         SELECT s.stage,s.note_id,g.fresh,s.draft_digest=s.receipt_digest
         FROM submissions s JOIN qualification_gate_cases g ON g.post=s.post AND g.queued
-        AND g.digest=s.draft_digest WHERE s.mode='test' AND s.arm=?
+        AND g.digest=s.draft_digest LEFT JOIN qualification_fresh_cases f ON f.model=g.model AND f.post=g.post
+        WHERE s.mode='test' AND s.arm=? AND (? IS NULL OR ?=(f.post IS NOT NULL))
+        AND (? IS NULL OR ?=(f.history_score>=?))
     """,
-        (ARM,),
+        (ARM, cohort, cohort, near, near, LOWER),
     ):
         buckets = grades.get(note_id, {}) if exact and stage == "confirmed" else {}
         grade = (
@@ -159,11 +167,7 @@ def trial_state(db):
     return "collecting" if remaining else "frozen_cohort_exhausted"
 
 
-def results(db):
-    rows = outcomes(db)
-    configured = db.execute(
-        "SELECT 1 FROM state WHERE key GLOB ? LIMIT 1", (ARM + "/model/*",)
-    ).fetchone()
+def grade_bands(rows):
     bands = {}
     for name, positive in (("nonpositive", False), ("positive", True)):
         confirmed = [
@@ -181,10 +185,51 @@ def results(db):
                 )
             ),
         }
+    return bands
+
+
+def results(db):
+    rows = outcomes(db)
+    configured = db.execute(
+        "SELECT 1 FROM state WHERE key GLOB ? LIMIT 1", (ARM + "/model/*",)
+    ).fetchone()
+    research = {}
+    for historical_band in ("near", "adjacent"):
+        data = db.execute(
+            """SELECT outcome,generated,initial_score FROM qualification_fresh_cases
+            WHERE (history_score>=?)=?""",
+            (LOWER, historical_band == "near"),
+        ).fetchall()
+        cohort_grades = [
+            grade
+            for stage, _, grade, _ in outcomes(db, 1, historical_band == "near")
+            if stage == "confirmed"
+        ]
+        research[historical_band] = {
+            "official_three_high": rate(cohort_grades),
+            "assigned": len(data),
+            "attempted": sum(r[0] is not None for r in data),
+            "generated": sum(r[1] for r in data),
+            "outcomes": dict(Counter(r[0] or "untried" for r in data)),
+            "verified_with_score": sum(r[2] is not None for r in data),
+            "initially_in_band": sum(
+                r[2] is not None and LOWER <= r[2] <= 0 for r in data
+            ),
+            "initially_positive": sum(r[2] is not None and r[2] > 0 for r in data),
+        }
+    followup = (
+        db.execute("SELECT 1 FROM qualification_fresh_runs LIMIT 1").fetchone()
+        is not None
+    )
+    state = trial_state(db)
+    pending = db.execute("""SELECT 1 FROM qualification_fresh_cases f WHERE (outcome IS NULL OR outcome='error')
+          AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='test' AND s.post=f.post) LIMIT 1""").fetchone()
+    if followup and pending and state == "frozen_cohort_exhausted":
+        state = "research_pending"
     return {
         "historical_score_band": [LOWER, 0],
         "maximum_submissions": CAP,
-        "state": trial_state(db) if configured else "not_configured",
+        "state": state if configured or followup else "not_configured",
         "cases": dict(
             Counter(
                 r[0] or "untried"
@@ -192,7 +237,42 @@ def results(db):
             )
         ),
         "stages": dict(Counter(row[0] for row in rows)),
-        "by_rechecked_band": bands,
+        "by_rechecked_band": grade_bands(rows),
+        "archived_receipts": grade_bands(outcomes(db, 0)),
+        "fresh_research": {
+            "configured": followup,
+            "historical_best_score_bands": {
+                "near": "[-0.25, 0]",
+                "adjacent": "[-0.5, -0.25)",
+            },
+            "state": state if followup else "not_configured",
+            "by_historical_band": research,
+            "receipts": grade_bands(outcomes(db, 1)),
+        },
+    }
+
+
+def available_posts(db, model):
+    """Exclude ordinary submissions and posts still held by another experiment."""
+    return {
+        post
+        for (post,) in db.execute(
+            """
+        SELECT post FROM work WHERE mode='test/'||:model AND retry_at IS NULL
+        EXCEPT SELECT post FROM submissions WHERE mode='test'
+        EXCEPT SELECT post FROM quality_assignments WHERE mode='test'
+           AND generation=(SELECT max(generation) FROM experiments WHERE model=:model AND mode='test')
+        EXCEPT SELECT post FROM pairs WHERE generation=(SELECT max(generation) FROM experiments WHERE model=:model AND mode='test')
+        EXCEPT SELECT post FROM research_trait_cases WHERE model=:model AND (outcome IS NULL OR outcome='error')
+        EXCEPT SELECT post FROM revision_pilot WHERE model=:model AND (outcome IS NULL OR outcome='error')
+        EXCEPT SELECT post FROM revision_pilot_inputs WHERE model=:model
+        EXCEPT SELECT post FROM evidence_retries WHERE draft IS NOT NULL
+        EXCEPT SELECT post FROM replay_rechecks WHERE model=:model AND (outcome IS NULL OR outcome='error')
+        EXCEPT SELECT post FROM score_retry_cases WHERE model=:model AND (outcome IS NULL OR outcome='error')
+        EXCEPT SELECT post FROM author_context_trials WHERE model=:model AND (served_outcome IS NULL OR served_outcome='error')
+    """,
+            {"model": model},
+        )
     }
 
 
@@ -200,28 +280,124 @@ def select(db, model, posts):
     if not posts or trial_state(db) != "collecting":
         return None
     known = {p.post.post_id: p for p in posts}
-    for p, draft, previous, digest in db.execute(
+    eligible = available_posts(db, model) & known.keys()
+    for pid, draft, prior, digest in db.execute(
         """
-        SELECT g.post,g.draft,g.prior,g.digest FROM qualification_gate_cases g
-        WHERE g.model=:model AND g.draft IS NOT NULL AND g.retry_at<=:now
-        AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='test' AND s.post=g.post)
-        AND NOT EXISTS(SELECT 1 FROM quality_assignments q WHERE q.mode='test' AND q.post=g.post
-           AND q.generation=(SELECT max(generation) FROM experiments WHERE model=:model AND mode='test'))
-        AND NOT EXISTS(SELECT 1 FROM pairs p WHERE p.post=g.post
-           AND p.generation=(SELECT max(generation) FROM experiments WHERE model=:model AND mode='test'))
-        AND NOT EXISTS(SELECT 1 FROM research_trait_cases r WHERE r.model=g.model AND r.post=g.post AND (r.outcome IS NULL OR r.outcome='error'))
-        AND NOT EXISTS(SELECT 1 FROM revision_pilot r WHERE r.model=g.model AND r.post=g.post AND (r.outcome IS NULL OR r.outcome='error'))
-        AND NOT EXISTS(SELECT 1 FROM revision_pilot_inputs r WHERE r.model=g.model AND r.post=g.post)
-        AND NOT EXISTS(SELECT 1 FROM evidence_retries r WHERE r.post=g.post AND r.draft IS NOT NULL)
-        AND NOT EXISTS(SELECT 1 FROM replay_rechecks r WHERE r.model=g.model AND r.post=g.post AND (r.outcome IS NULL OR r.outcome='error'))
-        AND NOT EXISTS(SELECT 1 FROM score_retry_cases r WHERE r.model=g.model AND r.post=g.post AND (r.outcome IS NULL OR r.outcome='error'))
-        AND NOT EXISTS(SELECT 1 FROM author_context_trials r WHERE r.model=g.model AND r.post=g.post AND (r.served_outcome IS NULL OR r.served_outcome='error'))
-        ORDER BY g.prior DESC,g.digest""",
-        {"model": model, "now": time.time()},
+        SELECT post,draft,prior,digest FROM qualification_gate_cases WHERE model=?
+        AND draft IS NOT NULL AND retry_at<=? ORDER BY prior DESC,digest,post""",
+        (model, time.time()),
     ):
-        if p in known:
-            return known[p], draft, previous, digest
+        if pid in eligible:
+            return known[pid], draft, prior, digest
     return None
+
+
+def freeze_fresh(db, model, log):
+    if db.execute(
+        "SELECT 1 FROM qualification_fresh_runs WHERE model=?", (model,)
+    ).fetchone():
+        return
+    trial = rsi.latest_trial(db, model)
+    if not trial or not log.is_file():
+        return
+    available = available_posts(db, model) - {
+        p for (p,) in db.execute("SELECT post FROM qualification_gate_cases")
+    }
+    versions = scored_versions(read_events(log))
+    with db:
+        db.execute(
+            "INSERT INTO qualification_fresh_runs VALUES(?,?,?)",
+            (model, trial.serving_policy, time.time()),
+        )
+        for pid in sorted(available & versions.keys()):
+            best = max(score for _, score, _ in versions[pid])
+            if 2 * LOWER <= best <= 0:
+                hashes = [digest for _, _, digest in versions[pid]]
+                db.execute(
+                    "INSERT INTO qualification_fresh_cases(model,post,history_score,seen_hashes) VALUES(?,?,?,?)",
+                    (model, pid, best, json.dumps(hashes)),
+                )
+
+
+def research_fresh(db, model, posts, log, assess, limit):
+    """On an idle test page research unseen wording with the frozen serving policy."""
+    if trial_state(db) not in ("collecting", "frozen_cohort_exhausted") or not posts:
+        return
+    policy = db.execute(
+        "SELECT policy FROM qualification_fresh_runs WHERE model=?", (model,)
+    ).fetchone()
+    if not policy:
+        return
+    known = {p.post.post_id: p for p in posts}
+    available = available_posts(db, model) & known.keys()
+    selected = []
+    for pid, hashes in db.execute(
+        """SELECT post,seen_hashes FROM qualification_fresh_cases
+              WHERE model=? AND (outcome IS NULL OR outcome='error') AND retry_at<=?
+              ORDER BY history_score DESC,post""",
+        (model, time.time()),
+    ):
+        if pid in available:
+            selected.append((known[pid], json.loads(hashes)))
+            if len(selected) == limit:
+                break
+    if not selected:
+        return
+    with ThreadPoolExecutor(max_workers=len(selected)) as pool:
+        jobs = {
+            pool.submit(
+                assess,
+                post,
+                log,
+                policy[0],
+                mode="test",
+                previously_scored_hashes=hashes,
+                trace_stage="fresh_score_band",
+            ): post.post.post_id
+            for post, hashes in selected
+        }
+        for job in as_completed(jobs):
+            pid = jobs[job]
+            try:
+                draft = job.result()
+            except Exception as exc:  # noqa: BLE001 -- preserve other completed cases
+                record(
+                    log,
+                    event="qualification_fresh_research_error",
+                    error=type(exc).__name__,
+                )
+                draft = None
+            outcome = draft.outcome if draft else "error"
+            score = draft.score if draft else None
+            with db:
+                if (
+                    draft
+                    and draft.note
+                    and outcome in ("positive", "nonpositive")
+                    and score is not None
+                    and score >= LOWER
+                ):
+                    text = draft.note.note_text
+                    db.execute(
+                        """INSERT OR IGNORE INTO qualification_gate_cases(model,post,digest,draft,prior)
+                                  VALUES(?,?,?,?,?)""",
+                        (model, pid, sha256(text.encode()).hexdigest(), text, score),
+                    )
+                db.execute(
+                    """UPDATE qualification_fresh_cases SET outcome=?,generated=max(generated,?),
+                    initial_score=?,retry_at=? WHERE model=? AND post=?""",
+                    (
+                        outcome,
+                        bool(draft and (draft.generated or draft.note is not None)),
+                        score,
+                        time.time() + 900 if outcome == "error" else 0,
+                        model,
+                        pid,
+                    ),
+                )
+    record(
+        log, event="qualification_fresh_research", mode="test", processed=len(selected)
+    )
 
 
 def recheck(post, text, log):

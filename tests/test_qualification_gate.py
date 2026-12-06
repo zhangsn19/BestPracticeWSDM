@@ -10,7 +10,7 @@ from unittest.mock import patch
 import compete
 import qualification_gate as gate
 import rsi
-from data_models import Post, PostWithContext
+from data_models import NoteResult, Post, PostWithContext, ProposedMisleadingNote
 from quality import REQUIRED
 
 
@@ -211,11 +211,112 @@ class GateTests(TestCase):
         self.assertEqual(gate.trial_state(self.db), "public_feed_open")
 
     @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_eligible_page")
+    @patch("compete.submit_note", return_value={"data": {"id": "105"}})
+    @patch("qualification_gate.evaluate", return_value=-0.1)
+    @patch(
+        "qualification_gate.get_grok_search_json_response",
+        return_value={"misleading_tags": ["factual_error"]},
+    )
+    @patch("qualification_gate._verify_note", return_value=True)
+    @patch("compete.evaluate", return_value=-0.11)
+    @patch("compete.research_post_and_write_note")
+    def test_fresh_research_through_same_writer_and_exact_receipt(
+        self, research, first_score, verify, tags, recheck, send, feed, receipts
+    ):
+        # Freeze the archived cohort first. Later recorded draft hashes have no recoverable text.
+        gate.freeze(self.db, self.model, [])
+        trial = rsi.policy(self.db, self.model)
+        self.args.test_fresh_score_band = True
+        for pid, best in (("11", -0.25), ("22", -0.5), ("33", -0.51), ("44", 0.01)):
+            self.seed(pid, best)
+            compete.record(
+                self.log,
+                event="draft_attempt",
+                mode="test",
+                post_id=pid,
+                verified=True,
+                draft_hash=sha256(self.texts[pid].encode()).hexdigest(),
+                score=best,
+            )
+        gate.freeze_fresh(self.db, self.model, self.log)
+        self.seed("later", -0.2)
+        gate.freeze_fresh(self.db, self.model, self.log)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) FROM qualification_fresh_cases"
+            ).fetchone()[0],
+            2,
+        )
+        self.assertEqual(
+            self.db.execute("SELECT policy FROM qualification_fresh_runs").fetchone()[
+                0
+            ],
+            trial.serving_policy,
+        )
+        feed.return_value = self.posts[:2], None
+        # Reusing the earlier wording must never create a second precheck or a candidate.
+        new = "The original register lists the opening in 2001. https://example.org/register"
+
+        def generate(post, **kwargs):
+            text = new if post.post.post_id == "11" else self.texts["22"]
+            note = ProposedMisleadingNote(
+                post_id=post.post.post_id,
+                note_text=text,
+                misleading_tags=["factual_error"],
+            )
+            return NoteResult(note=note)
+
+        research.side_effect = generate
+        compete.batch(self.db, self.args)
+        self.assertEqual(send.call_args.args[0].note_text, new)
+        self.assertTrue(send.call_args.kwargs["test_mode"])
+        self.assertEqual(research.call_count, 1)
+        self.texts["11"] = new
+        receipts.return_value = [
+            self.official("11", "105", dict.fromkeys(REQUIRED, "High"))
+        ]
+        compete.batch(self.db, self.args)
+        report = gate.results(self.db)
+        followup = report["fresh_research"]
+        self.assertEqual(followup["state"], "frozen_cohort_exhausted")
+        self.assertEqual(
+            followup["by_historical_band"]["near"]["official_three_high"]["successful"],
+            1,
+        )
+        self.assertEqual(
+            followup["by_historical_band"]["adjacent"]["outcomes"],
+            {"PREVIOUSLY SCORED DRAFT": 1},
+        )
+        self.assertEqual(
+            followup["receipts"]["nonpositive"]["exact_three_high"]["successful"], 1
+        )
+        self.assertEqual(
+            report["archived_receipts"]["nonpositive"]["exact_three_high"]["submitted"],
+            0,
+        )
+        self.assertEqual(first_score.call_count, 1)
+        self.assertEqual(research.call_count, 2)
+        self.assertEqual(send.call_count, 1)
+        traces = [
+            r
+            for line in self.log.read_text().splitlines()
+            if (r := json.loads(line)).get("stage") == "fresh_score_band"
+        ]
+        self.assertEqual(len(traces), 2)
+        self.assertFalse(
+            any("-0.25" in str(call.kwargs) for call in research.call_args_list)
+        )
+
+    @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_public_page", return_value=([], None))
     @patch("qualification_gate.step")
     def test_public_batch_skips_gate(self, step, page, receipts):
         self.args.publish_when_admitted = True
-        compete.batch(self.db, self.args)
+        self.args.test_fresh_score_band = True
+        with patch("qualification_gate.research_fresh") as research:
+            compete.batch(self.db, self.args)
+            research.assert_not_called()
         self.assertTrue(compete.setting(self.db, "admitted"))
         step.assert_not_called()
 

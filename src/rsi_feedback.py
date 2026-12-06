@@ -577,6 +577,26 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
     ]
     if mode == "test":
         quality = receipts.get("recent_triple_high", {})
+        calibration = receipts.get("qualification_score_band", {})
+        fresh = calibration.get("fresh_research", {})
+        for population, bands in (("archived", calibration.get("archived_receipts", {})),
+                                  ("fresh research", fresh.get("receipts", {}))):
+            for band, info in bands.items():
+                grade = info["exact_three_high"]
+                if grade["submitted"]:
+                    lines.append(
+                        f"The qualification cutoff study has {grade['successful']}/{grade['resolved']} "
+                        f"three-High results on {population} texts with a {band} final precheck, "
+                        f"with {grade['pending_or_unknown']} pending."
+                    )
+        if fresh.get("configured"):
+            for band, counts in fresh["by_historical_band"].items():
+                lines.append(
+                    f"Fresh research in the {band} historical score band reached "
+                    f"{counts['attempted']}/{counts['assigned']} posts and generated a draft on "
+                    f"{counts['generated']}. The first new score was in the calibration band on "
+                    f"{counts['initially_in_band']} and positive on {counts['initially_positive']}."
+                )
         for plan, arms in receipts.get("qualification_query_routes", {}).get(model, {}).items():
             for arm, group in arms.items():
                 for route, counts in group["routes"].items():
