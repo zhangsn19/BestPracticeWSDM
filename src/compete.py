@@ -21,6 +21,7 @@ import author_context
 import evidence_retry
 import public_corpus
 import quality
+import replay_recheck
 import research_plan
 import research_trait
 import revision_pilot
@@ -51,6 +52,7 @@ RATINGS_END = END + 7 * 86400
 
 def initialize(db):
     research_trait.initialize(db)
+    replay_recheck.initialize(db)
     score_retry.initialize(db)
     author_context.initialize(db)
     quality.initialize(db)
@@ -222,6 +224,7 @@ def sync(db, log, mode):
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
     if mode == "test":
+        metrics["positive_replay_rechecks"] = replay_recheck.results(db)
         metrics["qualification_query_routes"] = research_plan.query_results(db, log)
         metrics["test_submission_age"] = quality.test_submission_age(db)
         models = db.execute("SELECT DISTINCT model FROM author_context_trials").fetchall()
@@ -469,16 +472,19 @@ def research_failed_evidence(post, log, draft):
     return result, None, evidence_retry.PHASE, result
 
 
+def fresh_qualification_research(post, log, policy, arm, prior_hashes=()):
+    result = assess(post, log, policy, mode="test", previously_scored_hashes=prior_hashes)
+    return result, None, arm, result
+
+
 def research_score_stratum(post, log, band, prior_hashes):
-    result = assess(post, log, score_retry.INSTRUCTION, mode="test", previously_scored_hashes=prior_hashes)
-    return result, None, f"{score_retry.PHASE}/{band}", result
+    return fresh_qualification_research(post, log, score_retry.INSTRUCTION, f"{score_retry.PHASE}/{band}", prior_hashes)
 
 
 def research_assigned_trait(post, log, trial, arm, hashes, plan="", links=()):
     policy = research_plan.policy_for(trial, arm, links)
-    draft = assess(post, log, policy, mode="test", previously_scored_hashes=hashes)
     tag = "/".join(part for part in (research_trait.PHASE, plan, arm) if part)
-    return draft, None, tag, draft
+    return fresh_qualification_research(post, log, policy, tag, hashes)
 
 
 def pilot_revision(post, log, trait, arm, previous):
@@ -565,7 +571,10 @@ def remember(
     public_window = None
     with db:
         if mode == "test":
-            if trial.phase == research_trait.PHASE:
+            if trial.phase == replay_recheck.PHASE:
+                db.execute("UPDATE replay_rechecks SET outcome=?,drafted=max(drafted,?) WHERE model=? AND post=?",
+                           (decision.outcome, int(decision.generated), trial.model, post_id))
+            elif trial.phase == research_trait.PHASE:
                 research_plan.finish(db, trial.model, post_id, decision)
                 if arm and arm.endswith(("_designed", "_control")):
                     db.execute("UPDATE qualification_plan_inputs SET reader_leads_available=? WHERE model=? AND post=?",
@@ -1010,6 +1019,8 @@ def batch(db, args):
     if retry_pilot and not candidates and not recovery:
         reserved = {p for (p,) in db.execute("SELECT post FROM score_retry_cases WHERE model=?", (args.model,))}
         other_posts = [p for p in unreserved if p.post.post_id not in reserved]
+    if mode == "test" and not candidates and not recovery and getattr(args, "recover_test_replay_positives", False):
+        recovery = replay_recheck.select(db, args.model, other_posts, min(args.workers, args.posts))
     if not candidates and not recovery:
         recovery = recovery_batch(db, args, other_posts, mode)
     if (not candidates and not recovery and mode == "test" and not args.public_corpus
@@ -1150,6 +1161,8 @@ def batch(db, args):
                         assigned_process, post, args.log, trial, mode, arm, corpus
                     )
                     assigned_jobs[job] = arm
+                elif trial.phase == replay_recheck.PHASE:
+                    job = pool.submit(fresh_qualification_research, post, args.log, trial.incumbent, replay_recheck.PHASE)
                 elif trial.phase == research_trait.PHASE:
                     arm, hashes, _ = research_cases[post_id]
                     links = (
@@ -1309,6 +1322,8 @@ def run(args):
             if paths := getattr(args, "test_trait_replays", None):
                 try:
                     research_trait.freeze(db, args.model, paths, args.log)
+                    if getattr(args, "recover_test_replay_positives", False):
+                        replay_recheck.register(db, args.model, paths)
                 except (OSError, ValueError, KeyError) as error:
                     record(args.log, event="research_trait_setup_deferred", error=type(error).__name__)
                     args.test_trait_replays = None
@@ -1415,6 +1430,8 @@ if __name__ == "__main__":
         help="Trial a verified source record before composition",
     )
     parser.add_argument("--publish-when-admitted", action="store_true")
+    parser.add_argument("--recover-test-replay-positives", action="store_true",
+                        help="Re-research unsubmitted X-positive cases from completed --test-trait-replays when visible in the test feed.")
     parser.add_argument("--test-research-plan",type=Path,action="append",default=[],help="Run preassigned research comparisons on idle qualification pages")
     parser.add_argument("--test-trait-replays", type=Path, nargs=2, metavar=("DISCOVERY","HOLDOUT"),
                         help="Use a frozen, disjoint cohort to collect official qualification grades for a research instruction.")
