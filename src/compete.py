@@ -223,6 +223,7 @@ def sync(db, log, mode):
     }
     if mode == "test":
         metrics["qualification_query_routes"] = research_plan.query_results(db, log)
+        metrics["test_submission_age"] = quality.test_submission_age(db)
         models = db.execute("SELECT DISTINCT model FROM author_context_trials").fetchall()
         metrics["author_context_trial"] = {m: author_context.results(db, m) for (m,) in models}
         metrics["score_stratified_research"] = {
@@ -769,28 +770,39 @@ def fetch(db, args):
     if args.publish_when_admitted and (
         setting(db, "admitted", False) or time.time() >= setting(db, "next_probe", 0)
     ):
+        page_size = getattr(args, "public_page_size", None) or args.posts
         try:
-            posts = get_posts_eligible_for_notes(args.posts, test_mode=False)
+            posts = get_posts_eligible_for_notes(page_size, test_mode=False)
         except Exception as exc:
             if http_status(exc) != 403 or setting(db, "admitted", False):
                 raise
             save(db, "next_probe", time.time() + 300)
             record(args.log, event="public_access", http_status=403)
         else:
-            if not setting(db, "admitted", False):
-                # The organizers recommend publishing on fresh arrivals after the initial snapshot.
+            admitted = setting(db, "admitted", False)
+            stored_size = setting(db, "public_scan_size")
+            previous_size = stored_size or args.posts
+            if not admitted or page_size != stored_size:
+                # On expansion seed the newly exposed tail. Retain candidates observed on prior polls.
+                baseline = posts[previous_size:] if admitted else posts
                 with db:
                     db.executemany(
-                        "INSERT OR IGNORE INTO work VALUES('public',?,NULL)",
-                        [(p.post.post_id,) for p in posts],
+                        """INSERT OR IGNORE INTO work SELECT 'public',?,NULL WHERE ? OR NOT EXISTS
+                           (SELECT 1 FROM public_feed_impressions WHERE post=?)""",
+                        [(p.post.post_id, not admitted, p.post.post_id) for p in baseline],
                     )
                     db.execute("INSERT OR REPLACE INTO state VALUES('admitted','true')")
+                    db.execute("INSERT OR REPLACE INTO state VALUES('public_scan_size',?)",(json.dumps(page_size),))
+            if not admitted:
                 record(
                     args.log,
                     event="public_access",
                     http_status=200,
                     initial_snapshot=len(posts),
                 )
+            elif page_size != previous_size:
+                record(args.log, event="public_scan_size_changed", previous=previous_size,
+                       current=page_size, snapshot_tail=len(baseline))
             return "public", posts, None
     cursor = setting(db, "cursor")
     try:
@@ -1021,6 +1033,15 @@ def batch(db, args):
     repeat_page = mode == "test" and available > args.posts
     if repeat_page:
         candidates = dict(list(candidates.items())[: args.posts])
+    if mode == "public" and available > args.posts:
+        # Serve older observations first while they remain in the contest feed and under eight hours.
+        # Feed order breaks ties among posts first observed in the same poll.
+        placeholders = ",".join("?" for _ in candidates)
+        seen_at = dict(db.execute(
+            f"SELECT post,seen_at FROM public_feed_impressions WHERE post IN ({placeholders})",
+            tuple(candidates),
+        ))
+        candidates = {pid: candidates[pid] for pid in sorted(candidates, key=seen_at.__getitem__)[:args.posts]}
     if candidates:
         learn = bool(
             getattr(args, "learn_from_feedback", False) and not args.public_corpus
@@ -1257,8 +1278,10 @@ def batch(db, args):
         except OSError as exc:
             record(args.log, event="skill_memory_error", error=type(exc).__name__)
     if mode == "public":
+        record(args.log, event="public_page", returned=len(posts), eligible=available,
+               selected=len(candidates), deferred=available-len(candidates))
         reconcile_last_test_receipts(db, args.log)
-        return 30
+        return 5 if available > len(candidates) else 30
     if repeat_page:
         return 5
     return (5 if candidates else 30) if cursor else 90
@@ -1312,6 +1335,8 @@ def run(args):
             event="started",
             model=args.model,
             live_enabled=args.publish_when_admitted,
+            public_scan_entries=getattr(args, "public_page_size", None) or args.posts,
+            batch_research_limit=args.posts,
             test_author_context=getattr(args, "test_author_context", False),
             test_research_plans=args.research_plans,
             test_trait_research=bool(getattr(args, "test_trait_replays", None)),
@@ -1364,6 +1389,10 @@ if __name__ == "__main__":
     parser.add_argument("--log", type=Path, default=Path(".run/competition.jsonl"))
     parser.add_argument(
         "--posts", type=int, default=12, choices=range(1, 101), metavar="1..100"
+    )
+    parser.add_argument(
+        "--public-page-size", type=int, choices=range(1, 101), metavar="1..100",
+        help="Scan this many public feed entries for new eligible posts. Research at most --posts per batch.",
     )
     parser.add_argument(
         "--test-page-size",

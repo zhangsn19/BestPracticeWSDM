@@ -546,6 +546,48 @@ class CompetitionTests(TestCase):
 
     @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_posts_eligible_for_notes")
+    @patch("compete.assess", return_value=compete.Draft("NO NOTE NEEDED"))
+    def test_public_scan_can_be_wider_than_research_budget(self, assess, feed, receipts):
+        del assess, receipts
+        self.args.public_corpus = False
+        self.args.model = "fixture"
+        self.args.posts = 1
+        self.args.public_page_size = 4
+        now = compete.START - 86400
+        def post(pid):
+            p = self.post.model_copy(deep=True)
+            p.post.post_id = pid
+            p.post.created_at = datetime.fromtimestamp(now - 60, UTC)
+            return p
+        old, a, b, c, d, unseen_tail = map(post, ("old", "a", "b", "c", "d", "tail"))
+        feed.side_effect = [[old], [old,a,b,c], [d,c,b], [d,b], [old,a,b,c,d,unseen_tail]]
+        for step, expected in enumerate([set(), {"a"}, {"a","c"}, {"a","c","b"}, {"a","c","b","d"}]):
+            if step == 4:
+                self.args.public_page_size = 6
+            with patch("compete.time.time", return_value=now + 30*step):
+                wait = compete.batch(self.db,self.args)
+            if step in (1, 2, 3):
+                self.assertEqual(wait,5)
+            processed = {row[0] for row in self.db.execute("SELECT post FROM public_attempts")}
+            self.assertEqual(processed, expected)
+        self.assertEqual([call.args[0] for call in feed.call_args_list], [4,4,4,4,6])
+        baseline = {p for (p,) in self.db.execute("SELECT post FROM work WHERE mode='public'")}
+        self.assertEqual(baseline, {"old","tail"})
+
+    def test_qualification_timing_separates_the_eight_hour_boundary_and_missing_times(self):
+        created = compete.START
+        pid = str((int(created*1000)-1288834974657) << 22)
+        self.db.executemany("INSERT INTO submissions(mode,post,stage,note_id,at,created) VALUES('test',?,'confirmed','1',?,?)",
+                            [(pid,created+8*3600,None),("young",created+8*3600-1,created),("bad",created,None)])
+        self.db.execute("INSERT INTO official_quality VALUES('test','young',1,'high',0)")
+        result=quality.test_submission_age(self.db)
+        self.assertEqual(result["post_time_sources"],{"post_snowflake":1,"post_created_at":1,"unavailable":1})
+        self.assertEqual(result["three_high_by_age"]["under_8h"]["successful"],1)
+        self.assertEqual(result["three_high_by_age"]["8h_to_under_24h"]["pending_or_unknown"],1)
+        self.assertEqual(result["three_high_by_age"]["unknown"]["submitted"],1)
+
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_posts_eligible_for_notes")
     @patch("compete.assess")
     @patch("compete.submit_note")
     def test_public_shadow_restarts_qualification_trial_and_can_publish_immediately(

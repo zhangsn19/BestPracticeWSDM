@@ -182,6 +182,34 @@ def scoring_progress(db, start, end):
     }
 
 
+def test_submission_age(db):
+    """Check which confirmed test notes met the public writer's post-age limit."""
+    groups = {"under_8h": [], "8h_to_under_24h": [], "24h_or_more": [], "unknown": []}
+    sources = Counter()
+    for post, created, at, grade in db.execute(
+        """SELECT s.post,s.created,s.at,q.value FROM submissions s LEFT JOIN official_quality q USING(mode,post)
+           WHERE s.mode='test' AND s.stage='confirmed' AND s.note_id IS NOT NULL"""
+    ):
+        if created is not None:
+            sources["post_created_at"] += 1
+        elif post.isdecimal() and int(post) >= 1 << 22:
+            created = ((int(post) >> 22) + 1288834974657) / 1000
+            sources["post_snowflake"] += 1
+        else:
+            sources["unavailable"] += 1
+        age = at - created if at is not None and created is not None else -1
+        if age < 0:
+            band = "unknown"
+        elif age < 8 * 3600:
+            band = "under_8h"
+        elif age < 24 * 3600:
+            band = "8h_to_under_24h"
+        else:
+            band = "24h_or_more"
+        groups[band].append(grade)
+    return {"post_time_sources": dict(sources), "three_high_by_age": {band: rate(labels) for band, labels in groups.items()}}
+
+
 def week_followup(db, start, end, now):
     rows = db.execute(
         """
