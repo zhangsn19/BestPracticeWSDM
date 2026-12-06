@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from threading import Lock
 import time
 
 import dotenv
@@ -22,12 +23,16 @@ from note_writer.llm_util import get_grok_search_json_response, model_api_key
 from note_writer.write_note import research_post_and_write_note
 
 
+_log_lock = Lock()
+
+
 def record(path, **event):
     event["at"] = datetime.now(timezone.utc).isoformat()
     line = json.dumps(event, ensure_ascii=False)
-    with path.open("a") as output:
-        output.write(line + "\n")
-    print(line, flush=True)
+    with _log_lock:
+        with path.open("a") as output:
+            output.write(line + "\n")
+        print(line, flush=True)
 
 
 def evaluate(log, note):
@@ -177,6 +182,34 @@ def approved_seeds(paths):
                 )
 
 
+def evaluate_candidate(args, model, post):
+    result = research_post_and_write_note(post)
+    record(
+        args.log, event="decision", model=model, post_id=post.post.post_id,
+        draft=result.note.note_text if result.note else result.draft,
+        outcome="model_pass" if result.note else result.refusal or result.error,
+    )
+    if result.note is None or not args.evaluate:
+        return result.note
+    original = result.note
+    score = evaluate(args.log, original)
+    if score is None:
+        return None
+    if score > 0:
+        return original
+
+    revised = research_post_and_write_note(post, rejected=original)
+    record(
+        args.log, event="revision", model=model, post_id=original.post_id,
+        draft=revised.note.note_text if revised.note else revised.draft,
+        outcome="model_pass" if revised.note else revised.refusal or revised.error,
+    )
+    if revised.note is None or revised.note.note_text == original.note_text:
+        return None
+    score = evaluate(args.log, revised.note)
+    return revised.note if score is not None and score > 0 else None
+
+
 def run(args):
     args.log.parent.mkdir(parents=True, exist_ok=True)
     previous = (
@@ -184,7 +217,7 @@ def run(args):
     )
     seen = {
         (event["model"], event["post_id"]) for event in previous
-        if event["event"] == "decision"
+        if event["event"] == "decision" and event.get("outcome") != "model_pass"
     }
     qualification = getattr(args, "submit_test", False)
     total, submitted = qualification_status(args.log) if qualification else (0, set())
@@ -220,44 +253,21 @@ def run(args):
         record(args.log, event="candidates", post_ids=[post.post.post_id for post in candidates])
         passed = []
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            jobs = {pool.submit(research_post_and_write_note, post): post for post in candidates}
+            jobs = {
+                pool.submit(evaluate_candidate, args, model, post): post
+                for post in candidates
+            }
             for completed in as_completed(jobs):
                 post = jobs[completed]
-                result = completed.result()
+                note = completed.result()
                 seen.add((model, post.post.post_id))
-                record(
-                    args.log,
-                    event="decision",
-                    model=model,
-                    post_id=post.post.post_id,
-                    draft=result.note.note_text if result.note else result.draft,
-                    outcome="model_pass" if result.note else result.refusal or result.error,
-                )
-                if result.note is None:
+                if note is None:
                     continue
-                if args.evaluate:
-                    score = evaluate(args.log, result.note)
-                    if score is None:
-                        continue
-                    if score <= 0 and (qualification or not passed):
-                        original = result.note
-                        revised = research_post_and_write_note(post, rejected=original)
-                        record(
-                            args.log, event="revision", post_id=original.post_id,
-                            draft=revised.note.note_text if revised.note else revised.draft,
-                            outcome="model_pass" if revised.note else revised.refusal or revised.error,
-                        )
-                        if revised.note is None or revised.note.note_text == original.note_text:
-                            continue
-                        result = revised
-                        score = evaluate(args.log, result.note)
-                    if score is None or score <= 0:
-                        continue
                 if qualification:
-                    submit_qualification(args.log, result.note, submitted)
-                passed.append(result.note)
+                    submit_qualification(args.log, note, submitted)
+                passed.append(note)
                 if len(passed) == 1:
-                    record(args.log, event="target_reached", post_id=result.note.post_id)
+                    record(args.log, event="target_reached", post_id=note.post_id)
         if passed and not qualification:
             return 0
         if qualification:
