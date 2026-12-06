@@ -270,6 +270,8 @@ def sync(db, log, mode):
         )
     if mode == "public":
         metrics["public_media_yield"] = public_media.summarize(db, log, START, END, time.time())
+        if media_replays := rsi_feedback.public_media_replays(log.parent):
+            metrics["public_media_replays"] = media_replays
         metrics["public_evidence_retry"] = public_evidence_retry.results(db, START, END, time.time())
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
         metrics["weekly_prize_activity"] = quality.weekly_prize_activity(db, START, END, time.time())

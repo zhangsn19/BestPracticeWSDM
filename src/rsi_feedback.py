@@ -9,6 +9,7 @@ from tempfile import NamedTemporaryFile
 
 from funnel import summarize
 from note_writer.llm_util import get_grok_search_json_response
+from retry_yield import read_events
 
 
 def initialize(db):
@@ -218,6 +219,34 @@ def diagnosed_groups(db, model, mode):
             (model, mode),
         )
     ]
+
+
+def public_media_replays(directory):
+    fields = (
+        "at",
+        "model",
+        "parent_generation",
+        "population",
+        "endpoint",
+        "eligible_visible",
+        "selected",
+        "excluded_prior_selections",
+        "comparable",
+        "errors",
+        "wins",
+        "losses",
+        "incumbent_positive",
+        "challenger_positive",
+        "arm_drafted",
+        "arm_outcomes",
+    )
+    finished = [
+        {k: row[k] for k in fields if k in row}
+        for path in (directory / "replays").glob("public-media-*.jsonl")
+        for row in read_events(path)
+        if row.get("event") == "public_media_replay_result"
+    ]
+    return sorted(finished, key=lambda row: row["at"])[-4:]
 
 
 def operational(directory, mode):
@@ -482,19 +511,20 @@ DIMENSIONS = (
 )
 
 
-DESIGN_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "dimension": {"type": "string", "enum": list(DIMENSIONS)},
-        "hypothesis": {"type": "string"},
-        "change": {"type": "string"},
-    },
-    "required": ["dimension", "hypothesis", "change"],
-    "additionalProperties": False,
-}
-
-
-def design(base, tried, history, feedback, groups, previous_designs):
+def design(
+    base, tried, history, feedback, groups, previous_designs, *, compare_media=False
+):
+    dimensions = (*DIMENSIONS, "use_attached_media") if compare_media else DIMENSIONS
+    schema = {
+        "type": "object",
+        "properties": {
+            "dimension": {"type": "string", "enum": list(dimensions)},
+            "hypothesis": {"type": "string"},
+            "change": {"type": "string"},
+        },
+        "required": ["dimension", "hypothesis", "change"],
+        "additionalProperties": False,
+    }
     brief = {
         "incumbent": base.encode(),
         "recent_experiments": history,
@@ -519,16 +549,24 @@ def design(base, tried, history, feedback, groups, previous_designs):
         "Avoid rewording a previously unsuccessful idea. Prefer an untested mechanism when prior "
         "experiments repeatedly produced no gain. Describe the mechanism and predicted direction in "
         "the hypothesis. Numerical results are reported directly from the database. Each string "
-        "must fit 500 characters.\n" + json.dumps(brief, ensure_ascii=False)
+        "must fit 500 characters.\n"
+        + (
+            "For use_attached_media, compare photo and video-poster availability with recorded input coverage. "
+            "This switch supplies labeled stills to research and verification. A poster cannot establish motion or speech. "
+            "A replay on prior abstentions measures recovery there; compare fresh media-eligible posts before adoption.\n"
+            if compare_media
+            else ""
+        )
+        + json.dumps(brief, ensure_ascii=False)
     )
-    response = get_grok_search_json_response(prompt, DESIGN_SCHEMA, search=False)
+    response = get_grok_search_json_response(prompt, schema, search=False)
     dimension = response["dimension"]
     hypothesis, change = (response[k].strip() for k in ("hypothesis", "change"))
-    if dimension not in DIMENSIONS or not all(
+    if dimension not in dimensions or not all(
         1 <= len(x) <= 500 for x in (change, hypothesis)
     ):
         raise ValueError("Invalid experiment design")
-    if dimension in ("use_request_suggestions", "separate_research", "open_citations"):
+    if dimension not in ("instruction", "search_recipe"):
         if change not in ("on", "off"):
             raise ValueError("Invalid switch for experiment design")
         change = change == "on"
@@ -681,6 +719,16 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             ]
     else:
         quality = receipts.get("crh_at_72h", {})
+        for comparison in receipts.get("public_media_replays", []):
+            if comparison["model"] == model:
+                drafted = comparison["arm_drafted"]
+                lines.append(
+                    f"On {comparison['selected']} previously unresolved public posts, fresh text-only research "
+                    f"drafted on {drafted['text']} and image research on {drafted['images']}. "
+                    f"In {comparison['comparable']} complete pairs, positive prechecks were "
+                    f"{comparison['incumbent_positive']} with text and {comparison['challenger_positive']} "
+                    f"with images ({comparison['errors']} incomplete pairs)."
+                )
         for period, groups in receipts.get("public_media_yield", {}).items():
             for group, counts in groups.items():
                 if counts["attempted"]:

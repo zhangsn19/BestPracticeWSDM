@@ -262,6 +262,37 @@ def experiment_history(db, model, mode="test"):
     return history
 
 
+def media_trial_history(db, model):
+    """Report matched still-image trials to the designer across qualification and public service."""
+    comparisons = []
+    for generation, mode, incumbent, challenger, phase in db.execute(
+        """SELECT generation,mode,incumbent,challenger,phase FROM experiments
+           WHERE model=? AND mode IN ('test','public') ORDER BY generation DESC""",
+        (model,),
+    ):
+        base, alternative = map(ResearchStrategy.decode, (incumbent, challenger))
+        if (
+            base == alternative
+            or replace(base, use_attached_media=alternative.use_attached_media)
+            != alternative
+        ):
+            continue
+        comparisons.append(
+            {
+                "generation": generation,
+                "mode": mode,
+                "phase": phase,
+                "incumbent_images": base.use_attached_media,
+                "challenger_images": alternative.use_attached_media,
+                "screen": tally(observations(db, generation, "screen")),
+                "confirm": tally(observations(db, generation, "confirm")),
+            }
+        )
+        if len(comparisons) == 4:
+            break
+    return comparisons
+
+
 def policy(
     db,
     model,
@@ -308,13 +339,17 @@ def policy(
                 (model, mode),
             )
         ]
+        evidence = dict(feedback or {})
+        if compare_media:
+            evidence["paired_media_trials"] = media_trial_history(db, model)
         challenger, dimension, hypothesis = rsi_feedback.design(
             base,
             used,
             history,
-            feedback or {},
+            evidence,
             rsi_feedback.diagnose(db, model, learning_mode),
             past,
+            compare_media=compare_media,
         )
         design = dimension, hypothesis
     elif not latest and seed and seed.phase in {"screen", "confirm", "quality"}:
