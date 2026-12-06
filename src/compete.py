@@ -205,9 +205,10 @@ def sync(db, log, mode):
             receipt_text = info.get("text")
             digest = sha256(receipt_text.encode()).hexdigest() if receipt_text else None
             rating = quality.receipt_status(note)
-            quality.observe_receipt(
-                db, note, mode, str(post), time.time() - receipt_time(note)
-            )
+            age = time.time() - receipt_time(note)
+            quality.observe_receipt(db, note, mode, str(post), age)
+            if mode == "public":
+                public_evidence_retry.observe_rating(db, str(post), digest, age, rating)
             db.execute(
                 """INSERT INTO submissions(mode,post,stage,at,note_id,rating,receipt_digest)
                           VALUES(?,?,'confirmed',?,?,?,?) ON CONFLICT(mode,post) DO UPDATE SET
@@ -1388,9 +1389,10 @@ def batch(db, args):
                 repeat_page=repeat_page,
                 following=bool(cursor),
             )
-    if mode == "public" and getattr(args, "public_evidence_retry", False) and not args.public_corpus:
-        public_evidence_retry.run(db,args.model,posts,min(args.workers,args.posts-len(candidates)),
-                                  args.log,assess,flush,START,END)
+    reader_query = getattr(args, "public_reader_query_retry", False)
+    if mode == "public" and (reader_query or getattr(args, "public_evidence_retry", False)) and not args.public_corpus:
+        public_evidence_retry.run(db, args.model, posts, min(args.workers, args.posts - len(candidates)),
+                                  args.log, assess, flush, START, END, reader_query=reader_query)
     if path := getattr(args, "skill_memory", None):
         try:
             rsi_feedback.write_skill_memory(
@@ -1471,6 +1473,7 @@ def run(args):
             model=args.model,
             live_enabled=args.publish_when_admitted,
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
+            public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
             test_qualify_score_band=getattr(args, "test_qualify_score_band", False),
             test_fresh_score_band=getattr(args, "test_fresh_score_band", False),
             test_revision_sources=getattr(args, "test_revision_sources", False),
@@ -1555,6 +1558,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--public-evidence-retry", action="store_true",
                         help="Compare fresh searches on still-eligible public posts whose serving attempt lacked evidence.")
+    parser.add_argument("--public-reader-query-retry", action="store_true",
+                        help="Enable public evidence retries and compare query planning with and without reader clues on eligible arrivals.")
     parser.add_argument("--publish-when-admitted", action="store_true")
     parser.add_argument("--recover-test-replay-positives", action="store_true",
                         help="Re-research unsubmitted X-positive cases from completed --test-trait-replays when visible in the test feed.")

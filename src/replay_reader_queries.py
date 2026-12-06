@@ -7,10 +7,8 @@ import sqlite3
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from urllib.parse import urldefrag
 
 import dotenv
 
@@ -19,7 +17,7 @@ import rsi
 from cnapi.get_api_eligible_posts import get_public_page
 from compete import assess
 from iterate import record
-from note_writer.write_note import READER_QUERY_RECIPE, URL_PATTERN, reader_suggestions
+from note_writer.write_note import reader_suggestions
 from retry_yield import read_events
 
 
@@ -34,16 +32,11 @@ def compare(item, policies, order, log):
                 mode="public",
                 trace_stage="reader_query_replay/" + arm,
             )
-            found = {urldefrag(u).url for u in draft.research_urls}
-            cites = (
-                {urldefrag(u).url for u in URL_PATTERN.findall(draft.note.note_text)}
-                if draft.note
-                else set()
-            )
+            found, cited = public_evidence_retry.source_evidence(draft)
             results[arm] = {
                 "outcome": draft.outcome,
-                "returned_source": bool(found),
-                "verified_citing_returned_url": bool(found & cites),
+                "returned_source": found,
+                "verified_citing_returned_url": cited,
                 "drafted": bool(draft.generated or draft.note),
             }
         except Exception as exc:  # noqa: BLE001 -- maintain the denominator after research failures
@@ -107,15 +100,9 @@ def run(db, model, log, *, per_group=8, workers=3, exclude=(), retry_incomplete=
     trial = rsi.latest_trial(db, model, "public")
     if not trial:
         raise ValueError("A formal serving policy is required")
-    base = rsi.ResearchStrategy.decode(trial.serving_policy)
-    base = replace(
-        base,
-        search_recipe=base.search_recipe or READER_QUERY_RECIPE,
-        use_request_suggestions=False,
-    )
     policies = {
-        k: replace(base, reader_query=v).encode()
-        for k, v in (("post_only", False), ("reader_clues", True))
+        arm: public_evidence_retry.policy_for(trial.serving_policy, arm)
+        for arm in public_evidence_retry.QUERY_ARMS
     }
     incomplete = incomplete_pairs(retry_incomplete, model, trial.generation, policies)
     prior = {

@@ -1,16 +1,21 @@
 """Compare fresh source searches on public posts whose original serving attempt lacked evidence."""
 
+import json
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from hashlib import sha256
+from urllib.parse import urldefrag
 
 import rsi
 from iterate import record
-from quality import rate, rating_label
+from note_writer.write_note import READER_QUERY_RECIPE, URL_PATTERN, reader_suggestions
+from quality import PUBLIC_AGE, rate, rating_label
 
 TRIAL = "public_evidence_retry_v1"
+QUERY_ARMS = ("post_only", "reader_clues")
+ORIGINAL_ARMS = ("repeat", "targeted")
 OUTCOMES = ("DRAFT FAILED EVIDENCE CHECK", "NOT ENOUGH EVIDENCE")
 GUIDANCE = (
     "Identify the specific factual premise that could materially change interpretation of the author's claim. "
@@ -25,9 +30,20 @@ def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS public_evidence_retry(
         post TEXT PRIMARY KEY, generation INTEGER NOT NULL, initial TEXT NOT NULL, arm TEXT NOT NULL,
         enrolled REAL NOT NULL, outcome TEXT, generated INTEGER DEFAULT 0, retry_at REAL DEFAULT 0)""")
+    existing = {
+        row[1] for row in db.execute("PRAGMA table_info(public_evidence_retry)")
+    }
+    for column, dtype in (
+        ("frozen_clues", "TEXT"),
+        ("returned_source", "INTEGER"),
+        ("verified_citing_source", "INTEGER"),
+        ("exact_rating_72h", "TEXT"),
+    ):
+        if column not in existing:
+            db.execute(f"ALTER TABLE public_evidence_retry ADD COLUMN {column} {dtype}")
 
 
-def enroll(db, model, now):
+def enroll(db, model, now, reader_contexts=None):
     # Only actual public arrivals with a durable serving decision qualify. The challenger is blinded.
     rows = db.execute(
         """
@@ -46,17 +62,34 @@ def enroll(db, model, now):
         return
     with db:
         for post, generation, initial in rows:
+            if reader_contexts is not None and post not in reader_contexts:
+                continue
+            clues = (
+                reader_suggestions(reader_contexts[post])
+                if reader_contexts is not None
+                else []
+            )
+            arms = QUERY_ARMS if clues else ORIGINAL_ARMS
             count = db.execute(
-                "SELECT count(*) FROM public_evidence_retry WHERE generation=? AND initial=?",
-                (generation, initial),
+                """SELECT count(*) FROM public_evidence_retry
+                   WHERE generation=? AND initial=? AND arm IN (?,?)""",
+                (generation, initial, *arms),
             ).fetchone()[0]
-            # In each consecutive pair, randomize which arrival gets the targeted search first.
-            seed = f"{TRIAL}/{model}/{generation}/{initial}/{count // 2}"
+            trial = TRIAL + "/reader_query" if clues else TRIAL
+            seed = f"{trial}/{model}/{generation}/{initial}/{count // 2}"
             first = sha256(seed.encode()).digest()[0] % 2
-            arm = ("repeat", "targeted")[(first + count) % 2]
+            arm = arms[(first + count) % 2]
             db.execute(
-                "INSERT OR IGNORE INTO public_evidence_retry(post,generation,initial,arm,enrolled) VALUES(?,?,?,?,?)",
-                (post, generation, initial, arm, now),
+                """INSERT OR IGNORE INTO public_evidence_retry(post,generation,initial,arm,enrolled,frozen_clues)
+                   VALUES(?,?,?,?,?,?)""",
+                (
+                    post,
+                    generation,
+                    initial,
+                    arm,
+                    now,
+                    json.dumps(clues) if clues else None,
+                ),
             )
 
 
@@ -64,27 +97,42 @@ def policy_for(base, arm):
     if arm == "repeat":
         return base
     strategy = rsi.ResearchStrategy.decode(base)
+    if arm in QUERY_ARMS:
+        return replace(
+            strategy,
+            search_recipe=strategy.search_recipe or READER_QUERY_RECIPE,
+            use_request_suggestions=False,
+            reader_query=arm == "reader_clues",
+        ).encode()
+    if arm != "targeted":
+        raise ValueError("Unknown public research arm")
     return replace(
         strategy, instruction=(strategy.instruction + "\n" + GUIDANCE).strip()
     ).encode()
 
 
-def run(db, model, posts, limit, log, assess, flush, start, end):
+def source_evidence(draft):
+    returned = {urldefrag(url).url for url in draft.research_urls}
+    cited = URL_PATTERN.findall(draft.note.note_text) if draft.note else ()
+    return bool(returned), any(urldefrag(url).url in returned for url in cited)
+
+
+def run(db, model, posts, limit, log, assess, flush, start, end, *, reader_query=False):
     now = time.time()
     if now >= end:
-        return
-    enroll(db, model, now)
-    if limit <= 0 or not posts:
         return
     current = {
         p.post.post_id: p
         for p in posts
-        if p.post.created_at.timestamp() > now - 8 * 3600
+        if now - 8 * 3600 < p.post.created_at.timestamp() <= now
     }
+    enroll(db, model, now, current if reader_query else None)
+    if limit <= 0 or not current:
+        return
     choices = []
-    for pid, generation, arm, base in db.execute(
+    for pid, generation, arm, base, clues in db.execute(
         """
-            SELECT c.post,c.generation,c.arm,e.incumbent FROM public_evidence_retry c
+            SELECT c.post,c.generation,c.arm,e.incumbent,c.frozen_clues FROM public_evidence_retry c
             JOIN experiments e ON c.generation=e.generation AND e.mode='public' AND e.model=?
             JOIN public_feed_impressions i ON i.post=c.post AND i.created>?
             WHERE (c.outcome IS NULL OR c.outcome='error') AND c.retry_at<=?
@@ -93,7 +141,16 @@ def run(db, model, posts, limit, log, assess, flush, start, end):
         (model, now - 8 * 3600, now),
     ):
         if pid in current:
-            choices.append((current[pid], generation, arm, policy_for(base, arm)))
+            post = current[pid]
+            if arm in QUERY_ARMS:
+                post = post.model_copy(
+                    update={
+                        "note_request_suggestions": [
+                            {"suggestion": clue} for clue in json.loads(clues)
+                        ]
+                    }
+                )
+            choices.append((post, generation, arm, policy_for(base, arm)))
             if len(choices) >= limit:
                 break
     if not choices:
@@ -117,6 +174,9 @@ def run(db, model, posts, limit, log, assess, flush, start, end):
                 draft = None
             done = time.time()
             outcome = draft.outcome if draft else "error"
+            found, cited = (
+                source_evidence(draft) if draft and outcome != "error" else (None, None)
+            )
             generated = bool(draft and (draft.generated or draft.note is not None))
             created = post.post.created_at.timestamp()
             if done >= end or done - created >= 8 * 3600:
@@ -124,8 +184,16 @@ def run(db, model, posts, limit, log, assess, flush, start, end):
             queued = False
             with db:
                 db.execute(
-                    """UPDATE public_evidence_retry SET outcome=?,generated=max(generated,?),retry_at=? WHERE post=?""",
-                    (outcome, generated, done + 900 if outcome == "error" else 0, pid),
+                    """UPDATE public_evidence_retry SET outcome=?,generated=max(generated,?),retry_at=?,
+                       returned_source=?,verified_citing_source=? WHERE post=?""",
+                    (
+                        outcome,
+                        generated,
+                        done + 900 if outcome == "error" else 0,
+                        found,
+                        cited,
+                        pid,
+                    ),
                 )
                 if done < end:
                     db.execute(
@@ -171,6 +239,19 @@ def run(db, model, posts, limit, log, assess, flush, start, end):
                 flush(db, log, "public")
 
 
+def observe_rating(db, post, digest, age, rating):
+    label = rating_label(rating)
+    if not digest or not label or not PUBLIC_AGE <= age < PUBLIC_AGE + 12 * 3600:
+        return
+    db.execute(
+        """UPDATE public_evidence_retry AS c SET exact_rating_72h=?
+           WHERE c.post=? AND c.exact_rating_72h IS NULL
+             AND EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=c.post
+                    AND s.generation=c.generation AND s.arm=?||'/'||c.arm AND s.draft_digest=?)""",
+        (label, post, TRIAL, digest),
+    )
+
+
 def results(db, start, end, now):
     groups = defaultdict(lambda: (Counter(), [], Counter()))
     for (
@@ -181,16 +262,18 @@ def results(db, start, end, now):
         outcome,
         generated,
         stage,
-        grade,
+        exact_rating,
         rating,
+        submitted_at,
+        returned,
+        cited,
     ) in db.execute(
         """
         SELECT c.initial,c.arm,c.enrolled,i.created,c.outcome,c.generated,s.stage,
-               CASE WHEN s.draft_digest=s.receipt_digest THEN q.value END,s.rating
+               c.exact_rating_72h,s.rating,s.at,c.returned_source,c.verified_citing_source
         FROM public_evidence_retry c JOIN public_feed_impressions i USING(post)
         LEFT JOIN submissions s ON s.mode='public' AND c.post=s.post AND s.generation=c.generation
           AND s.arm=?||'/'||c.arm
-        LEFT JOIN official_quality q ON q.mode='public' AND q.post=s.post
     """,
         (TRIAL,),
     ):
@@ -200,6 +283,9 @@ def results(db, start, end, now):
             assigned=1,
             attempted=int(outcome is not None),
             drafted=generated,
+            source_outcome_observed=int(returned is not None),
+            returned_source=int(bool(returned)),
+            verified_citing_returned_url=int(bool(cited)),
             waiting_for_attempt=int(
                 outcome in (None, "error") and created + 8 * 3600 > now and now < end
             ),
@@ -212,15 +298,34 @@ def results(db, start, end, now):
         )
         reasons[outcome or "untried"] += 1
         if stage == "confirmed":
-            grades.append(grade)
+            grades.append(None if exact_rating is None else int(exact_rating == "CRH"))
+            counts.update(
+                exact_nmr_at_72h=int(exact_rating == "NMR"),
+                exact_crnh_at_72h=int(exact_rating == "CRNH"),
+                awaiting_72h=int(
+                    exact_rating is None and now < submitted_at + PUBLIC_AGE
+                ),
+                mature_unobserved=int(
+                    exact_rating is None and now >= submitted_at + PUBLIC_AGE
+                ),
+            )
     return [
         {
             "enrollment_period": period,
             "initial_serving_outcome": initial,
             "research_arm": arm,
+            "comparison": "reader_query" if arm in QUERY_ARMS else "evidence_search",
             **counts,
             "outcomes": dict(reasons),
             "exact_crh_at_72h": rate(grades),
+            "known_72h_crh_yield": {
+                "successful": grades.count(1),
+                "assigned": counts["assigned"],
+                "drafted": counts["drafted"],
+                "confirmed": counts["confirmed"],
+                "awaiting_72h": counts["awaiting_72h"],
+                "mature_unobserved": counts["mature_unobserved"],
+            },
         }
         for (period, initial, arm), (counts, grades, reasons) in sorted(groups.items())
     ]

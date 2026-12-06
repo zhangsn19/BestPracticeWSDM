@@ -1,3 +1,5 @@
+import json
+import sqlite3
 import time
 from argparse import Namespace
 from datetime import UTC, datetime
@@ -73,13 +75,22 @@ class PublicEvidenceRetryTests(TestCase):
     def test_public_batch_uses_remaining_slot_and_joins_exact_mature_receipt(
         self, assess, send, feed, notes
     ):
+        self.args.public_evidence_retry = False
+        self.args.public_reader_query_retry = True
         post = self.post("215")
+        post.note_request_suggestions = [{"suggestion": "private clue"}]
         feed.side_effect = [([], None), ([post], None), ([post], None)]
         note = self.note("215")
         assess.side_effect = [
             compete.Draft(retry.OUTCOMES[0], generated=True),
             compete.Draft("skipped"),
-            compete.Draft("positive", note, 0.2, generated=True),
+            compete.Draft(
+                "positive",
+                note,
+                0.2,
+                generated=True,
+                research_urls=("https://example.org/register#p1",),
+            ),
         ]
         ident = str((int(self.now * 1000) - 1288834974657) << 22)
         send.return_value = {"data": {"id": ident}}
@@ -90,7 +101,11 @@ class PublicEvidenceRetryTests(TestCase):
             assess.call_args.kwargs["trace_stage"].startswith(retry.TRIAL + "/")
         )
         send.assert_called_once_with(note, test_mode=False)
-        self.assertIsNotNone(self.db.execute("SELECT 1 FROM public_media_posts WHERE post='215'").fetchone())
+        self.assertIsNotNone(
+            self.db.execute(
+                "SELECT 1 FROM public_media_posts WHERE post='215'"
+            ).fetchone()
+        )
         self.assertEqual(
             self.db.execute("SELECT count(*) FROM public_attempts").fetchone()[0], 1
         )
@@ -109,18 +124,131 @@ class PublicEvidenceRetryTests(TestCase):
             },
         }
         notes.return_value = [status]
+        with patch("compete.time.time", return_value=self.now + 71 * 3600):
+            early = compete.sync(self.db, self.args.log, "public")[
+                "public_evidence_retry"
+            ][0]
+            self.assertEqual(early["awaiting_72h"], 1)
         with patch("compete.time.time", return_value=self.now + 73 * 3600):
             first = compete.sync(self.db, self.args.log, "public")[
                 "public_evidence_retry"
             ][0]
             self.assertEqual(first["currently_crh"], 1)
             self.assertEqual(first["exact_crh_at_72h"]["pending_or_unknown"], 1)
+            self.assertEqual(first["mature_unobserved"], 1)
             status["info"]["text"] = note.note_text
+            status["info"]["rating_status"] = "NEEDS_MORE_RATINGS"
             matched = compete.sync(self.db, self.args.log, "public")[
                 "public_evidence_retry"
             ][0]
-        self.assertEqual(matched["exact_crh_at_72h"]["successful"], 1)
+        self.assertEqual(matched["exact_crh_at_72h"]["successful"], 0)
+        self.assertEqual(matched["exact_nmr_at_72h"], 1)
+        self.assertEqual(matched["mature_unobserved"], 0)
+        self.assertEqual(matched["comparison"], "reader_query")
+        self.assertEqual(matched["verified_citing_returned_url"], 1)
         self.assertEqual(matched["confirmed"], 1)
+        with patch("compete.time.time", return_value=self.now + 80 * 3600):
+            status["info"]["rating_status"] = "CURRENTLY_RATED_HELPFUL"
+            later = compete.sync(self.db, self.args.log, "public")[
+                "public_evidence_retry"
+            ][0]
+            self.assertEqual(later["currently_crh"], 1)
+            self.assertEqual(later["exact_crh_at_72h"], matched["exact_crh_at_72h"])
+        self.assertNotIn("private clue", self.args.log.read_text())
+
+    def test_visible_reader_cohort_freezes_inputs_across_restart_and_backoff(self):
+        ids = ("legacy", "11", "12", "13", "14", "offpage")
+        for pid in ids:
+            self.seed(pid)
+        self.db.execute(
+            """INSERT INTO public_evidence_retry(post,generation,initial,arm,enrolled,outcome)
+               VALUES(?,?,?,'repeat',?,'NOT ENOUGH EVIDENCE')""",
+            ("legacy", self.trial.generation, retry.OUTCOMES[0], self.now),
+        )
+        visible = [self.post(pid) for pid in ids[:-1]]
+        for post in visible[:3]:
+            post.note_request_suggestions = [
+                {"suggestion": value}
+                for value in ("", "private clue", "x" * 410, "date", "extra")
+            ]
+        assess, send = Mock(side_effect=ConnectionError), Mock()
+
+        def run(db, page, limit, now):
+            with patch("public_evidence_retry.time.time", return_value=now):
+                retry.run(
+                    db,
+                    "fixture",
+                    page,
+                    limit,
+                    self.args.log,
+                    assess,
+                    send,
+                    compete.START,
+                    compete.END,
+                    reader_query=True,
+                )
+
+        run(self.db, visible, 0, self.now)
+        assess.assert_not_called()
+        assigned = dict(self.db.execute("SELECT post,arm FROM public_evidence_retry"))
+        self.assertCountEqual([assigned["11"], assigned["12"]], retry.QUERY_ARMS)
+        self.assertCountEqual([assigned["13"], assigned["14"]], retry.ORIGINAL_ARMS)
+        self.assertEqual(assigned["legacy"], "repeat")
+        self.assertNotIn("offpage", assigned)
+        query_posts = visible[1:3]
+        for post in query_posts:
+            post.note_request_suggestions = []
+        db = rsi.connect(self.root / "writer.db")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        run(db, [], 2, self.now)
+        assess.assert_not_called()
+        run(db, query_posts, 2, self.now)
+        run(db, query_posts, 2, self.now + 100)
+        self.assertEqual(assess.call_count, 2)
+        assess.side_effect = None
+        assess.return_value = compete.Draft(
+            "DRAFT FAILED EVIDENCE CHECK",
+            generated=True,
+            research_urls=("https://example.org/source",),
+        )
+        run(db, query_posts, 2, self.now + 901)
+        run(db, query_posts, 2, self.now + 902)
+        self.assertEqual(assess.call_count, 4)
+        for call in assess.call_args_list:
+            post, _, policy = call.args
+            self.assertEqual(
+                retry.reader_suggestions(post), ["private clue", "x" * 400, "date"]
+            )
+            strategy = rsi.ResearchStrategy.decode(policy)
+            self.assertEqual(
+                strategy.reader_query, assigned[post.post.post_id] == "reader_clues"
+            )
+            self.assertFalse(strategy.use_request_suggestions)
+            self.assertEqual(strategy.search_recipe, retry.READER_QUERY_RECIPE)
+        report = retry.results(db, compete.START, compete.END, self.now + 902)
+        for group in (g for g in report if g["comparison"] == "reader_query"):
+            self.assertEqual(group["returned_source"], 1)
+            self.assertEqual(group["verified_citing_returned_url"], 0)
+            self.assertEqual(group["known_72h_crh_yield"]["drafted"], 1)
+        self.assertNotIn("private clue", json.dumps(report) + self.args.log.read_text())
+        send.assert_not_called()
+
+    def test_old_assignments_keep_unmeasured_source_and_grade(self):
+        with sqlite3.connect(":memory:") as db:
+            db.execute("""CREATE TABLE public_evidence_retry(post TEXT PRIMARY KEY, generation INTEGER,
+                       initial TEXT, arm TEXT, enrolled REAL, outcome TEXT, generated INTEGER, retry_at REAL)""")
+            db.execute(
+                "INSERT INTO public_evidence_retry VALUES('old',12,'initial','targeted',10,'positive',1,0)"
+            )
+            retry.initialize(db)
+            retry.initialize(db)
+            self.assertEqual(
+                db.execute(
+                    "SELECT arm,outcome,frozen_clues,returned_source,exact_rating_72h FROM public_evidence_retry"
+                ).fetchone(),
+                ("targeted", "positive", None, None, None),
+            )
 
     def test_assignments_are_blind_balanced_and_disjoint_from_first_page_and_test(self):
         old = rsi.policy(self.db, "fixture", mode="test")

@@ -801,6 +801,14 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                 f"Exact-text 72-hour CRH was {grade['successful']}/{grade['resolved']} with "
                 f"{grade['pending_or_unknown']} pending or unlinked."
             )
+            if group.get("comparison") == "reader_query":
+                lines.append(
+                    f"In the {group['research_arm']} query group, {group['returned_source']} of "
+                    f"{group['source_outcome_observed']} measured searches found a source. "
+                    f"{group['verified_citing_returned_url']} verified drafts cited one. "
+                    f"Known 72-hour CRHs total {grade['successful']} across {group['assigned']} "
+                    f"assigned posts and {group['drafted']} drafted posts."
+                )
         if activity := receipts.get("weekly_prize_activity"):
             lines.append(
                 f"Weekly prize activity has {activity['weeks_met']} of {activity['required_weeks']} "
