@@ -55,4 +55,4 @@ class WriterSmokeTest(TestCase):
         self.search.side_effect = [self.draft, TimeoutError()]
         result = research_post_and_write_note(self.post)
         self.assertIsNone(result.note)
-        self.assertEqual(result.error, "Research failed (TimeoutError)")
+        self.assertEqual(result.error, "Evidence check failed (TimeoutError)")

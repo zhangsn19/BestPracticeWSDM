@@ -54,6 +54,8 @@ If the post may need a community note, but you weren't able to find enough concr
 write an ironclad community note, then your decision should be \
 "{NOT_ENOUGH_EVIDENCE}".
 
+Write in the neutral third person. Attribute statements to their source, distinguishing what a named source said from what can be independently established. Never copy a source's first-person voice, apology, sign-off or handle. State when the source made the statement if the timeline is material.\
+
 If you are writing a note, don't preface it with anything like "Community Note:". Just write the note.
 
 If you are writing a note, also identify which of the following misleading_tags apply to the post and note. \
@@ -76,6 +78,8 @@ Post:
 
 def _get_post_with_context_description_for_prompt(post_with_context: PostWithContext) -> str:
     description = f"""Post ID: {post_with_context.post.post_id}
+Posted at: {post_with_context.post.created_at.isoformat()}
+Media types: {", ".join(media.media_type for media in post_with_context.post.media) or "none"}
 Post text:
 ```
 {post_with_context.post.text}
@@ -95,6 +99,15 @@ Post text:
 ```
 """
 
+    source_leads = [
+        item["url"] for item in post_with_context.suggested_source_links_with_counts
+        if isinstance(item.get("url"), str)
+    ][:3]
+    if source_leads:
+        description += (
+            "Unverified source leads from note requests. Use them only after checking them: "
+            + json.dumps(source_leads) + "\n"
+        )
     return description
 
 
@@ -125,6 +138,7 @@ def research_post_and_write_note(post_with_context: PostWithContext) -> NoteResu
     description = _get_post_with_context_description_for_prompt(post_with_context)
     context = {"post": post_with_context, "context_description": description}
 
+    draft = None
     try:
         response = get_grok_search_json_response(
             _get_prompt_for_note_writing(description), NOTE_RESPONSE_SCHEMA
@@ -147,4 +161,5 @@ def research_post_and_write_note(post_with_context: PostWithContext) -> NoteResu
         )
         return NoteResult(**context, note=note)
     except Exception as exc:
-        return NoteResult(**context, error=f"Research failed ({type(exc).__name__})")
+        stage = "Evidence check" if draft is not None else "Research"
+        return NoteResult(**context, draft=draft, error=f"{stage} failed ({type(exc).__name__})")
