@@ -63,8 +63,23 @@ class SubmittedScoreTests(TestCase):
         add("public", "at_cutoff", start, None, [(-3, 0.5, "match")])
         add("public", "young", now - 3600, None, [(-3, 0.7, "match")])
         add("public", "unlinked", start, None, [(2, 0.99, "match"), (-2, 0.3, "wrong")])
+        for event in events:
+            event["draft_ranker_shadow"] = {
+                "model_id": "fixture",
+                "value": 1.0,
+                "above_training_median": True,
+            }
+        events.append({**events[0], "draft_hash": "another", "verified": False})
         log.write_text("".join(json.dumps(e) + "\n" for e in events))
         report = audit(db, log, start, compete.END, now)
+        shadow = report["draft_ranker_shadow"]["fixture"]
+        self.assertEqual(
+            shadow["coverage"]["public"]["posts_with_multiple_versions"], 1
+        )
+        self.assertEqual(shadow["coverage"]["test"]["posts_with_multiple_versions"], 0)
+        scored = shadow["official_by_period"]["scoring"]["above_training_median"]
+        self.assertEqual((scored["exact_submissions"], scored["too_young"]), (3, 1))
+        self.assertEqual(scored["official_quality"]["resolved"], 1)
         self.assertEqual(report["comparison_threshold"], 0.5)
         self.assertEqual(report["qualification_scores_for_median"], 2)
         self.assertEqual(

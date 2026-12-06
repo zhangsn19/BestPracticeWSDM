@@ -23,29 +23,36 @@ def audit(db, log, start, end, now):
     ).fetchall()
     at_by_text = {(m, p, receipt): at for m, p, at, _, receipt, _ in rows if receipt}
     prechecks = defaultdict(set)
-    events = read_events(log) if at_by_text and log.is_file() else ()
+    shadow_texts = defaultdict(set)
+    receipt_predictions = defaultdict(lambda: defaultdict(set))
+    events = read_events(log) if log.is_file() else ()
     for event in events:
         if event.get("event") != "draft_attempt" or event.get("verified") is not True:
             continue
         key = (event.get("mode"), event.get("post_id"), event.get("draft_hash"))
         score = event.get("score")
-        if (
-            key not in at_by_text
-            or type(score) not in (float, int)
-            or not math.isfinite(score)
-        ):
-            continue
         try:
             timestamp = datetime.fromisoformat(event["at"])
         except (KeyError, TypeError, ValueError):
             continue
-        if timestamp.tzinfo and timestamp.timestamp() <= at_by_text[key]:
+        if not timestamp.tzinfo or timestamp.timestamp() > now:
+            continue
+        prior = key in at_by_text and timestamp.timestamp() <= at_by_text[key]
+        prediction = event.get("draft_ranker_shadow") or {}
+        model = prediction.get("model_id")
+        above = prediction.get("above_training_median")
+        if model and type(above) is bool and all(key):
+            shadow_texts[model, key[0]].add((key[1], key[2]))
+            if prior:
+                receipt_predictions[key][model].add(above)
+        if prior and type(score) in (float, int) and math.isfinite(score):
             prechecks[key].add(score)
 
     first_public = min((r[2] for r in rows if r[0] == "public"), default=math.inf)
     samples = defaultdict(list)
     attribution = defaultdict(Counter)
     calibration = []
+    shadow_receipts = defaultdict(list)
     for mode, post, at, local, receipt, value in rows:
         if mode == "test":
             period = "qualification"
@@ -57,6 +64,14 @@ def audit(db, log, start, end, now):
             continue
         stats = attribution[period]
         stats["confirmed"] += 1
+        if receipt and local == receipt:
+            for ident, bands in receipt_predictions.get(
+                (mode, post, receipt), {}
+            ).items():
+                if len(bands) == 1:
+                    shadow_receipts[ident, period, next(iter(bands))].append(
+                        (mode == "test" or now - at >= PUBLIC_AGE, value)
+                    )
         scores = prechecks.get((mode, post, receipt), set())
         if not receipt:
             stats["receipt_text_unavailable"] += 1
@@ -79,6 +94,33 @@ def audit(db, log, start, end, now):
         "selection": "Positive qualification scores from exact receipt-text matches before the first confirmed public note. Compare the serving gate (>0) and scores strictly above this median.",
         "endpoint": "Joint three High for test notes and CRH observed at 72–84 hours for mature public submissions. Only confirmed submissions can have an official outcome here.",
     }
+    shadow = {}
+    for (ident, mode), texts in sorted(shadow_texts.items()):
+        counts = Counter(post for post, digest in texts)
+        item = shadow.setdefault(ident, {"coverage": {}, "official_by_period": {}})
+        item["coverage"][mode] = {
+            "verified_draft_versions": len(texts),
+            "posts": len(counts),
+            "posts_with_multiple_versions": sum(n >= 2 for n in counts.values()),
+        }
+        for period in (
+            ("qualification",) if mode == "test" else ("before_scoring", "scoring")
+        ):
+            groups = {}
+            for above, label in (
+                (False, "through_training_median"),
+                (True, "above_training_median"),
+            ):
+                data = shadow_receipts[ident, period, above]
+                groups[label] = {
+                    "exact_submissions": len(data),
+                    "too_young": sum(not mature for mature, _ in data),
+                    "official_quality": rate(
+                        [value for mature, value in data if mature]
+                    ),
+                }
+            item["official_by_period"][period] = groups
+    report["draft_ranker_shadow"] = shadow
     for period in ("qualification", "before_scoring", "scoring"):
         groups = {"nonpositive": [], "positive": []}
         if cutoff is not None:

@@ -239,6 +239,18 @@ def operational(directory, mode):
         except (ValueError, KeyError, TypeError):
             pass
     wording = directory / "public-length-pairs.json"
+    ranker = directory / "public-draft-ranker.json"
+    if ranker.is_file():
+        try:
+            public = json.loads(ranker.read_text())
+            feedback["external_draft_ranker"] = {
+                key: public[key] for key in (
+                    "snapshot", "model_id", "endpoint", "limits", "training_pairs", "holdout",
+                    "within_five_minutes", "shared_url", "same_url_set",
+                )
+            }
+        except (ValueError, KeyError, TypeError):
+            pass
     reasons = directory / "public-early-rating-reasons.json"
     if reasons.is_file():
         try:

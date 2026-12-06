@@ -20,6 +20,7 @@ import dotenv
 import author_context
 import evidence_retry
 import public_corpus
+import public_draft_ranker
 import quality
 import replay_recheck
 import research_plan
@@ -409,6 +410,10 @@ def assess(
         revision_hint=revision_hint,
     )
     text = result.note.note_text if result.note else result.draft
+    shadow = (
+        public_draft_ranker.shadow_prediction(Path(log).with_name("public-draft-ranker.json"), text)
+        if result.note else None
+    )
     score = None
     if result.note is None:
         outcome = "error" if result.error else result.refusal or "error"
@@ -449,6 +454,7 @@ def assess(
         outcome=outcome,
         draft_hash=sha256(text.encode()).hexdigest() if text else None,
         verified=result.note is not None,
+        **({"draft_ranker_shadow": shadow} if shadow else {}),
         **({"preliminary_source_urls": len(set(research_urls))}
            if strategy.search_recipe and rejected is None else {}),
         **({"preliminary_queries": query_counts} if query_counts else {}),
