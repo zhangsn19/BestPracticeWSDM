@@ -31,4 +31,4 @@ uv run --locked python src/check_scores.py
 
 ## 持续质量试跑
 
-`uv run --locked python src/iterate.py --evaluate` 读取资格赛 feed，交替测试配置的模型，并把帖子 ID、草稿和每项判断追加到 .run/quality.jsonl。至少一条草稿通过格式与证据核验后结束本轮，另外可向 X 请求 claim-opinion 分数。这个入口不发布注释。每轮从当前 feed 取样，日志保留在本地。
+`uv run --locked python src/iterate.py --evaluate` 读取资格赛 feed，交替测试配置的模型，并把帖子 ID、草稿和每项判断追加到 .run/quality.jsonl。至少一条草稿通过格式与证据核验后结束本轮。使用 --evaluate 时，还要求该草稿的 X claim-opinion 分数大于零。这个入口不发布注释。每轮从当前 feed 取样，日志保留在本地。

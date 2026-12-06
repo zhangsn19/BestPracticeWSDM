@@ -33,8 +33,10 @@ def evaluate(log, note):
         score = response["data"]["claim_opinion_score"]
     except Exception as exc:
         record(log, event="evaluation_error", post_id=note.post_id, reason=str(exc))
+        return None
     else:
         record(log, event="evaluation", post_id=note.post_id, claim_opinion_score=score)
+        return score
 
 
 def run(args):
@@ -68,13 +70,15 @@ def run(args):
                     draft=result.note.note_text if result.note else result.draft,
                     outcome="passed" if result.note else result.refusal or result.error,
                 )
-                if result.note:
-                    passed.append(result.note)
-                    if len(passed) == 1:
-                        record(args.log, event="target_reached", post_id=result.note.post_id)
-                    if args.evaluate:
-                        evaluate(args.log, result.note)
-
+                if result.note is None:
+                    continue
+                if args.evaluate:
+                    score = evaluate(args.log, result.note)
+                    if score is None or score <= 0:
+                        continue
+                passed.append(result.note)
+                if len(passed) == 1:
+                    record(args.log, event="target_reached", post_id=result.note.post_id)
         if passed:
             return 0
         if round_index + 1 < args.rounds:

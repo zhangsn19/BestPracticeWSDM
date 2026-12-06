@@ -54,7 +54,7 @@ If the post may need a community note, but you weren't able to find enough concr
 write an ironclad community note, then your decision should be \
 "{NOT_ENOUGH_EVIDENCE}".
 
-Write in the neutral third person. Attribute statements to their source, distinguishing what a named source said from what can be independently established. Never copy a source's first-person voice, apology, sign-off or handle. State when the source made the statement if the timeline is material.\
+Write in the neutral third person. Attribute statements to their source, distinguishing what a named source said from what can be independently established. Never copy a source's first-person voice, apology, sign-off or handle. Restrict the note to the verifiable point that changes how readers interpret the post. Avoid theological, political, moral and legal interpretation, narrative extras and blanket judgments when the necessary correction is a narrow fact. State when the source made the statement if the timeline is material.\
 
 If you are writing a note, don't preface it with anything like "Community Note:". Just write the note.
 
