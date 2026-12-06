@@ -43,6 +43,11 @@ def initialize(db):
             PRIMARY KEY(mode,post)
         );
     """)
+    if "policy_id" not in {
+        row[1] for row in db.execute("PRAGMA table_info(submissions)")
+    }:
+        with db:
+            db.execute("ALTER TABLE submissions ADD COLUMN policy_id TEXT")
 
 
 def setting(db, key, default=None):
@@ -102,6 +107,31 @@ def sync(db, log, mode):
                 if START <= receipt_time(n) < END
             )
         )
+        # The public arm always serves the incumbent. Group by its actual content across
+        # experiments to give reflection comparable ages, even while challengers change.
+        cohorts = Counter()
+        query = """SELECT e.model,s.policy_id,s.rating,s.at
+                   FROM submissions s JOIN experiments e ON e.generation=s.generation
+                   WHERE s.mode='public' AND s.stage='confirmed' AND s.at>=? AND s.at<?"""
+        for row in db.execute(query, (START, END)):
+            policy_id = row["policy_id"] or "unknown"
+            age = time.time() - row["at"]
+            cohort = (
+                "under_24h"
+                if age < 86400
+                else ("1_to_7d" if age < 604800 else "over_7d")
+            )
+            cohorts[row["model"], policy_id, cohort, row["rating"] or "unknown"] += 1
+        metrics["ratings_by_policy_and_age"] = [
+            {
+                "model": model,
+                "policy": policy_id,
+                "age": age,
+                "rating": rating,
+                "count": n,
+            }
+            for (model, policy_id, age, rating), n in sorted(cohorts.items())
+        ]
     save(db, "feedback_" + mode, metrics)
     record(log, event="official_receipts", mode=mode, **metrics)
     return metrics
@@ -115,8 +145,13 @@ class Draft:
 
 
 def assess(post, log, hint="", rejected=None):
+    instruction, use_leads = rsi.research_settings(hint)
     result = research_post_and_write_note(
-        post, research_hint=hint, rejected=rejected, claim_first=True
+        post,
+        research_hint=instruction,
+        use_request_suggestions=use_leads,
+        rejected=rejected,
+        claim_first=True,
     )
     if result.note is None:
         return Draft("error" if result.error else result.refusal or "error")
@@ -188,9 +223,13 @@ def remember(db, mode, post, trial, result, work_key=None):
             ),
         )
         if decision.outcome == "positive":
+            policy = (
+                trial.challenger if arm.startswith("challenger") else trial.incumbent
+            )
+            policy_id = sha256(policy.encode()).hexdigest()[:12]
             db.execute(
                 """INSERT OR IGNORE INTO submissions
-                          (mode,post,generation,arm,body,stage,at,created) VALUES(?,?,?,?,?,'ready',?,?)""",
+                          (mode,post,generation,arm,body,stage,at,created,policy_id) VALUES(?,?,?,?,?,'ready',?,?,?)""",
                 (
                     mode,
                     post_id,
@@ -199,6 +238,7 @@ def remember(db, mode, post, trial, result, work_key=None):
                     decision.note.model_dump_json(),
                     time.time(),
                     post.post.created_at.timestamp(),
+                    policy_id,
                 ),
             )
 

@@ -56,3 +56,11 @@ class WriterSmokeTest(TestCase):
         result = research_post_and_write_note(self.post)
         self.assertIsNone(result.note)
         self.assertEqual(result.error, "Evidence check failed (TimeoutError)")
+
+    def test_reader_leads_only_reach_research_when_enabled(self):
+        self.post.note_request_suggestions = [{"suggestion": "fictional reader observation"}]
+        self.search.side_effect = [self.draft, {"supported": True}, self.draft, {"supported": True}]
+        self.assertIsNotNone(research_post_and_write_note(self.post).note)
+        self.assertIsNotNone(research_post_and_write_note(self.post, use_request_suggestions=True).note)
+        prompts = [call.args[0] for call in self.search.call_args_list]
+        self.assertEqual(["fictional reader observation" in p for p in prompts], [False, False, True, False])

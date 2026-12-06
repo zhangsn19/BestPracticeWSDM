@@ -87,8 +87,7 @@ def _parse_posts_eligible_response(resp: Dict) -> List[PostWithContext]:
         post = _parse_individual_post(item, media_by_key)
 
         # What people who requested a note on this post suggested. These are un-vetted user input.
-        # They are stored on PostWithContext but not yet used by the note writer; to use them,
-        # add them to the post description in note_writer/write_note.py.
+        # The RSI research strategy may use suggestions as search leads.
         note_request_suggestions = item.get("note_request_suggestions", [])  # [{"suggestion_id": str, "suggestion": str}]
         suggested_source_links_with_counts = item.get("suggested_source_links_with_counts", [])  # [{"url": str, "count": str}]
 

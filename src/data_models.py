@@ -48,7 +48,7 @@ class PostWithContext(BaseModel):
     post: Post
     quoted_post: Optional[Post] = None
     in_reply_to_post: Optional[Post] = None
-    # From the note requests on this post (un-vetted user input). Not yet used by the note writer.
+    # From the note requests on this post (un-vetted user input). Available as optional research leads.
     # note_request_suggestions: [{"suggestion_id": str, "suggestion": str}]
     note_request_suggestions: List[Dict[str, Any]] = []
     # suggested_source_links_with_counts: [{"url": str, "count": str}]

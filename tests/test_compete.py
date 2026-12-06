@@ -75,6 +75,23 @@ class CompetitionTests(TestCase):
         self.assertEqual(child.incumbent, trial.challenger)
         self.assertNotEqual(child.generation, trial.generation)
 
+    @patch("rsi.get_grok_search_json_response")
+    def test_reflection_changes_only_retrieval_input_or_wording(self, generate):
+        generate.return_value = {
+            "instruction": "new instruction",
+            "use_request_suggestions": True,
+        }
+        variant = rsi.reflect("existing instruction", [], {})
+        self.assertEqual(rsi.research_settings(variant), ("existing instruction", True))
+        generate.return_value = {
+            "instruction": "new instruction",
+            "use_request_suggestions": True,
+        }
+        self.assertEqual(
+            rsi.research_settings(rsi.reflect(variant, [], {})),
+            ("new instruction", True),
+        )
+
     def test_tied_strategy_retains_incumbent_on_resume(self):
         trial = rsi.policy(self.db, "fixture")
         for i in range(12):

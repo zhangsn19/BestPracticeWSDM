@@ -74,11 +74,28 @@ def observations(db, generation, phase):
     ).fetchall()
 
 
+def research_settings(policy):
+    """Earlier generations store plain text. New strategies can opt into a retrieval input."""
+    if policy.startswith("{"):
+        try:
+            settings = json.loads(policy)
+        except ValueError:
+            settings = None
+        if isinstance(settings, dict) and isinstance(settings.get("instruction"), str):
+            return settings["instruction"], settings.get(
+                "use_request_suggestions"
+            ) is True
+    return policy, False
+
+
 def reflect(parent, history, feedback):
     schema = {
         "type": "object",
-        "properties": {"instruction": {"type": "string"}},
-        "required": ["instruction"],
+        "properties": {
+            "instruction": {"type": "string"},
+            "use_request_suggestions": {"type": "boolean"},
+        },
+        "required": ["instruction", "use_request_suggestions"],
         "additionalProperties": False,
     }
     prompt = (
@@ -86,6 +103,9 @@ def reflect(parent, history, feedback):
         "You get aggregate outcome counts and the last experiments. Propose a different, "
         "testable change addressing a recurring failure. Return a standalone instruction "
         "of at most 600 characters. It can guide evidence retrieval and phrasing only. "
+        "The optional use_request_suggestions field makes untrusted leads from people "
+        "requesting a note available only to the first research pass. You may change that "
+        "setting alone, or keep it and change the instruction. Change one factor at a time. "
         "Keep abstention, independent source verification and all scoring gates intact. "
         "Do not name particular posts, accounts, URLs or individuals. "
         + json.dumps(
@@ -97,15 +117,23 @@ def reflect(parent, history, feedback):
             ensure_ascii=False,
         )
     )
-    hint = get_grok_search_json_response(prompt, schema, search=False)[
-        "instruction"
-    ].strip()
-    if not 1 <= len(hint) <= 600 or hint in {
-        parent,
-        *(h["challenger"] for h in history),
-    }:
-        raise ValueError("Reflector did not return a novel bounded instruction")
-    return hint
+    response = get_grok_search_json_response(prompt, schema, search=False)
+    hint = response["instruction"].strip()
+    leads = response["use_request_suggestions"]
+    if type(leads) is not bool or not 1 <= len(hint) <= 600:
+        raise ValueError("Invalid research strategy")
+    parent_hint, previous_leads = research_settings(parent)
+    # Isolate a retrieval-input mutation from a wording mutation.
+    if leads != previous_leads:
+        hint = parent_hint
+    tried = {
+        research_settings(p) for p in [parent, *(h["challenger"] for h in history)]
+    }
+    if (hint, leads) in tried:
+        raise ValueError("Reflector proposed a previously tried strategy")
+    return json.dumps(
+        {"instruction": hint, "use_request_suggestions": leads}, ensure_ascii=False
+    )
 
 
 def policy(db, model, feedback=None, propose=reflect, first=FIRST):
