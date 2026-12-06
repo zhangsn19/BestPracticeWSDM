@@ -266,8 +266,10 @@ class Draft:
     generated: bool = False
 
 
-def assess(post, log, hint="", rejected=None, mode="test"):
+def assess(post, log, hint="", rejected=None, mode="test", *, image_inputs=None):
     strategy = rsi.ResearchStrategy.decode(hint)
+    if image_inputs is None:
+        image_inputs = attached_images(post) if strategy.use_attached_media else ()
     result = research_post_and_write_note(
         post,
         research_hint=strategy.instruction,
@@ -277,6 +279,7 @@ def assess(post, log, hint="", rejected=None, mode="test"):
         search_recipe=strategy.search_recipe,
         rejected=rejected,
         claim_first=True,
+        image_inputs=image_inputs,
     )
     text = result.note.note_text if result.note else result.draft
     score = None
@@ -294,9 +297,7 @@ def assess(post, log, hint="", rejected=None, mode="test"):
         mode=mode,
         post_id=post.post.post_id,
         stage="rewrite" if rejected is not None else "initial",
-        attached_images=len(attached_images(post))
-        if strategy.use_attached_media
-        else 0,
+        attached_images=len(image_inputs),
         policy_id=sha256(hint.encode()).hexdigest()[:12],
         outcome=outcome,
         draft_hash=sha256(text.encode()).hexdigest() if text else None,
@@ -617,16 +618,18 @@ def recovery_batch(db, args, posts, mode):
         pid = post.post.post_id
         eligible = db.execute(
             """
-            WITH prior AS (
-                SELECT generation FROM qualification_history WHERE post=:post AND outcome<>'error'
-                UNION SELECT generation FROM pairs WHERE model=:model AND post=:post
+            WITH runs AS (
+                SELECT generation,phase FROM qualification_history WHERE post=:post AND outcome<>'error'
+                UNION ALL SELECT generation,'paired' FROM pairs WHERE model=:model AND post=:post
             ), exposures AS (
-                SELECT e.* FROM prior p JOIN experiments e USING(generation) WHERE e.model=:model
+                SELECT e.generation,e.incumbent,e.challenger,r.phase
+                FROM runs r JOIN experiments e USING(generation) WHERE e.model=:model
             )
             SELECT 1 FROM work w WHERE w.mode=:work AND w.post=:post AND w.retry_at IS NULL
-              AND EXISTS (SELECT 1 FROM exposures WHERE generation<:generation)
-              AND NOT EXISTS (SELECT 1 FROM exposures WHERE generation>=:generation
-                              OR incumbent=:policy OR challenger=:policy)
+              AND EXISTS (SELECT 1 FROM exposures)
+              AND NOT EXISTS (SELECT 1 FROM exposures WHERE generation>:generation OR incumbent=:policy
+                              OR (challenger=:policy AND (generation<>:generation
+                                  OR phase NOT IN ('screen','confirm','quality'))))
               AND NOT EXISTS (SELECT 1 FROM submissions WHERE mode='test' AND post=:post)
               AND NOT EXISTS (SELECT 1 FROM quality_assignments WHERE generation=:generation AND mode='test' AND post=:post)
               AND NOT EXISTS (SELECT 1 FROM work WHERE mode=:key AND post=:post AND (retry_at IS NULL OR retry_at>:now))

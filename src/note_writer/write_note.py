@@ -287,9 +287,12 @@ def research_post_and_write_note(
     revisit_sources: bool = False,
     separate_research: bool = False,
     search_recipe: str = "",
+    image_inputs: tuple[tuple[str, str], ...] | None = None,
 ) -> NoteResult:
     description = _get_post_with_context_description_for_prompt(post_with_context)
-    images = attached_images(post_with_context) if use_attached_media else ()
+    images = image_inputs if image_inputs is not None else (
+        attached_images(post_with_context) if use_attached_media else ()
+    )
     context = {"post": post_with_context, "context_description": description}
 
     draft = None

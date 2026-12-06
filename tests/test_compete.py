@@ -439,6 +439,41 @@ class CompetitionTests(TestCase):
             compete.recovery_batch(self.db, self.args, [self.post], "test")
         )
 
+    def test_recovery_treats_current_unpaired_incumbent_as_unexposed(self):
+        self.args.model, self.args.public_corpus, self.args.learn_from_feedback = (
+            "fixture",
+            False,
+            True,
+        )
+        trial = rsi.policy(self.db, "fixture")
+        self.db.execute("UPDATE experiments SET phase='quality'")
+        self.db.execute("INSERT INTO work VALUES('test/fixture','55',NULL)")
+        self.db.execute(
+            "INSERT INTO qualification_history VALUES('55',?,'confirm','skipped')",
+            (trial.generation,),
+        )
+
+        def recover():
+            return compete.recovery_batch(self.db, self.args, [self.post], "test")
+
+        targets, _, recovery = recover()
+        self.assertEqual(list(targets), ["55"])
+        self.assertEqual(recovery.incumbent, trial.challenger)
+        rsi.observe(self.db, trial, "55", "nonpositive", "nonpositive")
+        self.assertIsNone(recover())
+        self.db.execute("DELETE FROM pairs")
+        self.db.execute(
+            "INSERT INTO quality_assignments(generation,mode,post,arm) VALUES(?,'test','55','incumbent')",
+            (trial.generation,),
+        )
+        self.assertIsNone(recover())
+        self.db.execute("DELETE FROM quality_assignments")
+        self.db.execute(
+            "INSERT INTO qualification_history VALUES('55',?,'recovery','skipped')",
+            (trial.generation,),
+        )
+        self.assertIsNone(recover())
+
     def test_unpaired_completed_work_can_be_recovered_without_entering_quality_trial(
         self,
     ):

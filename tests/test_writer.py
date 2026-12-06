@@ -37,6 +37,13 @@ class WriterSmokeTest(TestCase):
             research_post_and_write_note(self.post).refusal, "DRAFT FAILED EVIDENCE CHECK"
         )
 
+    def test_sampled_stills_reach_both_research_and_verification(self):
+        frames = (("Original post, sampled still at 1.0s; audio unavailable.", "data:image/jpeg;base64,fixture"),)
+        self.search.side_effect = [self.draft, {"supported": False}]
+        result = research_post_and_write_note(self.post, image_inputs=frames)
+        self.assertEqual(result.refusal, "DRAFT FAILED EVIDENCE CHECK")
+        self.assertEqual([c.kwargs["images"] for c in self.search.call_args_list], [frames, frames])
+
     def test_bad_format_skips_second_search(self):
         for draft in ("No citation", "x" * 281 + " https://example.org/calendar"):
             with self.subTest(draft=draft):
