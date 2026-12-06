@@ -86,12 +86,22 @@ def initialize(db):
 
     db.execute("""CREATE TABLE IF NOT EXISTS revision_pilot_inputs(
         model TEXT,trait TEXT,post TEXT,draft TEXT,score REAL,PRIMARY KEY(model,trait,post))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS revision_pilot_released_inputs(
+        model TEXT,trait TEXT,post TEXT,draft TEXT,score REAL,PRIMARY KEY(model,trait,post))""")
 
 
 def freeze_inputs(db, pilot, model):
     # Capture candidates before this page's evaluations can evict them. Existing
     # assignments and submissions already have durable records of their own.
     with db:
+        used = db.execute("SELECT count(*) FROM revision_pilot WHERE model=? AND trait=?",
+                          (model, pilot.trait)).fetchone()[0]
+        if used >= LIMIT:
+            db.execute("""INSERT OR IGNORE INTO revision_pilot_released_inputs
+                          SELECT model,trait,post,draft,score FROM revision_pilot_inputs WHERE model=? AND trait=?""",
+                       (model,pilot.trait))
+            db.execute("DELETE FROM revision_pilot_inputs WHERE model=? AND trait=?", (model, pilot.trait))
+            return
         db.execute(
             """DELETE FROM revision_pilot_inputs WHERE model=? AND trait=?
                     AND EXISTS(SELECT 1 FROM submissions s WHERE s.mode='test'
@@ -112,6 +122,8 @@ def freeze_inputs(db, pilot, model):
            FROM learning_examples e WHERE model=? AND mode='test' AND positive=0
            AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='test' AND s.post=e.post)
            AND NOT EXISTS(SELECT 1 FROM revision_pilot p WHERE p.model=e.model AND p.trait=? AND p.post=e.post)
+           AND NOT EXISTS(SELECT 1 FROM revision_pilot p WHERE p.model=e.model AND p.post=e.post
+                          AND (p.outcome IS NULL OR p.outcome='error'))
            AND NOT EXISTS(SELECT 1 FROM research_trait_cases r WHERE r.model=e.model AND r.post=e.post
                           AND (r.outcome IS NULL OR r.outcome='error'))
            AND NOT EXISTS(SELECT 1 FROM revision_pilot_inputs p WHERE p.model=e.model AND p.trait=? AND p.post=e.post))

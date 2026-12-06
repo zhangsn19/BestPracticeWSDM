@@ -26,6 +26,7 @@ import replay_recheck
 import research_plan
 import research_trait
 import revision_pilot
+import revision_sources
 import rsi
 import rsi_feedback
 import score_outcomes
@@ -59,6 +60,7 @@ def initialize(db):
     quality.initialize(db)
     evidence_retry.initialize(db)
     revision_pilot.initialize(db)
+    revision_sources.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS work (
@@ -225,6 +227,9 @@ def sync(db, log, mode):
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
     if mode == "test":
+        metrics["revision_source_scope"] = {
+            m: revision_sources.results(db, m) for (m,) in db.execute("SELECT model FROM revision_source_runs")
+        }
         metrics["positive_replay_rechecks"] = replay_recheck.results(db)
         metrics["qualification_query_routes"] = research_plan.query_results(db, log)
         metrics["test_submission_age"] = quality.test_submission_age(db)
@@ -379,6 +384,7 @@ def assess(
     revision_hint="",
     require_changed_text=False,
     previously_scored_hashes=(),
+    revision_source_scope=None,
 ):
     strategy = rsi.ResearchStrategy.decode(hint)
     if image_inputs is None:
@@ -408,6 +414,7 @@ def assess(
         open_citations=strategy.open_citations,
         research_model=research_model,
         revision_hint=revision_hint,
+        revision_source_scope=revision_source_scope,
     )
     text = result.note.note_text if result.note else result.draft
     shadow = (
@@ -450,7 +457,8 @@ def assess(
         research_model=research_model or os.getenv("NOTE_MODEL_NAME", "grok-4.3"),
         **({"error_stage": result.error} if result.error else {}),
         **({"revision_hint": revision_hint} if revision_hint else {}),
-        policy_id=sha256((revision_hint or hint).encode()).hexdigest()[:12],
+        **({"revision_source_scope": revision_source_scope} if revision_source_scope else {}),
+        policy_id=sha256((revision_source_scope or revision_hint or hint).encode()).hexdigest()[:12],
         outcome=outcome,
         draft_hash=sha256(text.encode()).hexdigest() if text else None,
         verified=result.note is not None,
@@ -493,7 +501,7 @@ def research_assigned_trait(post, log, trial, arm, hashes, plan="", links=()):
     return fresh_qualification_research(post, log, policy, tag, hashes)
 
 
-def pilot_revision(post, log, trait, arm, previous):
+def pilot_revision(post, log, trait, arm, previous, hashes=()):
     rejected = ProposedMisleadingNote(
         post_id=post.post.post_id, note_text=previous, misleading_tags=[]
     )
@@ -504,6 +512,8 @@ def pilot_revision(post, log, trait, arm, previous):
         mode="test",
         revision_hint=TRAITS[trait] if arm == "guided" else "",
         require_changed_text=True,
+        previously_scored_hashes=hashes,
+        revision_source_scope=arm if trait == revision_sources.PHASE else None,
     )
     return result, None, f"{revision_pilot.PHASE}/{trait}/{arm}", result
 
@@ -577,7 +587,9 @@ def remember(
     public_window = None
     with db:
         if mode == "test":
-            if trial.phase == replay_recheck.PHASE:
+            if trial.phase == revision_sources.PHASE:
+                revision_sources.finish(db, trial.model, post_id, decision)
+            elif trial.phase == replay_recheck.PHASE:
                 db.execute("UPDATE replay_rechecks SET outcome=?,drafted=max(drafted,?) WHERE model=? AND post=?",
                            (decision.outcome, int(decision.generated), trial.model, post_id))
             elif trial.phase == research_trait.PHASE:
@@ -658,6 +670,8 @@ def remember(
                 policy = research_plan.policy_for(trial, arm.rsplit("/",1)[-1], links)
             elif trial.phase == revision_pilot.PHASE:
                 policy = TRAITS[trial.incumbent] if arm.endswith("/guided") else ""
+            elif trial.phase == revision_sources.PHASE:
+                policy = arm.rsplit("/", 1)[-1]
             elif trial.phase == author_context.PHASE:
                 policy = arm
             policy_id = sha256(policy.encode()).hexdigest()[:12]
@@ -891,7 +905,7 @@ def recovery_batch(db, args, posts, mode):
             """
             WITH runs AS (
                 SELECT generation,phase FROM qualification_history WHERE post=:post AND outcome<>'error'
-                    AND phase NOT IN ('evidence_research','revision_pilot','author_context_v1','score_retry_v1','research_trait')
+                    AND phase NOT IN ('evidence_research','revision_pilot','revision_sources_v1','author_context_v1','score_retry_v1','research_trait','replay_positive_recheck')
                 UNION ALL SELECT generation,'paired' FROM pairs WHERE model=:model AND post=:post
             ), exposures AS (
                 SELECT e.generation,e.incumbent,e.challenger,r.phase
@@ -1021,6 +1035,11 @@ def batch(db, args):
                 if recovery:
                     research_cases, research_name = cases, name
             unreserved = [p for p in unreserved if p.post.post_id not in cases]
+    if mode == "test" and not candidates and getattr(args, "test_revision_sources", False):
+        if not recovery:
+            recovery = revision_sources.select(db, args.model, unreserved, min(args.workers, args.posts))
+        source_pending = revision_sources.pending(db, args.model)
+        unreserved = [p for p in unreserved if p.post.post_id not in source_pending]
     other_posts = unreserved
     if retry_pilot and not candidates and not recovery:
         reserved = {p for (p,) in db.execute("SELECT post FROM score_retry_cases WHERE model=?", (args.model,))}
@@ -1187,14 +1206,18 @@ def batch(db, args):
                         (args.model, post_id),
                     ).fetchone()
                     job = pool.submit(author_context.compare, post, args.log, served, accounts, retry, assess)
-                elif trial.phase == revision_pilot.PHASE:
+                elif trial.phase in {revision_pilot.PHASE, revision_sources.PHASE}:
                     arm, previous = db.execute(
                         "SELECT arm,draft FROM revision_pilot WHERE model=? AND trait=? AND post=?",
                         (trial.model, trial.incumbent, post_id),
                     ).fetchone()
-                    job = pool.submit(
-                        pilot_revision, post, args.log, trial.incumbent, arm, previous
-                    )
+                    hashes = ()
+                    if trial.phase == revision_sources.PHASE:
+                        hashes = json.loads(db.execute(
+                            "SELECT known_hashes FROM revision_source_inputs WHERE model=? AND post=?",
+                            (trial.model,post_id),
+                        ).fetchone()[0])
+                    job = pool.submit(pilot_revision, post, args.log, trial.incumbent, arm, previous, hashes)
                 elif trial.phase == evidence_retry.PHASE:
                     previous = db.execute(
                         "SELECT draft FROM evidence_retries WHERE post=?", (post_id,)
@@ -1346,6 +1369,9 @@ def run(args):
                     )
             if audit := getattr(args, "test_score_retry", None):
                 args.score_retry = score_retry.load(db, args.model, audit, args.log)
+            if getattr(args, "test_revision_sources", False):
+                revision_sources.freeze(db, args.model, args.log, getattr(args, "evidence_history", []),
+                                        getattr(args, "revision_pilot", None))
         os.environ["NOTE_MODEL_NAME"] = args.model
         if not args.public_corpus and not model_api_key():
             raise SystemExit("Model credential missing")
@@ -1356,6 +1382,7 @@ def run(args):
             event="started",
             model=args.model,
             live_enabled=args.publish_when_admitted,
+            test_revision_sources=getattr(args, "test_revision_sources", False),
             public_scan_entries=getattr(args, "public_page_size", None) or args.posts,
             batch_research_limit=args.posts,
             test_author_context=getattr(args, "test_author_context", False),
@@ -1445,6 +1472,8 @@ if __name__ == "__main__":
                         help="Compare fresh research on historical first-score strata using a retry_yield audit.")
     parser.add_argument("--test-author-context", action="store_true",
                         help="Compare research with and without account attribution on idle test pages.")
+    parser.add_argument("--test-revision-sources", action="store_true",
+                        help="Compare original-only citations with expanded citation search on archived test drafts.")
     parser.add_argument(
         "--test-revision-pilot",
         type=Path,

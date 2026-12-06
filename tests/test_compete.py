@@ -909,6 +909,57 @@ class CompetitionTests(TestCase):
         self.assertEqual(other.execute("SELECT draft FROM revision_pilot").fetchone()[0],"Earlier exact wording")
         self.assertEqual(other.execute("SELECT count(*) FROM revision_pilot_inputs").fetchone()[0],0)
 
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_eligible_page")
+    @patch("compete.submit_note", return_value={"data":{"id":"881"}})
+    @patch("compete.evaluate", return_value=0.5)
+    @patch("compete.research_post_and_write_note")
+    def test_frozen_citation_scope_through_test_submission(self, research, evaluate, submit, feed, notes):
+        from hashlib import sha256
+
+        import revision_sources
+        from data_models import NoteResult, ProposedMisleadingNote
+
+        self.args.public_corpus = self.args.publish_when_admitted = False
+        self.args.model, self.args.test_revision_sources = "fixture", True
+        trial = rsi.policy(self.db, "fixture")
+        source = "Earlier draft https://example.org/original"
+        old_hash = sha256(source.encode()).hexdigest()
+        for p in ("55","66","77"):
+            self.db.execute("INSERT INTO work VALUES('test/fixture',?,NULL)",(p,))
+            self.db.execute("""INSERT INTO learning_examples(model,mode,post,digest,draft,score,positive)
+                               VALUES('fixture','test',?,?,?,-0.6,0)""",(p,old_hash,source))
+        self.db.execute("INSERT INTO quality_assignments(generation,post,mode) VALUES(?,'77','test')",(trial.generation,))
+        revision_sources.freeze(self.db, "fixture", self.log, [])
+        revision_sources.freeze(self.db, "fixture", self.log, [])
+        self.assertEqual(revision_sources.pending(self.db, "fixture"), {"55","66"})
+        arms = dict(self.db.execute("SELECT arm,post FROM revision_pilot WHERE trait=?",(revision_sources.PHASE,)))
+        self.assertEqual(set(arms), {"original","expand"})
+        self.post.post.post_id = arms["expand"]
+        feed.return_value = [self.post], None
+        new = ProposedMisleadingNote(post_id=arms["expand"], note_text="New https://example.org/record", misleading_tags=[])
+        research.return_value = NoteResult(note=new)
+        compete.batch(self.db,self.args)
+        self.assertEqual(research.call_args.kwargs["revision_source_scope"], "expand")
+        evaluate.assert_called_once()
+        submit.assert_called_once()
+        self.db.execute("UPDATE submissions SET receipt_digest=draft_digest WHERE post=?", (arms["expand"],))
+        self.db.execute("INSERT INTO official_quality VALUES('test',?,1,'three high',0)",(arms["expand"],))
+        result=revision_sources.results(self.db,"fixture")["expand"]
+        self.assertEqual(result["verified_with_new_url"], 1)
+        self.assertEqual(result["official_three_high"]["successful"], 1)
+        self.assertEqual(revision_sources.pending(self.db, "fixture"), {arms["original"]})
+
+    def test_completed_revision_trial_releases_and_archives_captured_inputs(self):
+        pilot = revision_pilot.Pilot("preserved_scope", set(), {})
+        self.db.execute("INSERT INTO revision_pilot_inputs VALUES('fixture','preserved_scope','55','original',-1)")
+        self.db.execute("INSERT INTO revision_pilot(model,trait,post,outcome) VALUES('fixture','preserved_scope','old','nonpositive')")
+        with patch.object(revision_pilot, "LIMIT", 1):
+            revision_pilot.freeze_inputs(self.db, pilot, "fixture")
+            revision_pilot.freeze_inputs(self.db, pilot, "fixture")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM revision_pilot_inputs").fetchone()[0],0)
+        self.assertEqual(self.db.execute("SELECT draft FROM revision_pilot_released_inputs").fetchone()[0],"original")
+
     def test_seed_only_failed_test_drafts_and_retry_transient_errors(self):
         sample = {
             "event": "decision",

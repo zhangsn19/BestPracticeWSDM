@@ -31,6 +31,21 @@ class WriterSmokeTest(TestCase):
         self.assertEqual(result.note.note_text, self.draft["note_text"])
         self.assertEqual(self.search.call_count, 2)
 
+    def test_revision_citation_scope_uses_search_and_independent_verification(self):
+        from data_models import ProposedMisleadingNote
+
+        old = ProposedMisleadingNote(post_id="fixture", note_text="Earlier https://example.org/original", misleading_tags=[])
+        self.search.side_effect = [self.draft, self.draft, {"supported": False}, self.draft, {"supported": True}]
+        control = research_post_and_write_note(self.post, rejected=old, revision_source_scope="original")
+        self.assertEqual(control.refusal, "REVISION ADDED UNVERIFIED URL")
+        rejected = research_post_and_write_note(self.post, rejected=old, revision_source_scope="expand")
+        self.assertEqual(rejected.refusal, "DRAFT FAILED EVIDENCE CHECK")
+        accepted = research_post_and_write_note(self.post, rejected=old, revision_source_scope="expand")
+        self.assertEqual(accepted.note.note_text, self.draft["note_text"])
+        for index in (0, 1, 3):
+            self.assertTrue(self.search.call_args_list[index].kwargs["search"])
+        self.assertNotIn("earlier_draft", self.search.call_args_list[-1].args[0])
+
     def test_challenger_model_does_not_change_independent_verifier(self):
         self.search.side_effect = [self.draft, {"supported": True}]
         result = research_post_and_write_note(self.post, research_model="challenger")
