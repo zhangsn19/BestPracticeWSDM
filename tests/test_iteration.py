@@ -53,3 +53,15 @@ class IterationTest(TestCase):
 
         submit.assert_called_once_with(candidate, test_mode=True)
         self.assertEqual(events[-1]["note_id"], "note1")
+
+    @patch("iterate.submit_note")
+    @patch("iterate.get_posts_eligible_for_notes")
+    def test_public_submission_waits_for_live_feed_access(self, feed, submit):
+        from iterate import publish_when_admitted
+
+        feed.side_effect = RuntimeError("X Community Notes API returned HTTP 403")
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.jsonl"
+            self.assertFalse(publish_when_admitted(log, 3, set()))
+        feed.assert_called_once_with(3, test_mode=False)
+        submit.assert_not_called()

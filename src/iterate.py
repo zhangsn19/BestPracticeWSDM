@@ -2,7 +2,8 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -77,11 +78,52 @@ def revise_previous(args):
 def qualification_status(log):
     notes = get_all_test_notes_written()
     scored = sum(bool(_evaluation_outcomes(note)) for note in notes)
-    record(log, event="qualification_status", submitted=len(notes), evaluated=scored)
-    return {
+    window = sorted(notes, key=lambda note: int(note["id"]), reverse=True)[:50]
+    buckets = {}
+    for note in window:
+        for outcome in _evaluation_outcomes(note):
+            evaluator = outcome["evaluator_type"]
+            bucket = outcome.get("evaluator_score_bucket", "").lower()
+            counts = buckets.setdefault(evaluator, {})
+            counts[bucket] = counts.get(bucket, 0) + 1
+    record(
+        log, event="qualification_status", submitted=len(notes), evaluated=scored,
+        recent_evaluator_buckets=buckets,
+    )
+    post_ids = {
         str(post_id) for note in notes
         if (post_id := note.get("post_id") or (note.get("info") or {}).get("post_id"))
     }
+    return len(notes), post_ids
+
+
+def publish_when_admitted(log, posts_limit, submitted):
+    try:
+        posts = get_posts_eligible_for_notes(posts_limit, test_mode=False)
+    except Exception as exc:
+        record(log, event="public_feed_unavailable", reason=str(exc))
+        return False
+    record(log, event="public_feed_available", candidates=len(posts))
+    oldest = datetime.now(timezone.utc) - timedelta(hours=8)
+    for post in posts:
+        if post.post.created_at < oldest or post.post.post_id in submitted:
+            continue
+        result = research_post_and_write_note(post)
+        if result.note is None:
+            continue
+        score = evaluate(log, result.note)
+        if score is None or score <= 0:
+            continue
+        record(log, event="public_submit_attempt", post_id=result.note.post_id)
+        try:
+            response = submit_note(result.note, test_mode=False)
+            note_id = response["data"]["id"]
+        except Exception as exc:
+            record(log, event="public_submit_error", post_id=result.note.post_id, reason=str(exc))
+            continue
+        record(log, event="public_submitted", post_id=result.note.post_id, note_id=note_id)
+        return True
+    return False
 
 
 def submit_qualification(log, note, submitted):
@@ -137,9 +179,20 @@ def approved_seeds(paths):
 
 def run(args):
     args.log.parent.mkdir(parents=True, exist_ok=True)
-    seen = set()
+    previous = (
+        [json.loads(line) for line in args.log.read_text().splitlines()] if args.log.exists() else []
+    )
+    seen = {
+        (event["model"], event["post_id"]) for event in previous
+        if event["event"] == "decision"
+    }
     qualification = getattr(args, "submit_test", False)
-    submitted = qualification_status(args.log) if qualification else set()
+    total, submitted = qualification_status(args.log) if qualification else (0, set())
+    submitted.update(
+        event["post_id"] for event in previous if event["event"] == "test_submitted"
+    )
+    if qualification and any(event["event"] == "public_submitted" for event in previous):
+        return 0
     models = args.models.split(",")
     pagination_token = None
     if qualification:
@@ -149,10 +202,14 @@ def run(args):
                 submit_qualification(args.log, note, submitted)
         except Exception as exc:
             record(args.log, event="seed_error", reason=str(exc))
-    for round_index in range(args.rounds):
+    rounds = count() if args.rounds == 0 else range(args.rounds)
+    for round_index in rounds:
         model = models[round_index % len(models)]
         os.environ["NOTE_MODEL_NAME"] = model
         record(args.log, event="round", model=model, round=round_index + 1)
+        if qualification and args.publish_when_admitted and (round_index == 0 or total >= 50):
+            if publish_when_admitted(args.log, args.posts, submitted):
+                return 0
         try:
             posts, pagination_token = get_eligible_page(args.posts, pagination_token)
         except Exception as exc:
@@ -205,11 +262,12 @@ def run(args):
             return 0
         if qualification:
             try:
-                submitted.update(qualification_status(args.log))
+                total, known_posts = qualification_status(args.log)
+                submitted.update(known_posts)
             except Exception as exc:
                 record(args.log, event="qualification_status_error", reason=str(exc))
-        if round_index + 1 < args.rounds:
-            time.sleep(args.pause)
+        if args.rounds == 0 or round_index + 1 < args.rounds:
+            time.sleep(args.pause if candidates else max(60, args.pause))
     record(args.log, event="round_budget_exhausted")
     return 1
 
@@ -217,17 +275,20 @@ def run(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--credential-stdin", action="store_true")
+    parser.add_argument("--publish-when-admitted", action="store_true")
     parser.add_argument("--submit-test", action="store_true", help="Submit positive-scoring notes in X test mode")
     parser.add_argument("--seed-log", type=Path, nargs="*", default=[])
     parser.add_argument("--evaluate", action="store_true", help="Get an X score without publishing")
     parser.add_argument("--revise-from", type=Path, nargs="+")
     parser.add_argument("--log", type=Path, default=Path(".run/quality.jsonl"))
     parser.add_argument("--models", default="grok-4.1,grok-4")
-    parser.add_argument("--rounds", type=int, default=6)
+    parser.add_argument("--rounds", type=int, default=6, help="Use 0 to keep running")
     parser.add_argument("--posts", type=int, default=12)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--pause", type=int, default=10)
     options = parser.parse_args()
+    if options.publish_when_admitted and not options.submit_test:
+        parser.error("--publish-when-admitted requires --submit-test")
     if options.submit_test:
         options.evaluate = True
     dotenv.load_dotenv()

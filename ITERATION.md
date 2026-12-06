@@ -36,3 +36,5 @@ uv run --locked python src/check_scores.py
 ## X 准入提交
 
 `uv run --locked python src/iterate.py --submit-test --models gpt-5.4,gpt-6.2-astra --posts 24 --workers 8 --rounds 24 --log .run/qualification.jsonl` 向 X 测试模式提交通过来源核验且 X 草稿评分为正的 Note。提交成功后记录 Note ID，每轮读取已有测试注释及评估进度。支持用 --seed-log 恢复此前有正分记录的草稿。本入口始终显式提交 test_mode=true。X 发放公开写入权限后，公开提交流程走官方 starter 的非测试路径。
+
+用户授权转公开时，可加 `--publish-when-admitted --rounds 0`。进程会保存已处理候选和提交记录，持续跟踪资格赛。在 X 开放正式 feed 后，才从该 feed 自动筛选一条近 8 小时内的候选，通过相同格式、来源和正分门槛后提交首条公开候选，记录成功的 Note ID 后结束。该 Note 仍由 X 的贡献者评分决定是否广泛展示。
