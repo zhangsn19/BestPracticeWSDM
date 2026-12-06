@@ -14,6 +14,7 @@ import dotenv
 from cnapi.get_api_eligible_posts import get_posts_eligible_for_notes
 from cnapi.legacy_auth import ENV_KEYS
 from cnapi.xurl_util import check_xurl_ready, run_xurl
+from data_models import ProposedMisleadingNote
 from note_writer.llm_util import model_api_key
 from note_writer.write_note import research_post_and_write_note
 
@@ -37,6 +38,38 @@ def evaluate(log, note):
     else:
         record(log, event="evaluation", post_id=note.post_id, claim_opinion_score=score)
         return score
+
+
+def revise_previous(args):
+    args.log.parent.mkdir(parents=True, exist_ok=True)
+    events = [json.loads(line) for path in args.revise_from for line in path.read_text().splitlines()]
+    originals = {}
+    for event in events:
+        if event["event"] == "decision" and event.get("draft"):
+            originals[event["post_id"]] = event["draft"]
+    rejected_ids = {
+        event["post_id"] for event in events
+        if event["event"] == "evaluation" and event["claim_opinion_score"] <= 0
+    }
+    posts = get_posts_eligible_for_notes(args.posts, test_mode=True)
+    os.environ["NOTE_MODEL_NAME"] = args.models.split(",")[0]
+    for post in posts:
+        post_id = post.post.post_id
+        if post_id not in rejected_ids or post_id not in originals:
+            continue
+        original = ProposedMisleadingNote(post_id=post_id, note_text=originals[post_id], misleading_tags=[])
+        result = research_post_and_write_note(post, rejected=original)
+        record(
+            args.log, event="revision", post_id=post_id,
+            draft=result.note.note_text if result.note else result.draft,
+            outcome="model_pass" if result.note else result.refusal or result.error,
+        )
+        if result.note and result.note.note_text != original.note_text:
+            score = evaluate(args.log, result.note)
+            if score is not None and score > 0:
+                record(args.log, event="target_reached", post_id=post_id)
+                return 0
+    return 1
 
 
 def run(args):
@@ -68,12 +101,26 @@ def run(args):
                     model=model,
                     post_id=post.post.post_id,
                     draft=result.note.note_text if result.note else result.draft,
-                    outcome="passed" if result.note else result.refusal or result.error,
+                    outcome="model_pass" if result.note else result.refusal or result.error,
                 )
                 if result.note is None:
                     continue
                 if args.evaluate:
                     score = evaluate(args.log, result.note)
+                    if score is None:
+                        continue
+                    if score <= 0 and not passed:
+                        original = result.note
+                        revised = research_post_and_write_note(post, rejected=original)
+                        record(
+                            args.log, event="revision", post_id=original.post_id,
+                            draft=revised.note.note_text if revised.note else revised.draft,
+                            outcome="model_pass" if revised.note else revised.refusal or revised.error,
+                        )
+                        if revised.note is None or revised.note.note_text == original.note_text:
+                            continue
+                        result = revised
+                        score = evaluate(args.log, result.note)
                     if score is None or score <= 0:
                         continue
                 passed.append(result.note)
@@ -91,6 +138,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--credential-stdin", action="store_true")
     parser.add_argument("--evaluate", action="store_true", help="Get an X score without publishing")
+    parser.add_argument("--revise-from", type=Path, nargs="+")
     parser.add_argument("--log", type=Path, default=Path(".run/quality.jsonl"))
     parser.add_argument("--models", default="grok-4.1,grok-4")
     parser.add_argument("--rounds", type=int, default=6)
@@ -107,4 +155,4 @@ if __name__ == "__main__":
     problem = check_xurl_ready()
     if problem:
         sys.exit(problem)
-    sys.exit(run(options))
+    sys.exit(revise_previous(options) if options.revise_from else run(options))

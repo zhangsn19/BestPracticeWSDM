@@ -52,6 +52,8 @@ def get_grok_search_json_response(
     prompt: str,
     schema: dict,
     model: str = "grok-4.3",
+    *,
+    search: bool = True,
 ) -> dict:
     """
     One call that lets Grok search the web and X, and answer with JSON
@@ -77,6 +79,8 @@ def get_grok_search_json_response(
         },
         "store": False,
     }
+    if not search:
+        del payload["tools"]
     result = _make_request(payload).strip()
     if custom_gateway:
         fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", result, re.DOTALL)
@@ -85,7 +89,7 @@ def get_grok_search_json_response(
     try:
         parsed = json.loads(result)
     except json.JSONDecodeError:
-        if not custom_gateway or not result or "只完成了搜索" in result:
+        if not search or not custom_gateway or not result or "只完成了搜索" in result:
             raise
         # Some gateways ignore json_schema when search is enabled. Reformat their
         # finished answer without requesting more evidence or changing its claims.

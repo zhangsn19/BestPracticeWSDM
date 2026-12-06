@@ -18,7 +18,7 @@ class IterationTest(TestCase):
         feed.return_value = [
             SimpleNamespace(post=SimpleNamespace(post_id=post_id)) for post_id in ("1", "2")
         ]
-        research.side_effect = lambda candidate: SimpleNamespace(
+        research.side_effect = lambda candidate, rejected=None: SimpleNamespace(
             note=SimpleNamespace(post_id=candidate.post.post_id, note_text="Example draft")
         )
 
