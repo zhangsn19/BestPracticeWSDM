@@ -770,6 +770,8 @@ def recovery_batch(db, args, posts, mode):
 
 def batch(db, args):
     mode, posts, cursor = fetch(db, args)
+    if mode == "test" and (pilot := getattr(args, "revision_pilot", None)):
+        revision_pilot.freeze_inputs(db, pilot, args.model)
     if time.time() >= setting(db, "sync_after_" + mode, 0):
         sync(db, args.log, mode)
         save(db, "sync_after_" + mode, time.time() + 180)

@@ -1,9 +1,10 @@
 """Run an optional official test-mode trial of a revision learned in disjoint replays."""
 
 import json
+import math
 import time
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 
 from quality import rate
@@ -19,6 +20,7 @@ class Pilot:
     trait: str
     replayed: set
     legacy: dict
+    replay_inputs: dict = field(default_factory=dict)
 
     @property
     def key(self):
@@ -51,13 +53,73 @@ def from_replays(paths, model, old_logs):
         raise ValueError(
             "Expected disjoint discovery and confirmation runs for the same instruction"
         )
-    return Pilot(discovery["blinded_trait"], first | second, rejected_drafts(old_logs))
+    originals = {}
+    replayed = first | second
+    for path in paths:
+        for line in path.read_text().splitlines():
+            row = json.loads(line)
+            if (
+                row.get("event") != "feedback_revision_input"
+                or row.get("post_id") not in replayed
+            ):
+                continue
+            text, score = row["original_draft"], row["original_score"]
+            if (
+                not isinstance(text, str)
+                or not text
+                or sha256(text.encode()).hexdigest() != row.get("original_digest")
+                or type(score) not in (float, int)
+                or not math.isfinite(score)
+                or score > 0
+            ):
+                raise ValueError("Invalid archived revision input")
+            originals[row["post_id"]] = text, score
+    return Pilot(
+        discovery["blinded_trait"], replayed, rejected_drafts(old_logs), originals
+    )
 
 
 def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS revision_pilot (
         model TEXT, trait TEXT, post TEXT, arm TEXT, replayed INTEGER, draft TEXT, outcome TEXT,
         generated INTEGER DEFAULT 0, PRIMARY KEY(model,trait,post))""")
+
+    db.execute("""CREATE TABLE IF NOT EXISTS revision_pilot_inputs(
+        model TEXT,trait TEXT,post TEXT,draft TEXT,score REAL,PRIMARY KEY(model,trait,post))""")
+
+
+def freeze_inputs(db, pilot, model):
+    # Capture candidates before this page's evaluations can evict them. Existing
+    # assignments and submissions already have durable records of their own.
+    with db:
+        db.execute(
+            """DELETE FROM revision_pilot_inputs WHERE model=? AND trait=?
+                    AND EXISTS(SELECT 1 FROM submissions s WHERE s.mode='test'
+                    AND s.post=revision_pilot_inputs.post)""",
+            (model, pilot.trait),
+        )
+        reservations = db.execute(
+            """SELECT
+          (SELECT count(*) FROM revision_pilot WHERE model=? AND trait=?) +
+          (SELECT count(*) FROM revision_pilot_inputs WHERE model=? AND trait=?)""",
+            (model, pilot.trait, model, pilot.trait),
+        ).fetchone()[0]
+        if reservations >= LIMIT:
+            return
+        rows = db.execute(
+            """SELECT post,draft,score FROM (
+           SELECT post,draft,score,row_number() OVER(PARTITION BY post ORDER BY score DESC,digest) AS rank
+           FROM learning_examples e WHERE model=? AND mode='test' AND positive=0
+           AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='test' AND s.post=e.post)
+           AND NOT EXISTS(SELECT 1 FROM revision_pilot p WHERE p.model=e.model AND p.trait=? AND p.post=e.post)
+           AND NOT EXISTS(SELECT 1 FROM revision_pilot_inputs p WHERE p.model=e.model AND p.trait=? AND p.post=e.post))
+           WHERE rank=1 ORDER BY post LIMIT ?""",
+            (model, pilot.trait, pilot.trait, LIMIT - reservations),
+        ).fetchall()
+        db.executemany(
+            "INSERT OR IGNORE INTO revision_pilot_inputs VALUES(?,?,?,?,?)",
+            ((model, pilot.trait, p, d, s) for p, d, s in rows),
+        )
 
 
 def targets(db, pilot, model, gen, posts):
@@ -104,15 +166,25 @@ def targets(db, pilot, model, gen, posts):
                 continue
             if available <= 0:
                 continue
-            current = db.execute(
-                """SELECT draft,score FROM learning_examples WHERE model=? AND mode='test'
-                                  AND post=? AND positive=0 ORDER BY score DESC,digest LIMIT 1""",
-                (model, pid),
-            ).fetchone()
-            options = [r for r in (current, pilot.legacy.get(pid)) if r]
-            if not options:
-                continue
-            draft, _ = max(options, key=lambda r: r[1])
+            original = pilot.replay_inputs.get(pid)
+            if not original:
+                frozen = db.execute(
+                    "SELECT draft,score FROM revision_pilot_inputs WHERE model=? AND trait=? AND post=?",
+                    (model, pilot.trait, pid),
+                ).fetchone()
+                current = (
+                    frozen
+                    or db.execute(
+                        """SELECT draft,score FROM learning_examples WHERE model=? AND mode='test' AND post=?
+                       AND positive=0 ORDER BY score DESC,digest LIMIT 1""",
+                        (model, pid),
+                    ).fetchone()
+                )
+                options = [r for r in (current, pilot.legacy.get(pid)) if r]
+                if not options:
+                    continue
+                original = max(options, key=lambda r: r[1])
+            draft, _ = original
             arm = (
                 "guided"
                 if sha256((pilot.trait + "/" + pid).encode()).digest()[0] < 128
@@ -121,6 +193,10 @@ def targets(db, pilot, model, gen, posts):
             db.execute(
                 "INSERT INTO revision_pilot(model,trait,post,arm,replayed,draft) VALUES(?,?,?,?,?,?)",
                 (model, pilot.trait, pid, arm, int(pid in pilot.replayed), draft),
+            )
+            db.execute(
+                "DELETE FROM revision_pilot_inputs WHERE model=? AND trait=? AND post=?",
+                (model, pilot.trait, pid),
             )
             available -= 1
             found[pid] = post

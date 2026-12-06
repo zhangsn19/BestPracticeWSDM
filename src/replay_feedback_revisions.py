@@ -129,6 +129,16 @@ def compare_revision(post, old, original_score, hint, seed, log):
     rejected = ProposedMisleadingNote(
         post_id=post.post.post_id, note_text=old, misleading_tags=[]
     )
+    # Raw inputs stay in the private replay log. Pin every selected original
+    # before running either arm so the official pilot is independent of outcomes.
+    record(
+        log,
+        event="feedback_revision_input",
+        post_id=post.post.post_id,
+        original_draft=old,
+        original_score=original_score,
+        original_digest=sha256(old.encode()).hexdigest(),
+    )
     arms = compare_arms(
         post,
         rejected,

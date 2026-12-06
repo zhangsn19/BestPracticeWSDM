@@ -1,10 +1,12 @@
 import json
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from replay_feedback_revisions import TRAITS, discovery_result, preference
 from replay_rewrites import rejected_drafts, summary
+from revision_pilot import from_replays
 
 
 class RewriteReplayTests(TestCase):
@@ -37,6 +39,50 @@ class RewriteReplayTests(TestCase):
             log.write_text("\n".join(json.dumps(r) for r in rows))
             with self.assertRaises(ValueError):
                 discovery_result(log, "fixture")
+
+    def test_pilot_loads_originals_without_selecting_by_outcome(self):
+        with TemporaryDirectory() as folder:
+            paths = [Path(folder, stage) for stage in ("discovery", "confirmation")]
+            for path in paths:
+                post = path.name
+                text = "Rejected original " + post
+                trace = [
+                    {
+                        "event": "feedback_revision_input",
+                        "post_id": post,
+                        "original_draft": text,
+                        "original_score": -0.8,
+                        "original_digest": sha256(text.encode()).hexdigest(),
+                    },
+                    {
+                        "event": "feedback_revision_pair",
+                        "post_id": post,
+                        "incumbent": "nonpositive",
+                        "challenger": "nonpositive",
+                    },
+                    {
+                        "event": "design_replay_result",
+                        "dimension": "feedback_revision",
+                        "model": "fixture",
+                        "blinded_trait": "preserved_scope",
+                        "stage": path.name,
+                        "selected": 1,
+                        "candidate_policy": TRAITS["preserved_scope"],
+                    },
+                ]
+                path.write_text("\n".join(json.dumps(x) for x in trace))
+            loaded = from_replays(paths, "fixture", [])
+            self.assertEqual(set(loaded.replay_inputs), {"discovery", "confirmation"})
+            self.assertEqual(
+                loaded.replay_inputs["discovery"], ("Rejected original discovery", -0.8)
+            )
+            paths[1].write_text(
+                paths[1]
+                .read_text()
+                .replace("Rejected original confirmation", "Corrupt input")
+            )
+            with self.assertRaises(ValueError):
+                from_replays(paths, "fixture", [])
 
     def test_scores_are_attached_only_to_the_pending_draft(self):
         events = [

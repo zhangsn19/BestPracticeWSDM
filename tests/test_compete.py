@@ -659,6 +659,25 @@ class CompetitionTests(TestCase):
         self.assertEqual(unchanged.outcome, "UNCHANGED REJECTED DRAFT")
         score.assert_called_once()
 
+    def test_revision_pilot_original_survives_sample_eviction_and_restart(self):
+        pilot = revision_pilot.Pilot("preserved_scope", {"55"}, {})
+        trial = rsi.policy(self.db, "fixture")
+        self.db.execute("INSERT INTO work VALUES('test/fixture','55',NULL)")
+        self.db.execute("""INSERT INTO learning_examples(model,mode,post,digest,draft,score,positive)
+            VALUES('fixture','test','55','original','Earlier exact wording',-1,0)""")
+        revision_pilot.freeze_inputs(self.db, pilot, "fixture")
+        with self.db:
+            self.db.execute("DELETE FROM learning_examples")
+        other = rsi.connect(self.root / "test.db")
+        self.addCleanup(other.close)
+        with other:
+            other.execute("""INSERT INTO learning_examples(model,mode,post,digest,draft,score,positive)
+                VALUES('fixture','test','55','newer','Later wording',-0.01,0)""")
+        revision_pilot.freeze_inputs(other, pilot, "fixture")
+        self.assertEqual(set(revision_pilot.targets(other, pilot, "fixture", trial.generation, [self.post])), {"55"})
+        self.assertEqual(other.execute("SELECT draft FROM revision_pilot").fetchone()[0],"Earlier exact wording")
+        self.assertEqual(other.execute("SELECT count(*) FROM revision_pilot_inputs").fetchone()[0],0)
+
     def test_seed_only_failed_test_drafts_and_retry_transient_errors(self):
         sample = {
             "event": "decision",
