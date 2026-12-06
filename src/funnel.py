@@ -7,12 +7,25 @@ from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
+from quality import rate
+
+
+def reach(successes, posts):
+    good, count = len(successes & posts), len(posts)
+    return {
+        "successful_posts": good,
+        "observed_posts": count,
+        "fraction_to_date": good / count if count else None,
+    }
+
 
 def summarize(directory):
     researched, drafted, verified, evaluated, positive, local = (
         set() for _ in range(6)
     )
     fingerprints, repeats = set(), set()
+    test_attempts, test_drafted = set(), set()
+    first_attempt_at = None
     counts = Counter()
     for path in sorted(directory.glob("*.jsonl")):
         model = ""
@@ -68,6 +81,12 @@ def summarize(directory):
                 drafted.add(post)
             if kind == "draft_attempt":
                 counts["instrumented_model_attempts"] += 1
+                if row.get("mode") == "test":
+                    test_attempts.add(post)
+                    if first_attempt_at is None or row["at"] < first_attempt_at:
+                        first_attempt_at = row["at"]
+                    if digest:
+                        test_drafted.add(post)
     drafted.update(verified)
     report = {
         "network_unique_candidate_posts": len(researched),
@@ -108,6 +127,15 @@ def summarize(directory):
                 triple_high_among_network_candidates=len(good & researched),
                 triple_high_among_posts_with_known_drafts=len(good & drafted),
             )
+            observed_submitted = test_attempts & submitted
+            report["instrumented_test"] = {
+                "first_logged_attempt_at": first_attempt_at,
+                "triple_high_per_attempted_post": reach(good, test_attempts),
+                "triple_high_per_drafted_post": reach(good, test_drafted),
+                "triple_high_per_resolved_submission": rate(
+                    [outcomes.get(post) for post in observed_submitted]
+                ),
+            }
     return report
 
 
