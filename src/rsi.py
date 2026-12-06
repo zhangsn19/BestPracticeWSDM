@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, replace
 from math import comb
 from pathlib import Path
 
+import rsi_feedback
 from note_writer.llm_util import get_grok_search_json_response
 
 SCREEN = 12
@@ -32,6 +33,7 @@ class Trial:
 def connect(path):
     db = sqlite3.connect(path)
     db.row_factory = sqlite3.Row
+    rsi_feedback.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS experiments (
             generation INTEGER PRIMARY KEY, model TEXT NOT NULL, parent INTEGER,
@@ -83,6 +85,7 @@ class ResearchStrategy:
     use_request_suggestions: bool = False
     use_attached_media: bool = False
     separate_research: bool = False
+    search_recipe: str = ""
 
     @classmethod
     def decode(cls, policy):
@@ -97,6 +100,9 @@ class ResearchStrategy:
                     value.get("use_request_suggestions") is True,
                     value.get("use_attached_media") is True,
                     value.get("separate_research") is True,
+                    value["search_recipe"]
+                    if isinstance(value.get("search_recipe"), str)
+                    else "",
                 )
         return cls(policy)
 
@@ -104,6 +110,8 @@ class ResearchStrategy:
         data = asdict(self)
         if not self.separate_research:
             del data["separate_research"]  # Keep existing policy IDs stable.
+        if not self.search_recipe:
+            del data["search_recipe"]
         return json.dumps(data, ensure_ascii=False)
 
 
@@ -165,6 +173,43 @@ def reflect(parent, history, feedback):
     raise ValueError("Reflector proposed a previously tried strategy")
 
 
+def experiment_history(db, model):
+    history = []
+    for row in db.execute(
+        "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 4",
+        (model,),
+    ):
+        failures = {
+            side: dict(
+                Counter(
+                    x[0]
+                    for x in db.execute(
+                        f"SELECT {side} FROM pairs WHERE generation=?",
+                        (row["generation"],),
+                    )
+                )
+            )
+            for side in ("incumbent", "challenger")
+        }
+        history.append(
+            {
+                "challenger": row["challenger"],
+                "decision": row["phase"],
+                "screen": tally(observations(db, row["generation"], "screen")),
+                "outcomes": failures,
+                "official_quality_trials": {
+                    m: json.loads(report)
+                    for m, report in db.execute(
+                        "SELECT mode,report FROM quality_reports WHERE generation=?",
+                        (row["generation"],),
+                    )
+                },
+                "confirmation": tally(observations(db, row["generation"], "confirm")),
+            }
+        )
+    return history
+
+
 def policy(
     db,
     model,
@@ -173,46 +218,14 @@ def policy(
     first=FIRST,
     compare_media=False,
     compare_research=False,
+    learning_mode=None,
 ):
     latest = db.execute(
         "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
         (model,),
     ).fetchone()
     if not latest or latest["phase"] in {"promoted", "retained"}:
-        history = []
-        for row in db.execute(
-            "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 4",
-            (model,),
-        ):
-            failures = {
-                side: dict(
-                    Counter(
-                        x[0]
-                        for x in db.execute(
-                            f"SELECT {side} FROM pairs WHERE generation=?",
-                            (row["generation"],),
-                        )
-                    )
-                )
-                for side in ("incumbent", "challenger")
-            }
-            history.append(
-                {
-                    "challenger": row["challenger"],
-                    "decision": row["phase"],
-                    "outcomes": failures,
-                    "official_quality_trials": {
-                        m: json.loads(report)
-                        for m, report in db.execute(
-                            "SELECT mode,report FROM quality_reports WHERE generation=?",
-                            (row["generation"],),
-                        )
-                    },
-                    "confirmation": tally(
-                        observations(db, row["generation"], "confirm")
-                    ),
-                }
-            )
+        history = experiment_history(db, model)
         parent = (
             (
                 latest["challenger"]
@@ -235,19 +248,51 @@ def policy(
             )
         }
         intervention = next((s for s in interventions if s not in used), None)
-        if intervention:
+        design = None
+        if latest and learning_mode:
+            past = [
+                dict(row)
+                for row in db.execute(
+                    """SELECT d.dimension,d.hypothesis,e.phase FROM learning_designs d
+                JOIN experiments e USING (generation) WHERE e.model=?
+                ORDER BY e.generation DESC LIMIT 12""",
+                    (model,),
+                )
+            ]
+            challenger, dimension, hypothesis = rsi_feedback.design(
+                base,
+                used,
+                history,
+                feedback or {},
+                rsi_feedback.diagnose(db, model, learning_mode),
+                past,
+            )
+            design = dimension, hypothesis
+        elif intervention:
             challenger = intervention.encode()
         else:
             challenger = propose(parent, history, feedback or {}) if latest else first
         if challenger is None:
             return Trial(latest["generation"], model, parent, "", "serving")
         with db:
-            db.execute(
+            new = db.execute(
                 "INSERT INTO experiments(model,parent,incumbent,challenger,phase) VALUES(?,?,?,?,'screen')",
                 (model, latest["generation"] if latest else None, parent, challenger),
             )
+            if design:
+                db.execute(
+                    "INSERT INTO learning_designs VALUES(?,?,?)",
+                    (new.lastrowid, *design),
+                )
         return policy(
-            db, model, feedback, propose, first, compare_media, compare_research
+            db,
+            model,
+            feedback,
+            propose,
+            first,
+            compare_media,
+            compare_research,
+            learning_mode,
         )
     return Trial(**{k: latest[k] for k in Trial.__annotations__})
 

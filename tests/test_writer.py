@@ -95,6 +95,21 @@ class WriterSmokeTest(TestCase):
                 self.assertEqual(result.error is not None, refusal is None)
                 self.search.assert_called_once()
 
+    def test_experimental_search_route_supplies_leads_only_to_research(self):
+        self.search.side_effect = [
+            {"queries": ["opening calendar", "opening calendar", "library archive"]},
+            {"url": "https://example.org/archive", "finding": "archived lead"},
+            {"url": "", "finding": ""}, self.draft, {"supported": False},
+        ]
+        result = research_post_and_write_note(self.post, search_recipe="Look for dated schedules.")
+        self.assertEqual(result.refusal, "DRAFT FAILED EVIDENCE CHECK")
+        plan, lookup1, lookup2, write, verify = self.search.call_args_list
+        self.assertFalse(plan.kwargs["search"])
+        self.assertIn("opening calendar", lookup1.args[0])
+        self.assertIn("library archive", lookup2.args[0])
+        self.assertIn("archived lead", write.args[0])
+        self.assertNotIn("archived lead", verify.args[0])
+
     def test_provider_failure_never_produces_note(self):
         self.search.side_effect = [self.draft, TimeoutError()]
         result = research_post_and_write_note(self.post)

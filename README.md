@@ -13,6 +13,8 @@ NOTE_MODEL_BASE_URL=https://api.x.ai/v1 NOTE_MODEL_NAME=YOUR_TEAM_MODEL TEST_MOD
 
 For a live RSI deployment, start a single writer with `uv run --locked python src/compete.py --model YOUR_TEAM_MODEL --publish-when-admitted`. Reuse its `.run/competition.sqlite3` when restarting. `src/funnel.py` summarizes attempts and deduplicated posts, and `src/rsi.py` reports experiment results.
 
+Add `--learn-from-feedback` to design experiments from official receipts, paired results and blinded diagnoses of scored drafts. Add `--skill-memory PATH` to refresh the installed RSI skill's `references/feedback.md` at the end of each page. The research backend processes the post and draft for diagnosis. The strategy designer sees aggregate outcomes and can change a search procedure, writing instruction or research input. The writer tests the change before adopting it. [RSI skill](.agents/skills/note-writer-rsi/SKILL.md)
+
 ## Contents
 
 - [Overview](#overview)

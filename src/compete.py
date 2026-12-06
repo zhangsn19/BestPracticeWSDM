@@ -19,6 +19,7 @@ import dotenv
 import public_corpus
 import quality
 import rsi
+import rsi_feedback
 from check_scores import _evaluation_outcomes, get_notes_written
 from cnapi.get_api_eligible_posts import get_eligible_page, get_posts_eligible_for_notes
 from cnapi.submit_note import submit_note
@@ -26,7 +27,11 @@ from cnapi.xurl_util import check_xurl_ready
 from data_models import ProposedMisleadingNote
 from iterate import evaluate, record
 from note_writer.llm_util import model_api_key
-from note_writer.write_note import attached_images, research_post_and_write_note
+from note_writer.write_note import (
+    attached_images,
+    reader_suggestions,
+    research_post_and_write_note,
+)
 
 START = datetime(2026, 12, 12, tzinfo=UTC).timestamp()
 END = datetime(2027, 2, 6, tzinfo=UTC).timestamp()
@@ -173,6 +178,7 @@ def assess(post, log, hint="", rejected=None, mode="test"):
         use_request_suggestions=strategy.use_request_suggestions,
         use_attached_media=strategy.use_attached_media,
         separate_research=strategy.separate_research,
+        search_recipe=strategy.search_recipe,
         rejected=rejected,
         claim_first=True,
     )
@@ -264,10 +270,14 @@ def assigned_process(post, log, trial, mode, arm, corpus):
     return initial, None, chosen.replace("incumbent", arm) if chosen else None, draft
 
 
-def remember(db, mode, post, trial, result, work_key=None, assignment=None):
+def remember(
+    db, mode, post, trial, result, work_key=None, assignment=None, learn=False
+):
     initial, alternate, arm, decision = result
     post_id = post.post.post_id
     with db:
+        if learn:
+            rsi_feedback.remember_examples(db, mode, post, trial, result)
         if assignment:
             db.execute(
                 """INSERT INTO quality_assignments(generation,mode,post,arm,outcome,at,generated) VALUES(?,?,?,?,?,?,?)
@@ -476,6 +486,53 @@ def advance_quality(db, model, mode, log):
         )
 
 
+def recovery_batch(db, args, posts, mode):
+    if (
+        mode != "test"
+        or not getattr(args, "learn_from_feedback", False)
+        or args.public_corpus
+    ):
+        return None
+    row = db.execute(
+        "SELECT generation,phase,challenger FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
+        (args.model,),
+    ).fetchone()
+    if not row or row["phase"] not in ("quality", "promoted"):
+        return None
+    generation, _, policy = row
+    key = f"test/{args.model}/recovery/" + sha256(policy.encode()).hexdigest()[:12]
+    targets = {}
+    for post in posts:
+        pid = post.post.post_id
+        eligible = db.execute(
+            """
+            SELECT 1 FROM pairs p JOIN experiments e USING(generation)
+            JOIN work w ON w.mode=? AND w.post=p.post AND w.retry_at IS NULL
+            WHERE p.model=? AND p.post=? AND p.generation<? AND e.challenger<>? AND e.incumbent<>?
+              AND NOT EXISTS (SELECT 1 FROM submissions WHERE mode='test' AND post=p.post)
+              AND NOT EXISTS (SELECT 1 FROM quality_assignments WHERE generation=? AND mode='test' AND post=p.post)
+              AND NOT EXISTS (SELECT 1 FROM work WHERE mode=? AND post=p.post AND (retry_at IS NULL OR retry_at>?))
+        """,
+            (
+                "test/" + args.model,
+                args.model,
+                pid,
+                generation,
+                policy,
+                policy,
+                generation,
+                key,
+                time.time(),
+            ),
+        ).fetchone()
+        if eligible:
+            targets[pid] = post
+    if not targets:
+        return None
+    trial = rsi.Trial(generation, args.model, policy, "", "recovery")
+    return targets, key, trial
+
+
 def batch(db, args):
     mode, posts, cursor = fetch(db, args)
     if time.time() >= setting(db, "sync_after_" + mode, 0):
@@ -522,9 +579,17 @@ def batch(db, args):
         ):
             continue
         candidates[post.post.post_id] = post
+    recovery = None if candidates else recovery_batch(db, args, posts, mode)
+    if recovery:
+        candidates, work_key, recovery_trial = recovery
     if candidates:
+        learn = bool(
+            getattr(args, "learn_from_feedback", False) and not args.public_corpus
+        )
         try:
-            if args.public_corpus:
+            if recovery:
+                trial = recovery_trial
+            elif args.public_corpus:
                 trial = rsi.policy(
                     db,
                     args.model,
@@ -532,12 +597,26 @@ def batch(db, args):
                     first=public_corpus.PUNCTUATION,
                 )
             else:
+                feedback = setting(db, "feedback_" + mode, {})
+                latest_phase = (
+                    db.execute(
+                        "SELECT phase FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
+                        (args.model,),
+                    ).fetchone()
+                    if learn
+                    else None
+                )
+                if learn and (
+                    not latest_phase or latest_phase[0] in ("retained", "promoted")
+                ):
+                    feedback.update(rsi_feedback.operational(args.log.parent, mode))
                 trial = rsi.policy(
                     db,
                     args.model,
-                    setting(db, "feedback_" + mode),
+                    feedback,
                     compare_media=getattr(args, "compare_media", False),
                     compare_research=getattr(args, "compare_research", False),
+                    learning_mode=mode if learn else None,
                 )
         except Exception as exc:
             latest = db.execute(
@@ -581,8 +660,18 @@ def batch(db, args):
                 and replace(incumbent, use_attached_media=challenger.use_attached_media)
                 == challenger
             )
+            suggestions_only = (
+                incumbent.use_request_suggestions != challenger.use_request_suggestions
+                and replace(
+                    incumbent,
+                    use_request_suggestions=challenger.use_request_suggestions,
+                )
+                == challenger
+            )
             for post_id, post in candidates.items():
-                eligible = not media_only or bool(attached_images(post))
+                eligible = (not media_only or bool(attached_images(post))) and (
+                    not suggestions_only or bool(reader_suggestions(post))
+                )
                 tested = db.execute(
                     "SELECT 1 FROM pairs WHERE model=? AND post=?",
                     (args.model, post_id),
@@ -618,7 +707,14 @@ def batch(db, args):
                 post = jobs[job]
                 result = job.result()
                 remember(
-                    db, mode, post, trial, result, work_key, assigned_jobs.get(job)
+                    db,
+                    mode,
+                    post,
+                    trial,
+                    result,
+                    work_key,
+                    assigned_jobs.get(job),
+                    learn,
                 )
                 record(
                     args.log,
@@ -636,8 +732,27 @@ def batch(db, args):
         )
         if decision:
             record(args.log, event="rsi_decision", **decision)
+        if learn:
+            try:
+                groups = rsi_feedback.diagnose(db, args.model, mode)
+            except Exception as exc:  # noqa: BLE001 -- retry diagnosis separately from feed processing
+                record(args.log, event="diagnosis_deferred", error=type(exc).__name__)
+            else:
+                record(args.log, event="feedback_diagnosis", mode=mode, groups=groups)
     if mode == "test":
         save(db, "cursor", cursor)
+    if path := getattr(args, "skill_memory", None):
+        try:
+            rsi_feedback.write_skill_memory(
+                path,
+                db,
+                args.model,
+                rsi.report(db),
+                mode,
+                setting(db, "feedback_" + mode, {}),
+            )
+        except OSError as exc:
+            record(args.log, event="skill_memory_error", error=type(exc).__name__)
     return (5 if candidates else 30) if mode == "test" and cursor else 90
 
 
@@ -663,6 +778,7 @@ def run(args):
             live_enabled=args.publish_when_admitted,
             compare_media=args.compare_media,
             compare_research=args.compare_research,
+            learn_from_feedback=args.learn_from_feedback,
         )
         delay = 15
         while time.time() < END:
@@ -713,6 +829,16 @@ if __name__ == "__main__":
         help="Trial a verified source record before composition",
     )
     parser.add_argument("--publish-when-admitted", action="store_true")
+    parser.add_argument(
+        "--learn-from-feedback",
+        action="store_true",
+        help="Design trials using official results and bounded examples from the configured backend's runs",
+    )
+    parser.add_argument(
+        "--skill-memory",
+        type=Path,
+        help="Refresh the local RSI skill's generated feedback reference",
+    )
     parser.add_argument("--once", action="store_true")
     os.umask(0o077)
     args = parser.parse_args()

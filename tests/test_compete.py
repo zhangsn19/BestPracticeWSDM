@@ -11,6 +11,7 @@ import compete
 import public_corpus
 import quality
 import rsi
+import rsi_feedback
 from data_models import Media, Post, PostWithContext
 
 URL = "https://fullfact.org/test/library/"
@@ -131,15 +132,83 @@ class CompetitionTests(TestCase):
         media_id = '{"instruction": "", "use_request_suggestions": false, "use_attached_media": true}'
         first = rsi.policy(self.db, "fixture", compare_media=True)
         self.assertEqual(first.challenger, media_id)
-        resume = rsi.policy(self.db, "fixture", compare_media=True, compare_research=True)
+        resume = rsi.policy(
+            self.db, "fixture", compare_media=True, compare_research=True
+        )
         self.assertEqual(first, resume)
         self.db.execute("UPDATE experiments SET phase='promoted'")
-        second = rsi.policy(self.db, "fixture", compare_media=True, compare_research=True)
+        second = rsi.policy(
+            self.db, "fixture", compare_media=True, compare_research=True
+        )
         self.assertEqual(second.incumbent, media_id)
         treatment = rsi.ResearchStrategy.decode(second.challenger)
-        self.assertEqual(treatment, rsi.ResearchStrategy("", use_attached_media=True, separate_research=True))
+        self.assertEqual(
+            treatment,
+            rsi.ResearchStrategy("", use_attached_media=True, separate_research=True),
+        )
         self.assertEqual(rsi.ResearchStrategy.decode(media_id).encode(), media_id)
-        self.assertEqual(rsi.ResearchStrategy.decode("legacy hint"), rsi.ResearchStrategy("legacy hint"))
+        self.assertEqual(
+            rsi.ResearchStrategy.decode("legacy hint"),
+            rsi.ResearchStrategy("legacy hint"),
+        )
+
+    @patch("rsi_feedback.get_grok_search_json_response")
+    def test_feedback_design_links_exact_draft_to_official_receipt(self, design):
+        trial = rsi.policy(self.db, "fixture")
+        note = public_corpus.match(self.post, [self.entry])
+        other_note = note.model_copy(update={"note_text": "Unselected wording."})
+        approved = compete.Draft("positive", note, 0.4)
+        other = compete.Draft("positive", other_note, 0.2)
+        compete.remember(
+            self.db,
+            "test",
+            self.post,
+            trial,
+            (approved, other, "incumbent", approved),
+            learn=True,
+        )
+        self.db.execute("UPDATE submissions SET stage='confirmed'")
+        self.db.execute("INSERT INTO official_quality VALUES('test','55',1,NULL,0)")
+        cases = rsi_feedback.examples(self.db, "fixture", "test")
+        self.assertEqual(
+            [(c["draft"], c["three_high"]) for c in cases], [(note.note_text, 1)]
+        )
+        # An alternate version on the same post never inherits the accepted version's grade.
+        self.db.execute("DELETE FROM learning_examples WHERE selected=1")
+        self.assertIsNone(
+            rsi_feedback.examples(self.db, "fixture", "test")[0]["three_high"]
+        )
+        self.assertEqual(rsi_feedback.examples(self.db, "fixture", "public"), [])
+        self.db.execute("UPDATE experiments SET phase='retained'")
+        proposal = {
+            "dimension": "search_recipe",
+            "change": "Locate the dated agenda.",
+            "hypothesis": "A dated agenda can resolve timeline errors.",
+        }
+        design.side_effect = [
+            {"items": [{"index": 0, "category": "background_or_agreement"}]},
+            proposal,
+        ]
+        next_trial = rsi.policy(self.db, "fixture", learning_mode="test")
+        proposed = rsi.ResearchStrategy.decode(next_trial.challenger)
+        self.assertEqual(
+            proposed, rsi.ResearchStrategy("", search_recipe="Locate the dated agenda.")
+        )
+        blind_prompt, design_prompt = [call.args[0] for call in design.call_args_list]
+        self.assertIn(other_note.note_text, blind_prompt)
+        self.assertNotIn("three_high", blind_prompt)
+        self.assertNotIn("x_score", blind_prompt)
+        self.assertNotIn(other_note.note_text, design_prompt)
+        path = self.root / "skill" / "feedback.md"
+        rsi_feedback.write_skill_memory(
+            path, self.db, "fixture", rsi.report(self.db), "test", {}
+        )
+        self.assertIn(proposal["hypothesis"], path.read_text())
+        self.assertNotIn(other_note.note_text, path.read_text())
+        self.assertEqual(
+            rsi.policy(self.db, "fixture", learning_mode="test"), next_trial
+        )
+        self.assertEqual(design.call_count, 2)
 
     def test_local_corpus_rejects_unmatched_context(self):
         corpus = [self.entry]
@@ -159,6 +228,44 @@ class CompetitionTests(TestCase):
         self.post.quoted_post = self.post.post
         self.assertIsNone(
             public_corpus.match(self.post, corpus, public_corpus.NEWS_PREFIX)
+        )
+
+    def test_test_feed_recovery_uses_only_untried_confirmed_policy(self):
+        old = rsi.policy(self.db, "fixture")
+        rsi.observe(self.db, old, "55", "nonpositive", "nonpositive")
+        self.args.public_corpus = False
+        self.args.learn_from_feedback = True
+        self.args.model = "fixture"
+        self.db.execute("INSERT INTO work VALUES('test/fixture','55',NULL)")
+        self.db.execute("UPDATE experiments SET phase='retained'")
+        new = rsi.policy(self.db, "fixture", propose=lambda *_: "different")
+        self.assertIsNone(
+            compete.recovery_batch(self.db, self.args, [self.post], "test")
+        )
+        self.db.execute(
+            "UPDATE experiments SET phase='quality' WHERE generation=?",
+            (new.generation,),
+        )
+        targets, key, trial = compete.recovery_batch(
+            self.db, self.args, [self.post], "test"
+        )
+        self.assertEqual(
+            (list(targets), trial.incumbent, trial.phase),
+            (["55"], "different", "recovery"),
+        )
+        self.assertIsNone(
+            compete.recovery_batch(self.db, self.args, [self.post], "public")
+        )
+        self.db.execute("INSERT INTO work VALUES(?,'55',NULL)", (key,))
+        self.assertIsNone(
+            compete.recovery_batch(self.db, self.args, [self.post], "test")
+        )
+        self.db.execute("DELETE FROM work WHERE mode=?", (key,))
+        self.db.execute(
+            "INSERT INTO submissions(mode,post,stage) VALUES('test','55','sending')"
+        )
+        self.assertIsNone(
+            compete.recovery_batch(self.db, self.args, [self.post], "test")
         )
 
     @patch("compete.submit_note")
