@@ -43,6 +43,7 @@ class Post(BaseModel):
     author_name: Optional[str] = None
     created_at: datetime
     impression_count: int | None = None
+    attachment_count: int | None = None
     text: str
     media: List[Media]
 

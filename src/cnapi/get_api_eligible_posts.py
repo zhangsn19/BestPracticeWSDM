@@ -68,6 +68,7 @@ def _parse_individual_post(item: Dict, media_by_key: Dict[str, Dict], users: Dic
         text=text,
         impression_count=impressions if type(impressions) is int and impressions >= 0 else None,
         media=media_objs,
+        attachment_count=len(media_keys),
     )
     return post
 

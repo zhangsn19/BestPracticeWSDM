@@ -681,6 +681,17 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             ]
     else:
         quality = receipts.get("crh_at_72h", {})
+        for period, groups in receipts.get("public_media_yield", {}).items():
+            for group, counts in groups.items():
+                if counts["attempted"]:
+                    grade = counts["crh_at_72h_among_mature"]
+                    lines.append(
+                        f"In {period} ({group}), {counts['attempted_with_usable_image']}/{counts['attempted']} "
+                        f"researched posts had an available photo or preview. At least one logged research call "
+                        f"included an image for {counts['attempted_supplied_image']} posts. "
+                        f"The group had {counts['confirmed_submissions']} confirmed submissions and "
+                        f"{grade['successful']}/{grade['resolved']} observed CRH at 72–84 hours."
+                    )
         for group in receipts.get("public_evidence_retry", []):
             grade = group["exact_crh_at_72h"]
             lines.append(

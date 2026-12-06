@@ -22,6 +22,7 @@ import evidence_retry
 import public_corpus
 import public_draft_ranker
 import public_evidence_retry
+import public_media
 import qualification_gate
 import quality
 import replay_recheck
@@ -62,6 +63,7 @@ def initialize(db):
     quality.initialize(db)
     evidence_retry.initialize(db)
     public_evidence_retry.initialize(db)
+    public_media.initialize(db)
     revision_pilot.initialize(db)
     revision_sources.initialize(db)
     qualification_gate.initialize(db)
@@ -267,6 +269,7 @@ def sync(db, log, mode):
             [quality.triple_high(n) for n in recent]
         )
     if mode == "public":
+        metrics["public_media_yield"] = public_media.summarize(db, log, START, END, time.time())
         metrics["public_evidence_retry"] = public_evidence_retry.results(db, START, END, time.time())
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
         metrics["weekly_prize_activity"] = quality.weekly_prize_activity(db, START, END, time.time())
@@ -1070,6 +1073,8 @@ def batch(db, args):
                 [(p.post.post_id, feed_at, p.post.created_at.timestamp(), p.post.impression_count)
                  for p in candidates.values()],
             )
+    if mode == "public":
+        public_media.capture(db, posts, feed_at)
     retry_pilot = getattr(args, "score_retry", None) if mode == "test" else None
     research_cases = {}
     recovery = None

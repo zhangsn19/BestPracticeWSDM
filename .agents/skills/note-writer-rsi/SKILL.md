@@ -5,6 +5,8 @@ description: Improve a WSDM Cup Community Notes writer from experiment traces, t
 
 ### Establish the current state
 
+Read `public_media_yield` before changing how formal research uses images. Compare new arrivals, researched posts, drafts and confirmed submissions by whether X reported media on the original post. A usable image can also come from a quote or reply. A recorded image input counts once per post across serving, shadow and retry calls, including video posters. Check missing input records and the number of age-matched CRH observations before proposing a prospective media trial.
+
 Read `public_intake_by_first_observation` to count eligible arrivals, completed research and posts that aged past eight hours before an attempt finished. The denominator is the set actually observed on the head page after admission. If a deferred post falls off the head, the writer checks up to two additional pages for that specific, still-young post. Only a fresh result from the contest feed can restore it to the current batch. `public_deferred_lookup` logs lookup coverage, HTTP errors and matches. An absence from these pages leaves the post's eligibility unknown.
 
 Use `test_submission_age` in qualification receipts to see how many three-High notes were submitted while their original post was under eight hours old. For the public writer, `--public-page-size 100` scans up to 100 current entries while `--posts` limits research per batch. The first public page seeds the baseline at the configured width. On subsequent polls, `public_page` reports eligible, selected and deferred posts. Previously observed eligible posts still on the page take priority when there is a backlog. Compare actual public age and CRH after admission.

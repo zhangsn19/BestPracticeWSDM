@@ -90,6 +90,7 @@ class PublicEvidenceRetryTests(TestCase):
             assess.call_args.kwargs["trace_stage"].startswith(retry.TRIAL + "/")
         )
         send.assert_called_once_with(note, test_mode=False)
+        self.assertIsNotNone(self.db.execute("SELECT 1 FROM public_media_posts WHERE post='215'").fetchone())
         self.assertEqual(
             self.db.execute("SELECT count(*) FROM public_attempts").fetchone()[0], 1
         )
