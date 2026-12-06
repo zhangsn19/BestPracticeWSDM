@@ -25,6 +25,7 @@ def summarize(directory):
     )
     fingerprints, repeats = set(), set()
     test_attempts, test_drafted = set(), set()
+    test_verified, test_scored, test_positive = set(), set(), set()
     first_attempt_at = None
     counts = Counter()
     for path in sorted(directory.glob("*.jsonl")):
@@ -87,6 +88,14 @@ def summarize(directory):
                         first_attempt_at = row["at"]
                     if digest:
                         test_drafted.add(post)
+                    if row.get("verified"):
+                        test_verified.add(post)
+                    score = row.get("score")
+                    if score is not None:
+                        counts["test_score_calls"] += 1
+                        test_scored.add(post)
+                        if score > 0:
+                            test_positive.add(post)
     drafted.update(verified)
     report = {
         "network_unique_candidate_posts": len(researched),
@@ -130,6 +139,15 @@ def summarize(directory):
             observed_submitted = test_attempts & submitted
             report["instrumented_test"] = {
                 "first_logged_attempt_at": first_attempt_at,
+                "selection": {
+                    "attempted_posts": len(test_attempts),
+                    "drafted_posts": len(test_drafted),
+                    "passed_evidence_check_posts": len(test_verified),
+                    "posts_with_x_precheck_result": len(test_scored),
+                    "x_precheck_calls_with_result": counts["test_score_calls"],
+                    "posts_with_positive_x_precheck": len(test_positive),
+                    "submitted_posts": len(observed_submitted),
+                },
                 "triple_high_per_attempted_post": reach(good, test_attempts),
                 "triple_high_per_drafted_post": reach(good, test_drafted),
                 "triple_high_per_resolved_submission": rate(

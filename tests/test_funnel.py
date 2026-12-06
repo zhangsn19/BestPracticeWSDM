@@ -37,11 +37,25 @@ class FunnelTests(TestCase):
                     "post_id": post,
                     "mode": mode,
                     "draft_hash": digest,
+                    "verified": digest is not None,
+                    "score": [-0.01, 0.2, None, 0.4, 0.8][i],
                 }
                 for i, (post, mode, digest) in enumerate(rows)
             ]
             (root / "competition.jsonl").write_text("\n".join(map(json.dumps, events)))
             cohort = summarize(root)["instrumented_test"]
+        self.assertEqual(
+            cohort["selection"],
+            {
+                "attempted_posts": 3,
+                "drafted_posts": 2,
+                "passed_evidence_check_posts": 2,
+                "posts_with_x_precheck_result": 2,
+                "x_precheck_calls_with_result": 3,
+                "posts_with_positive_x_precheck": 2,
+                "submitted_posts": 2,
+            },
+        )
         self.assertEqual(
             cohort["triple_high_per_attempted_post"]["fraction_to_date"], 1 / 3
         )
