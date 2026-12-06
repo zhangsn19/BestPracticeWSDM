@@ -37,3 +37,19 @@ class IterationTest(TestCase):
         reached = [event["post_id"] for event in events if event["event"] == "target_reached"]
         self.assertEqual(reached, ["2"])
         self.assertEqual(request.call_count, 2)
+
+    @patch("iterate.submit_note")
+    def test_submission_stays_in_test_mode_and_deduplicates(self, submit):
+        from iterate import submit_qualification
+
+        submit.return_value = {"data": {"id": "note1"}}
+        candidate = SimpleNamespace(post_id="post1")
+        submitted = set()
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.jsonl"
+            submit_qualification(log, candidate, submitted)
+            submit_qualification(log, candidate, submitted)
+            events = [json.loads(line) for line in log.read_text().splitlines()]
+
+        submit.assert_called_once_with(candidate, test_mode=True)
+        self.assertEqual(events[-1]["note_id"], "note1")
