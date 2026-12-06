@@ -167,11 +167,11 @@ def replay(args):
                 ("test/" + args.model,),
             )
         }
-        generation, incumbent, challenger, phase = db.execute(
-            "SELECT generation,incumbent,challenger,phase FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
-            (args.model,),
-        ).fetchone()
-    policy = challenger if phase == "promoted" else incumbent
+        trial = rsi.latest_trial(db, args.model)
+        if not trial:
+            raise ValueError("No qualification experiment for this model")
+        generation = trial.generation
+    policy = trial.serving_policy
     matches = visible_clips(eligible, args.pages)
     chosen = sorted(
         matches, key=lambda p: sha256((args.seed + "/" + p).encode()).digest()

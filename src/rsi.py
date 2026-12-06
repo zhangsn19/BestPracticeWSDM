@@ -29,6 +29,10 @@ class Trial:
     challenger: str
     phase: str
 
+    @property
+    def serving_policy(self):
+        return self.challenger if self.phase == "promoted" else self.incumbent
+
 
 def connect(path):
     db = sqlite3.connect(path)
@@ -37,7 +41,8 @@ def connect(path):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS experiments (
             generation INTEGER PRIMARY KEY, model TEXT NOT NULL, parent INTEGER,
-            incumbent TEXT NOT NULL, challenger TEXT NOT NULL, phase TEXT NOT NULL
+            incumbent TEXT NOT NULL, challenger TEXT NOT NULL, phase TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'test'
         );
         CREATE TABLE IF NOT EXISTS quality_reports (
             generation INTEGER, mode TEXT, report TEXT, PRIMARY KEY(generation, mode)
@@ -48,7 +53,47 @@ def connect(path):
             PRIMARY KEY (model, post)
         );
     """)
+    if "mode" not in {c[1] for c in db.execute("PRAGMA table_info(experiments)")}:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if "mode" not in {
+                c[1] for c in db.execute("PRAGMA table_info(experiments)")
+            }:
+                db.execute(
+                    "ALTER TABLE experiments ADD COLUMN mode TEXT NOT NULL DEFAULT 'test'"
+                )
+                # Prior generations that already served the public feed can contain mixed
+                # observations. Preserve their history and seed a fresh trial on upgrade.
+                tables = {
+                    r[0]
+                    for r in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                for table in (
+                    "quality_reports",
+                    "learning_examples",
+                    "quality_assignments",
+                    "submissions",
+                ):
+                    if table in tables:
+                        db.execute(f"""UPDATE experiments SET mode='legacy' WHERE generation IN
+                            (SELECT generation FROM {table} WHERE mode='public')""")
     return db
+
+
+def latest_trial(db, model, mode="test"):
+    # Evaluation-only replays can read an old database without migrating it.
+    migrated = "mode" in {c[1] for c in db.execute("PRAGMA table_info(experiments)")}
+    if not migrated and mode != "test":
+        return None
+    query = "SELECT generation,model,incumbent,challenger,phase FROM experiments WHERE model=?"
+    params = (model,)
+    if migrated:
+        query += " AND mode=?"
+        params += (mode,)
+    row = db.execute(query + " ORDER BY generation DESC LIMIT 1", params).fetchone()
+    return Trial(*row) if row else None
 
 
 def tally(rows):
@@ -177,11 +222,11 @@ def reflect(parent, history, feedback):
     raise ValueError("Reflector proposed a previously tried strategy")
 
 
-def experiment_history(db, model):
+def experiment_history(db, model, mode="test"):
     history = []
     for row in db.execute(
-        "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 4",
-        (model,),
+        "SELECT * FROM experiments WHERE model=? AND mode=? ORDER BY generation DESC LIMIT 4",
+        (model, mode),
     ):
         failures = {
             side: dict(
@@ -223,82 +268,79 @@ def policy(
     compare_media=False,
     compare_research=False,
     learning_mode=None,
+    *,
+    mode=None,
 ):
-    latest = db.execute(
-        "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
-        (model,),
-    ).fetchone()
-    if not latest or latest["phase"] in {"promoted", "retained"}:
-        history = experiment_history(db, model)
-        parent = (
-            (
-                latest["challenger"]
-                if latest["phase"] == "promoted"
-                else latest["incumbent"]
-            )
-            if latest
-            else ""
+    mode = mode or learning_mode or "test"
+    latest = latest_trial(db, model, mode)
+    if latest and latest.phase not in {"promoted", "retained"}:
+        return latest
+    history = experiment_history(db, model, mode)
+    seed = latest
+    if not latest and mode == "public":
+        sources = [latest_trial(db, model, source) for source in ("test", "legacy")]
+        seed = max((s for s in sources if s), key=lambda s: s.generation, default=None)
+    parent = seed.serving_policy if seed else ""
+    base = ResearchStrategy.decode(parent)
+    interventions = []
+    if compare_media and not base.use_attached_media:
+        interventions.append(replace(base, use_attached_media=True))
+    if compare_research and not base.separate_research:
+        interventions.append(replace(base, separate_research=True))
+    used = {
+        ResearchStrategy.decode(r[0])
+        for r in db.execute(
+            "SELECT challenger FROM experiments WHERE model=? AND mode=?", (model, mode)
         )
-        base = ResearchStrategy.decode(parent)
-        interventions = []
-        if compare_media and not base.use_attached_media:
-            interventions.append(replace(base, use_attached_media=True))
-        if compare_research and not base.separate_research:
-            interventions.append(replace(base, separate_research=True))
-        used = {
-            ResearchStrategy.decode(r[0])
-            for r in db.execute(
-                "SELECT challenger FROM experiments WHERE model=?", (model,)
+    }
+    intervention = next((s for s in interventions if s not in used), None)
+    design = None
+    if latest and learning_mode:
+        past = [
+            dict(row)
+            for row in db.execute(
+                """SELECT d.dimension,d.hypothesis,e.phase FROM learning_designs d
+            JOIN experiments e USING (generation) WHERE e.model=? AND e.mode=?
+            ORDER BY e.generation DESC LIMIT 12""",
+                (model, mode),
             )
-        }
-        intervention = next((s for s in interventions if s not in used), None)
-        design = None
-        if latest and learning_mode:
-            past = [
-                dict(row)
-                for row in db.execute(
-                    """SELECT d.dimension,d.hypothesis,e.phase FROM learning_designs d
-                JOIN experiments e USING (generation) WHERE e.model=?
-                ORDER BY e.generation DESC LIMIT 12""",
-                    (model,),
-                )
-            ]
-            challenger, dimension, hypothesis = rsi_feedback.design(
-                base,
-                used,
-                history,
-                feedback or {},
-                rsi_feedback.diagnose(db, model, learning_mode),
-                past,
-            )
-            design = dimension, hypothesis
-        elif intervention:
-            challenger = intervention.encode()
-        else:
-            challenger = propose(parent, history, feedback or {}) if latest else first
-        if challenger is None:
-            return Trial(latest["generation"], model, parent, "", "serving")
-        with db:
-            new = db.execute(
-                "INSERT INTO experiments(model,parent,incumbent,challenger,phase) VALUES(?,?,?,?,'screen')",
-                (model, latest["generation"] if latest else None, parent, challenger),
-            )
-            if design:
-                db.execute(
-                    "INSERT INTO learning_designs VALUES(?,?,?)",
-                    (new.lastrowid, *design),
-                )
-        return policy(
-            db,
-            model,
-            feedback,
-            propose,
-            first,
-            compare_media,
-            compare_research,
-            learning_mode,
+        ]
+        challenger, dimension, hypothesis = rsi_feedback.design(
+            base,
+            used,
+            history,
+            feedback or {},
+            rsi_feedback.diagnose(db, model, learning_mode),
+            past,
         )
-    return Trial(**{k: latest[k] for k in Trial.__annotations__})
+        design = dimension, hypothesis
+    elif not latest and seed and seed.phase in {"screen", "confirm", "quality"}:
+        challenger = seed.challenger
+    elif not latest and seed and first == parent and not intervention:
+        challenger = "" if parent else seed.challenger
+    elif intervention:
+        challenger = intervention.encode()
+    else:
+        challenger = propose(parent, history, feedback or {}) if latest else first
+    if challenger is None:
+        if latest:
+            return Trial(latest.generation, model, parent, "", "serving")
+        # A backend with an exhausted candidate set still serves its incumbent.
+        challenger = parent
+    phase = "retained" if challenger == parent else "screen"
+    with db:
+        new = db.execute(
+            "INSERT INTO experiments(model,parent,incumbent,challenger,phase,mode) VALUES(?,?,?,?,?,?)",
+            (model, seed.generation if seed else None, parent, challenger, phase, mode),
+        )
+        if design:
+            db.execute(
+                "INSERT INTO learning_designs VALUES(?,?,?)",
+                (new.lastrowid, *design),
+            )
+    if phase == "retained":
+        return Trial(new.lastrowid, model, parent, "", "serving")
+    return Trial(new.lastrowid, model, parent, challenger, phase)
 
 
 def observe(db, trial, post, incumbent, challenger):

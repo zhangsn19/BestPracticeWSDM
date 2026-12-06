@@ -701,13 +701,10 @@ def fetch(db, args):
 
 
 def advance_quality(db, model, mode, log):
-    row = db.execute(
-        "SELECT generation FROM experiments WHERE model=? AND phase='quality' ORDER BY generation DESC LIMIT 1",
-        (model,),
-    ).fetchone()
-    if not row:
+    latest = rsi.latest_trial(db, model, mode)
+    if not latest or latest.phase != "quality":
         return
-    g = row[0]
+    g = latest.generation
     cohorts = quality.summary(db, g, mode)
     coverage = rsi.tally(rsi.observations(db, g, "confirm"))
     decision = quality.decision(cohorts, coverage)
@@ -748,7 +745,7 @@ def recovery_batch(db, args, posts, mode):
     ):
         return None
     row = db.execute(
-        "SELECT generation,phase,challenger FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
+        "SELECT generation,phase,challenger FROM experiments WHERE model=? AND mode='test' ORDER BY generation DESC LIMIT 1",
         (args.model,),
     ).fetchone()
     if not row or row["phase"] not in ("quality", "promoted"):
@@ -875,7 +872,7 @@ def batch(db, args):
     if (not candidates and not recovery and mode == "test" and not args.public_corpus
             and (retry_pilot or getattr(args, "test_author_context", False))):
         generation = db.execute(
-            "SELECT max(generation) FROM experiments WHERE model=?", (args.model,)
+            "SELECT max(generation) FROM experiments WHERE model=? AND mode='test'", (args.model,)
         ).fetchone()[0]
         if generation is not None:
             limit = min(args.posts, args.workers)
@@ -906,20 +903,12 @@ def batch(db, args):
                     args.model,
                     propose=public_corpus.propose,
                     first=public_corpus.PUNCTUATION,
+                    mode=mode,
                 )
             else:
                 feedback = setting(db, "feedback_" + mode, {})
-                latest_phase = (
-                    db.execute(
-                        "SELECT phase FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
-                        (args.model,),
-                    ).fetchone()
-                    if learn
-                    else None
-                )
-                if learn and (
-                    not latest_phase or latest_phase[0] in ("retained", "promoted")
-                ):
+                latest = rsi.latest_trial(db, args.model, mode) if learn else None
+                if learn and (not latest or latest.phase in ("retained", "promoted")):
                     feedback.update(rsi_feedback.operational(args.log.parent, mode))
                 trial = rsi.policy(
                     db,
@@ -928,20 +917,13 @@ def batch(db, args):
                     compare_media=getattr(args, "compare_media", False),
                     compare_research=getattr(args, "compare_research", False),
                     learning_mode=mode if learn else None,
+                    mode=mode,
                 )
         except Exception as exc:
-            latest = db.execute(
-                "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
-                (args.model,),
-            ).fetchone()
-            if not latest or latest["phase"] not in {"promoted", "retained"}:
+            latest = rsi.latest_trial(db, args.model, mode)
+            if not latest or latest.phase not in {"promoted", "retained"}:
                 raise
-            hint = (
-                latest["challenger"]
-                if latest["phase"] == "promoted"
-                else latest["incumbent"]
-            )
-            trial = rsi.Trial(latest["generation"], args.model, hint, "", "serving")
+            trial = rsi.Trial(latest.generation, args.model, latest.serving_policy, "", "serving")
             record(args.log, event="reflection_deferred", error=type(exc).__name__)
         sample = rsi.tally(rsi.observations(db, trial.generation, trial.phase))[
             "comparable"

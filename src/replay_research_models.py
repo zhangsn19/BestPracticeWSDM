@@ -79,13 +79,10 @@ def arm_outcomes(pairs):
 def run(args):
     os.environ["NOTE_MODEL_NAME"] = args.verifier
     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
-        experiment = db.execute(
-            "SELECT generation,incumbent,challenger,phase FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
-            (args.incumbent,),
-        ).fetchone()
-        if not experiment:
+        trial = rsi.latest_trial(db, args.incumbent)
+        if not trial:
             raise ValueError(f"No existing experiment for incumbent {args.incumbent}")
-        gen, incumbent, challenger, phase = experiment
+        gen = trial.generation
         candidates = {
             p
             for (p,) in db.execute(
@@ -97,7 +94,7 @@ def run(args):
                 ("test/" + args.incumbent, gen, gen),
             )
         }
-    instruction = challenger if phase == "promoted" else incumbent
+    instruction = trial.serving_policy
     scores = previously_scored(args.db.parent)
     posts = {}
     cursor = None

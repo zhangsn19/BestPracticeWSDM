@@ -20,7 +20,7 @@ from note_writer.llm_util import get_grok_search_json_response
 from note_writer.write_note import _get_post_with_context_description_for_prompt
 from quality import triple_high
 from replay_rewrites import compare_arms, rejected_drafts
-from rsi import tally
+from rsi import latest_trial, tally
 
 TRAITS = {
     "named_subject": "Name the specific person, object or event being corrected when a pronoun could refer to more than one thing.",
@@ -109,9 +109,8 @@ def contrast_sources(db, model, legacy):
         for p in winners.keys() & negatives.keys()
         if winners[p].strip() != negatives[p][0].strip()
     }
-    latest = db.execute(
-        "SELECT max(generation) FROM experiments WHERE model=?", (model,)
-    ).fetchone()[0]
+    trial = latest_trial(db, model)
+    latest = trial.generation if trial else None
     eligible = {
         p
         for (p,) in db.execute(

@@ -508,6 +508,68 @@ class CompetitionTests(TestCase):
             [("public", "confirmed", str(n)) for n in (12345, 12346)],
         )
 
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_posts_eligible_for_notes")
+    @patch("compete.assess")
+    @patch("compete.submit_note")
+    def test_public_shadow_restarts_qualification_trial_and_can_publish_immediately(
+        self, submit, assess, feed, notes
+    ):
+        self.args.model, self.args.public_corpus = "fixture", False
+        old = rsi.policy(self.db, "fixture", first="qualification candidate")
+        self.db.execute("UPDATE experiments SET phase='quality',incumbent='serving writer'")
+        self.db.execute("INSERT INTO pairs VALUES('fixture','prior',?,'confirm','skipped','positive')",
+                        (old.generation,))
+        fresh = self.post.model_copy(deep=True)
+        fresh.post.post_id = "fresh"
+        next_post = fresh.model_copy(deep=True)
+        next_post.post.post_id = "next"
+        feed.side_effect = [[self.post], [fresh], [next_post, fresh]]
+        note = public_corpus.match(self.post, [self.entry])
+        def result(post, log, hint, **kw):
+            if post.post.post_id == "fresh" and hint == "serving writer":
+                return compete.Draft("NO NOTE NEEDED")
+            return compete.Draft("positive", note.model_copy(update={"post_id": post.post.post_id}), 0.5, True)
+        assess.side_effect = result
+        submit.return_value = {"data": {"id": "12002"}}
+        compete.batch(self.db, self.args)
+        compete.batch(self.db, self.args)
+        submit.assert_not_called()
+        restarted = rsi.connect(self.root / "test.db")
+        self.addCleanup(restarted.close)
+        compete.batch(restarted, self.args)
+        submit.assert_called_once()
+        self.assertFalse(submit.call_args.kwargs["test_mode"])
+        self.assertEqual(submit.call_args.args[0].post_id, "next")
+        live = rsi.latest_trial(restarted, "fixture", "public")
+        self.assertEqual((live.incumbent,live.challenger,live.phase),
+                         ("serving writer","qualification candidate","screen"))
+        self.assertNotEqual(old.generation, live.generation)
+        self.assertEqual(len(rsi.observations(restarted, live.generation, "screen")), 2)
+        self.assertEqual(len(rsi.observations(restarted, live.generation, "confirm")), 0)
+        self.assertEqual(rsi.latest_trial(restarted, "fixture", "test").phase, "quality")
+        self.assertEqual(rsi.experiment_history(restarted, "fixture","public")[0]["confirmation"]["comparable"],0)
+
+    def test_legacy_mixed_experiment_can_seed_public_without_using_its_results(self):
+        import sqlite3
+        path = self.root / "old.db"
+        with sqlite3.connect(path) as old:
+            old.executescript("""
+                CREATE TABLE experiments (generation INTEGER PRIMARY KEY,model TEXT,parent INTEGER,incumbent TEXT,challenger TEXT,phase TEXT);
+                INSERT INTO experiments VALUES(1,'fixture',NULL,'old','winner','promoted');
+                CREATE TABLE quality_reports(generation INTEGER,mode TEXT,report TEXT,PRIMARY KEY(generation,mode));
+                INSERT INTO quality_reports VALUES(1,'public','{}');
+            """)
+            self.assertEqual(rsi.latest_trial(old, "fixture").serving_policy, "winner")
+        upgraded = rsi.connect(path)
+        self.addCleanup(upgraded.close)
+        self.assertEqual(rsi.latest_trial(upgraded,"fixture","legacy").generation, 1)
+        new = rsi.policy(upgraded,"fixture",mode="public")
+        self.assertEqual((new.incumbent,new.phase), ("winner","screen"))
+        self.assertEqual(rsi.policy(upgraded,"fixture",mode="public"),new)
+        self.assertEqual(upgraded.execute("SELECT parent FROM experiments WHERE generation=?",(new.generation,)).fetchone()[0],1)
+        self.assertEqual(rsi.experiment_history(upgraded,"fixture","public")[0]["official_quality_trials"],{})
+
     def test_test_feed_recovery_uses_only_untried_confirmed_policy(self):
         old = rsi.policy(self.db, "fixture")
         rsi.observe(self.db, old, "55", "nonpositive", "nonpositive")

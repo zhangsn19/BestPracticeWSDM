@@ -71,10 +71,10 @@ def pair(post, parent, log, seed):
 def run(args):
     os.environ["NOTE_MODEL_NAME"] = args.model
     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
-        generation, incumbent, challenger, phase = db.execute(
-            "SELECT generation,incumbent,challenger,phase FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
-            (args.model,),
-        ).fetchone()
+        trial = rsi.latest_trial(db, args.model)
+        if not trial:
+            raise ValueError("No qualification experiment for this model")
+        generation = trial.generation
         eligible = {
             p
             for (p,) in db.execute(
@@ -116,7 +116,7 @@ def run(args):
             pool.submit(
                 pair,
                 candidates[p],
-                challenger if phase == "promoted" else incumbent,
+                trial.serving_policy,
                 args.log,
                 args.seed,
             )

@@ -124,10 +124,10 @@ def compare(pid, post, match, base, log, seed):
 def run(args):
     os.environ["NOTE_MODEL_NAME"] = args.model
     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
-        generation, incumbent, challenger, phase = db.execute(
-            "SELECT generation,incumbent,challenger,phase FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
-            (args.model,),
-        ).fetchone()
+        trial = rsi.latest_trial(db, args.model)
+        if not trial:
+            raise ValueError("No qualification experiment for this model")
+        generation = trial.generation
         eligible = {
             r[0]
             for r in db.execute(
@@ -149,7 +149,7 @@ def run(args):
                     (args.model,),
                 )
             }
-    base = rsi.ResearchStrategy.decode(challenger if phase == "promoted" else incumbent)
+    base = rsi.ResearchStrategy.decode(trial.serving_policy)
     seeds = {}
     for n in get_all_test_notes_written():
         info = n.get("info") or {}

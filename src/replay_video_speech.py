@@ -128,10 +128,10 @@ def run(args):
     args.speech_python.resolve(strict=True)
     os.environ["NOTE_MODEL_NAME"] = args.model
     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
-        generation, incumbent, challenger, phase = db.execute(
-            "SELECT generation,incumbent,challenger,phase FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
-            (args.model,),
-        ).fetchone()
+        trial = rsi.latest_trial(db, args.model)
+        if not trial:
+            raise ValueError("No qualification experiment for this model")
+        generation = trial.generation
         eligible = {
             p
             for (p,) in db.execute(
@@ -155,7 +155,7 @@ def run(args):
     chosen = sorted(
         pool, key=lambda p: sha256((args.seed + "/" + p).encode()).digest()
     )[: args.posts]
-    policy = challenger if phase == "promoted" else incumbent
+    policy = trial.serving_policy
     args.log.parent.mkdir(parents=True, exist_ok=True)
     args.log.touch(exist_ok=False)
     record(

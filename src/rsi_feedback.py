@@ -234,6 +234,17 @@ def operational(directory, mode):
                 }
         except (ValueError, KeyError, TypeError):
             pass
+    wording = directory / "public-length-pairs.json"
+    if wording.is_file():
+        try:
+            public = json.loads(wording.read_text())
+            feedback["same_source_public_wording"] = {
+                key: public[key] for key in ("snapshot","endpoint","method","limits","all_writers","both_api_writers")
+            }
+            if "blinded_detail" in public:
+                feedback["same_source_public_wording"]["blinded_detail"] = public["blinded_detail"]
+        except (ValueError, KeyError, TypeError):
+            pass
     citation_benchmark = directory / "public-citation-host-validation.json"
     if citation_benchmark.is_file():
         try:
@@ -508,25 +519,25 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
         for band, result in receipts.get("score_stratified_research", {}).get(model, {}).items():
             grades = result["official_three_high"]
             lines += [
-                f"Fresh research in the {band} first-score group covered {result['attempted']}/{result['assigned']} "
+                (f"Fresh research in the {band} first-score group covered {result['attempted']}/{result['assigned']} "
                 f"assigned posts and drafted on {result['drafted']}. Official three High reached "
-                f"{grades['successful']}/{grades['resolved']} evaluated submissions, with {grades['pending_or_unknown']} pending.",
+                f"{grades['successful']}/{grades['resolved']} evaluated submissions, with {grades['pending_or_unknown']} pending."),
                 "",
             ]
         if attribution := receipts.get("author_context_trial", {}).get(model):
             pairs = attribution["paired"]
             lines += [
-                f"Account attribution produced {pairs['challenger_positive']} X-positive drafts and "
+                (f"Account attribution produced {pairs['challenger_positive']} X-positive drafts and "
                 f"the control produced {pairs['incumbent_positive']} on {pairs['comparable']} comparable posts "
-                f"with {pairs['errors']} incomplete pairs.",
+                f"with {pairs['errors']} incomplete pairs."),
                 "",
             ]
             for arm, counts in attribution["serving_arms"].items():
                 grade = counts["official_three_high"]
                 lines += [
-                    f"The {arm} serving arm had {counts['assigned']} assigned posts, {counts['drafted']} drafted, "
+                    (f"The {arm} serving arm had {counts['assigned']} assigned posts, {counts['drafted']} drafted, "
                     f"and {grade['successful']}/{grade['resolved']} evaluated submissions with three High grades "
-                    f"({grade['pending_or_unknown']} pending).",
+                    f"({grade['pending_or_unknown']} pending)."),
                     "",
                 ]
         for group in receipts.get("revision_pilot", []):
@@ -568,7 +579,7 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             ),
             "",
         ]
-    reports = [r for r in reports if r["model"] == model]
+    reports = [r for r in reports if r["model"] == model and r.get("mode", "test") == mode]
     if reports:
         current = reports[0]
         active = (
