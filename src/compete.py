@@ -26,7 +26,7 @@ from cnapi.xurl_util import check_xurl_ready
 from data_models import ProposedMisleadingNote
 from iterate import evaluate, record
 from note_writer.llm_util import model_api_key
-from note_writer.write_note import research_post_and_write_note
+from note_writer.write_note import attached_images, research_post_and_write_note
 
 START = datetime(2026, 12, 12, tzinfo=UTC).timestamp()
 END = datetime(2027, 2, 6, tzinfo=UTC).timestamp()
@@ -166,11 +166,12 @@ class Draft:
 
 
 def assess(post, log, hint="", rejected=None, mode="test"):
-    instruction, use_leads = rsi.research_settings(hint)
+    strategy = rsi.ResearchStrategy.decode(hint)
     result = research_post_and_write_note(
         post,
-        research_hint=instruction,
-        use_request_suggestions=use_leads,
+        research_hint=strategy.instruction,
+        use_request_suggestions=strategy.use_request_suggestions,
+        use_attached_media=strategy.use_attached_media,
         rejected=rejected,
         claim_first=True,
     )
@@ -190,6 +191,10 @@ def assess(post, log, hint="", rejected=None, mode="test"):
         mode=mode,
         post_id=post.post.post_id,
         stage="rewrite" if rejected is not None else "initial",
+        attached_images=len(attached_images(post))
+        if strategy.use_attached_media
+        else 0,
+        policy_id=sha256(hint.encode()).hexdigest()[:12],
         outcome=outcome,
         draft_hash=sha256(text.encode()).hexdigest() if text else None,
         verified=result.note is not None,
@@ -233,7 +238,8 @@ def process(post, log, trial, paired, mode):
     # Preserve the previous writer's one evidence-checked revision.
     for arm, draft in options:
         if draft.outcome == "nonpositive":
-            revision = assess(post, log, rejected=draft.note, mode=mode)
+            hint = trial.challenger if arm == "challenger" else trial.incumbent
+            revision = assess(post, log, hint, rejected=draft.note, mode=mode)
             if revision.outcome == "positive" or revision.outcome == "error":
                 return incumbent, challenger, arm + "_revision", revision
             break
@@ -525,7 +531,12 @@ def batch(db, args):
                     first=public_corpus.PUNCTUATION,
                 )
             else:
-                trial = rsi.policy(db, args.model, setting(db, "feedback_" + mode))
+                trial = rsi.policy(
+                    db,
+                    args.model,
+                    setting(db, "feedback_" + mode),
+                    compare_media=getattr(args, "compare_media", False),
+                )
         except Exception as exc:
             latest = db.execute(
                 "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
@@ -561,19 +572,30 @@ def batch(db, args):
             )
             assigned_jobs = {}
             jobs = {}
+            incumbent = rsi.ResearchStrategy.decode(trial.incumbent)
+            challenger = rsi.ResearchStrategy.decode(trial.challenger)
+            media_only = (
+                incumbent.use_attached_media != challenger.use_attached_media
+                and replace(incumbent, use_attached_media=challenger.use_attached_media)
+                == challenger
+            )
             for post_id, post in candidates.items():
+                eligible = not media_only or bool(attached_images(post))
                 tested = db.execute(
                     "SELECT 1 FROM pairs WHERE model=? AND post=?",
                     (args.model, post_id),
                 ).fetchone()
                 paired = (
-                    trial.phase in {"screen", "confirm"} and slots > 0 and not tested
+                    eligible
+                    and trial.phase in {"screen", "confirm"}
+                    and slots > 0
+                    and not tested
                 )
                 if paired:
                     slots -= 1
                 arm = (
                     quality.choose_arm(trial.generation, mode, post_id)
-                    if cohorts
+                    if cohorts and eligible
                     else None
                 )
                 if arm and cohorts[arm]["reserved"] < quality.TARGET:
@@ -675,6 +697,11 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--workers", type=int, default=4, choices=range(1, 17), metavar="1..16"
+    )
+    parser.add_argument(
+        "--compare-media",
+        action="store_true",
+        help="Trial X image inputs with a vision-capable backend",
     )
     parser.add_argument("--publish-when-admitted", action="store_true")
     parser.add_argument("--once", action="store_true")

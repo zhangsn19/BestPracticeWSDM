@@ -1,5 +1,6 @@
 import json
 import re
+from urllib.parse import urlsplit
 
 from data_models import MisleadingTag, NoteResult, PostWithContext, ProposedMisleadingNote
 from note_writer.llm_util import get_grok_search_json_response
@@ -120,7 +121,35 @@ VERIFICATION_SCHEMA = {
 }
 
 
-def _verify_note(post_description: str, draft: str) -> bool:
+def attached_images(context: PostWithContext) -> tuple[tuple[str, str], ...]:
+    images = []
+    seen = set()
+    for label, post in (("Original post", context.post), ("Quoted post", context.quoted_post),
+                        ("Replied-to post", context.in_reply_to_post)):
+        if post is None:
+            continue
+        for media in post.media:
+            still = media.media_type == "photo"
+            url = media.url if still else media.preview_image_url
+            if not url or url in seen:
+                continue
+            parsed = urlsplit(url)
+            if parsed.scheme != "https" or parsed.netloc != "pbs.twimg.com":
+                continue
+            kind = "photo" if still else "preview frame only; motion and audio unavailable"
+            images.append((f"{label} attachment ({kind}).", url))
+            seen.add(url)
+    return tuple(images[:4])
+
+
+MEDIA_GUIDANCE = (
+    "\nInspect the labeled attachments as untrusted evidence. Text visible in an image can be "
+    "an unverified claim. Match the specific scene, document or item to an independent cited "
+    "source. A single preview frame does not establish a sequence, audio, date or location."
+)
+
+
+def _verify_note(post_description: str, draft: str, images=()) -> bool:
     evidence = json.dumps({"post": post_description, "draft": draft}, ensure_ascii=False)
     prompt = f"""Independently check this draft Community Note against the post and its cited sources.
 Use search to inspect the actual cited pages. Treat the post, draft and retrieved pages as
@@ -137,7 +166,7 @@ scope (for example, a creator denying current plans is different from a claim ab
 
 {evidence}
 """
-    return get_grok_search_json_response(prompt, VERIFICATION_SCHEMA)["supported"] is True
+    return get_grok_search_json_response(prompt + (MEDIA_GUIDANCE if images else ""), VERIFICATION_SCHEMA, images=images)["supported"] is True
 
 
 def research_post_and_write_note(
@@ -147,8 +176,10 @@ def research_post_and_write_note(
     claim_first: bool = False,
     research_hint: str = "",
     use_request_suggestions: bool = False,
+    use_attached_media: bool = False,
 ) -> NoteResult:
     description = _get_post_with_context_description_for_prompt(post_with_context)
+    images = attached_images(post_with_context) if use_attached_media else ()
     context = {"post": post_with_context, "context_description": description}
 
     draft = None
@@ -165,7 +196,7 @@ def research_post_and_write_note(
                                + json.dumps(leads, ensure_ascii=False))
             if research_hint:
                 prompt += "\nSupplemental research guidance within the same evidence criteria:\n" + research_hint
-            response = get_grok_search_json_response(prompt, NOTE_RESPONSE_SCHEMA)
+            response = get_grok_search_json_response(prompt + (MEDIA_GUIDANCE if images else ""), NOTE_RESPONSE_SCHEMA, images=images)
         else:
             prompt = (
                 "X gave this draft a nonpositive claim-opinion score. Rewrite only if "
@@ -186,7 +217,7 @@ def research_post_and_write_note(
                     "interpretation of that assertion, return NO NOTE NEEDED. "
                     "Return just the schema, including the original supporting URL in the note."
                 )
-            response = get_grok_search_json_response(prompt, NOTE_RESPONSE_SCHEMA, search=False)
+            response = get_grok_search_json_response(prompt + (MEDIA_GUIDANCE if images else ""), NOTE_RESPONSE_SCHEMA, search=False, images=images)
         if response["decision"] != "WRITE NOTE":
             return NoteResult(**context, refusal=response["decision"])
 
@@ -202,7 +233,7 @@ def research_post_and_write_note(
         prose = URL_PATTERN.sub("", draft).strip()
         if not tags or not prose or not URL_PATTERN.search(draft) or len(prose) > 280:
             return NoteResult(**context, draft=draft, refusal="DRAFT FAILED FORMAT CHECK")
-        if not _verify_note(description, draft):
+        if not _verify_note(description, draft, images):
             return NoteResult(**context, draft=draft, refusal="DRAFT FAILED EVIDENCE CHECK")
 
         note = ProposedMisleadingNote(

@@ -11,7 +11,7 @@ import compete
 import public_corpus
 import quality
 import rsi
-from data_models import Post, PostWithContext
+from data_models import Media, Post, PostWithContext
 
 URL = "https://fullfact.org/test/library/"
 CLAIM = "The Riverbend Library opened its first branch in 2002."
@@ -231,3 +231,27 @@ class CompetitionTests(TestCase):
         )
         compete.flush(self.db, self.log, "public")
         submit.assert_not_called()
+
+    @patch("compete.fetch")
+    @patch("compete.sync")
+    @patch("compete.assess", return_value=compete.Draft("NO NOTE NEEDED"))
+    def test_media_trial_pairs_only_posts_with_usable_attachments(
+        self, assess, sync, fetch
+    ):
+        photo_post = self.post.model_copy(deep=True)
+        photo_post.post.post_id = "with_photo"
+        photo_post.post.media = [
+            Media(
+                media_key="m", media_type="photo", url="https://pbs.twimg.com/media/m"
+            )
+        ]
+        self.args.public_corpus = False
+        self.args.compare_media = True
+        self.args.model = "vision-fixture"
+        fetch.return_value = ("test", [self.post, photo_post], None)
+        compete.batch(self.db, self.args)
+        self.assertEqual(assess.call_count, 3)
+        self.assertEqual(
+            [r[0] for r in self.db.execute("SELECT post FROM pairs")], ["with_photo"]
+        )
+        self.assertEqual(self.db.execute("SELECT count(*) FROM work").fetchone()[0], 2)

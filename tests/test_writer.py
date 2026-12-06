@@ -1,7 +1,7 @@
 from unittest import TestCase
 from unittest.mock import patch
 
-from data_models import Post, PostWithContext
+from data_models import Media, Post, PostWithContext
 from note_writer.write_note import research_post_and_write_note
 
 
@@ -64,3 +64,21 @@ class WriterSmokeTest(TestCase):
         self.assertIsNotNone(research_post_and_write_note(self.post, use_request_suggestions=True).note)
         prompts = [call.args[0] for call in self.search.call_args_list]
         self.assertEqual(["fictional reader observation" in p for p in prompts], [False, False, True, False])
+
+    def test_visual_trial_checks_same_scoped_media_in_both_passes(self):
+        photo = "https://pbs.twimg.com/media/example"
+        poster = "https://pbs.twimg.com/ext_tw_video_thumb/example"
+        self.post.post.media = [Media(media_key="a", media_type="photo", url=photo),
+                                Media(media_key="b", media_type="photo", url="https://example.org/image")]
+        self.post.quoted_post = self.post.post.model_copy(update={"media":[
+            Media(media_key="c", media_type="video", url="https://video.twimg.com/file",
+                  preview_image_url=poster)]})
+        self.search.side_effect = [self.draft, {"supported": True}, self.draft, {"supported": False}]
+        self.assertIsNotNone(research_post_and_write_note(self.post).note)
+        self.assertIsNone(research_post_and_write_note(self.post, use_attached_media=True).note)
+        inputs=[c.kwargs["images"] for c in self.search.call_args_list]
+        self.assertEqual(inputs[:2], [(), ()])
+        self.assertEqual(inputs[2],inputs[3])
+        self.assertEqual([entry[1] for entry in inputs[2]],[photo,poster])
+        self.assertIn("Quoted post",inputs[2][1][0])
+        self.assertIn("preview frame",inputs[2][1][0])

@@ -4,7 +4,7 @@ import argparse
 import json
 import sqlite3
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from math import comb
 from pathlib import Path
 
@@ -77,18 +77,34 @@ def observations(db, generation, phase):
     ).fetchall()
 
 
+@dataclass(frozen=True)
+class ResearchStrategy:
+    instruction: str
+    use_request_suggestions: bool = False
+    use_attached_media: bool = False
+
+    @classmethod
+    def decode(cls, policy):
+        if policy.startswith("{"):
+            try:
+                value = json.loads(policy)
+            except ValueError:
+                value = None
+            if isinstance(value, dict) and isinstance(value.get("instruction"), str):
+                return cls(
+                    value["instruction"],
+                    value.get("use_request_suggestions") is True,
+                    value.get("use_attached_media") is True,
+                )
+        return cls(policy)
+
+    def encode(self):
+        return json.dumps(asdict(self), ensure_ascii=False)
+
+
 def research_settings(policy):
-    """Earlier generations store plain text. New strategies can opt into a retrieval input."""
-    if policy.startswith("{"):
-        try:
-            settings = json.loads(policy)
-        except ValueError:
-            settings = None
-        if isinstance(settings, dict) and isinstance(settings.get("instruction"), str):
-            return settings["instruction"], settings.get(
-                "use_request_suggestions"
-            ) is True
-    return policy, False
+    strategy = ResearchStrategy.decode(policy)
+    return strategy.instruction, strategy.use_request_suggestions
 
 
 def reflect(parent, history, feedback):
@@ -128,21 +144,23 @@ def reflect(parent, history, feedback):
     leads = response["use_request_suggestions"]
     if type(leads) is not bool or not 1 <= len(hint) <= 600:
         raise ValueError("Invalid research strategy")
-    parent_hint, previous_leads = research_settings(parent)
-    # Isolate a retrieval-input mutation from a wording mutation.
-    if leads != previous_leads:
-        hint = parent_hint
+    base = ResearchStrategy.decode(parent)
     tried = {
-        research_settings(p) for p in [parent, *(h["challenger"] for h in history)]
+        ResearchStrategy.decode(p)
+        for p in [parent, *(h["challenger"] for h in history)]
     }
-    if (hint, leads) in tried:
-        raise ValueError("Reflector proposed a previously tried strategy")
-    return json.dumps(
-        {"instruction": hint, "use_request_suggestions": leads}, ensure_ascii=False
-    )
+    # Each candidate changes just one input. If the proposed toggle was already
+    # evaluated, the proposed wording may still be novel under the original settings.
+    for candidate in (
+        replace(base, use_request_suggestions=leads),
+        replace(base, instruction=hint),
+    ):
+        if candidate not in tried:
+            return candidate.encode()
+    raise ValueError("Reflector proposed a previously tried strategy")
 
 
-def policy(db, model, feedback=None, propose=reflect, first=FIRST):
+def policy(db, model, feedback=None, propose=reflect, first=FIRST, compare_media=False):
     latest = db.execute(
         "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
         (model,),
@@ -191,7 +209,22 @@ def policy(db, model, feedback=None, propose=reflect, first=FIRST):
             if latest
             else ""
         )
-        challenger = propose(parent, history, feedback or {}) if latest else first
+        base = ResearchStrategy.decode(parent)
+        media = (
+            replace(base, use_attached_media=True).encode()
+            if compare_media and not base.use_attached_media
+            else None
+        )
+        if (
+            media
+            and not db.execute(
+                "SELECT 1 FROM experiments WHERE model=? AND challenger=? LIMIT 1",
+                (model, media),
+            ).fetchone()
+        ):
+            challenger = media
+        else:
+            challenger = propose(parent, history, feedback or {}) if latest else first
         if challenger is None:
             return Trial(latest["generation"], model, parent, "", "serving")
         with db:
@@ -199,7 +232,7 @@ def policy(db, model, feedback=None, propose=reflect, first=FIRST):
                 "INSERT INTO experiments(model,parent,incumbent,challenger,phase) VALUES(?,?,?,?,'screen')",
                 (model, latest["generation"] if latest else None, parent, challenger),
             )
-        return policy(db, model, feedback, propose, first)
+        return policy(db, model, feedback, propose, first, compare_media)
     return Trial(**{k: latest[k] for k in Trial.__annotations__})
 
 

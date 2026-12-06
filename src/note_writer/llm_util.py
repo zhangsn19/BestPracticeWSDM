@@ -76,6 +76,7 @@ def get_grok_search_json_response(
     model: str = "grok-4.3",
     *,
     search: bool = True,
+    images: tuple[tuple[str, str], ...] = (),
 ) -> dict:
     """
     One call that lets Grok search the web and X, and answer with JSON
@@ -87,9 +88,15 @@ def get_grok_search_json_response(
         if set(schema.get("properties", {})) == {"supported"}:
             prompt += " If JSON formatting is unavailable, finish with exactly SUPPORTED or REJECTED."
 
+    content = prompt
+    if images:
+        content = [{"type": "input_text", "text": prompt}]
+        for label, url in images:
+            content.append({"type": "input_text", "text": label})
+            content.append({"type": "input_image", "image_url": url})
     payload = {
         "model": os.getenv("NOTE_MODEL_NAME", model),
-        "input": [{"role": "user", "content": prompt}],
+        "input": [{"role": "user", "content": content}],
         "tools": [
             {"type": "web_search", "enable_image_understanding": True},
             {
