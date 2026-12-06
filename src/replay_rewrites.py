@@ -24,9 +24,15 @@ def rejected_drafts(paths):
     drafts = {}
     for path in paths:
         pending = {}
+        public = False
         for line in path.read_text().splitlines():
             row = json.loads(line)
             post, kind = row.get("post_id"), row["event"]
+            if kind in {"public_feed_available", "candidates", "batch", "started"}:
+                public = kind == "public_feed_available" or row.get("mode") == "public"
+                pending.clear()
+            if public or row.get("mode") == "public":
+                continue
             if kind in {"decision", "revision"}:
                 pending[post] = (
                     row.get("draft")
@@ -77,26 +83,23 @@ def sample(args):
     return [(matches[p], *drafts[p]) for p in ordered[: args.posts]]
 
 
-def compare(item, log):
-    post, text, original_score = item
-    rejected = ProposedMisleadingNote(
-        post_id=post.post.post_id, note_text=text, misleading_tags=[]
-    )
-    # Alternate call order by post. Reuse X's score if both arms return identical wording.
-    arms = ["control", "revisit"]
-    if sha256(post.post.post_id.encode()).digest()[0] % 2:
-        arms.reverse()
-    cache = {text: original_score}
+def compare_arms(post, rejected, original_score, log, arm_options, seed=""):
+    """Apply the same rewrite and verification gates and cache scores for identical text."""
+    order = list(arm_options)
+    if sha256((seed + post.post.post_id).encode()).digest()[0] % 2:
+        order.reverse()
+    cache = {rejected.note_text: original_score}
     outcomes = {}
-    for arm in arms:
+    for arm in order:
         result = research_post_and_write_note(
-            post, rejected=rejected, claim_first=True, revisit_sources=arm == "revisit"
+            post, rejected=rejected, claim_first=True, **arm_options[arm]
         )
         score = None
         if result.note:
-            if result.note.note_text not in cache:
-                cache[result.note.note_text] = evaluate(log, result.note)
-            score = cache[result.note.note_text]
+            text = result.note.note_text
+            if text not in cache:
+                cache[text] = evaluate(log, result.note)
+            score = cache[text]
             if score is not None and not math.isfinite(score):
                 score = None
             outcome = (
@@ -107,6 +110,21 @@ def compare(item, log):
         else:
             outcome = "error" if result.error else result.refusal or "error"
         outcomes[arm] = {"outcome": outcome, "score": score}
+    return outcomes
+
+
+def compare(item, log):
+    post, text, original_score = item
+    rejected = ProposedMisleadingNote(
+        post_id=post.post.post_id, note_text=text, misleading_tags=[]
+    )
+    outcomes = compare_arms(
+        post,
+        rejected,
+        original_score,
+        log,
+        {"control": {}, "revisit": {"revisit_sources": True}},
+    )
     record(
         log,
         event="rewrite_pair",

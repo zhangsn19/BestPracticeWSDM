@@ -11,6 +11,7 @@ import compete
 import evidence_retry
 import public_corpus
 import quality
+import revision_pilot
 import rsi
 import rsi_feedback
 from data_models import Media, Post, PostWithContext
@@ -325,6 +326,22 @@ class CompetitionTests(TestCase):
         )
         self.assertEqual(design.call_count, 2)
 
+    def test_selected_revision_keeps_one_distinct_miss_after_sample_eviction(self):
+        from hashlib import sha256
+
+        trial = rsi.policy(self.db, "fixture")
+        note = public_corpus.match(self.post, [self.entry])
+        miss = compete.Draft("nonpositive", note, -0.3)
+        winning = note.model_copy(update={"note_text": "Revised supported wording."})
+        chosen = compete.Draft("positive", winning, 0.5)
+        rsi_feedback.remember_examples(self.db, "test", self.post, trial,
+                                       (miss, None, "incumbent_revision", chosen))
+        self.db.execute("DELETE FROM learning_examples")
+        self.assertEqual(
+            tuple(self.db.execute("SELECT post,winner_digest,draft,score FROM revision_misses").fetchone()),
+            (self.post.post.post_id, sha256(winning.note_text.encode()).hexdigest(), note.note_text, -0.3),
+        )
+
     def test_local_corpus_rejects_unmatched_context(self):
         corpus = [self.entry]
         self.assertIsNotNone(public_corpus.match(self.post, corpus))
@@ -570,6 +587,53 @@ class CompetitionTests(TestCase):
         self.assertEqual(
             self.db.execute("SELECT count(*) FROM quality_assignments").fetchone()[0], 0
         )
+
+    @patch("rsi_feedback.diagnose", return_value=[])
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.fetch")
+    @patch("compete.submit_note", return_value={"data": {"id": "10002"}})
+    @patch("compete.evaluate", return_value=0.25)
+    @patch("compete.research_post_and_write_note")
+    def test_selected_revision_pilot_uses_held_arm_and_official_receipt(
+        self, research, score, submit, fetch, notes, diagnose
+    ):
+        from data_models import NoteResult
+
+        self.args.model, self.args.public_corpus, self.args.learn_from_feedback = "fixture", False, True
+        trial = rsi.policy(self.db, "fixture")
+        self.db.execute("UPDATE experiments SET phase='quality'")
+        old = "A different verified, rejected wording. " + URL
+        self.args.revision_pilot = revision_pilot.Pilot("preserved_scope", {"55"}, {"55": (old, -0.2)})
+        note = public_corpus.match(self.post, [self.entry])
+        self.db.execute("INSERT INTO work VALUES('test/fixture','55',NULL)")
+        self.db.execute("INSERT INTO quality_assignments(generation,mode,post) VALUES(?,'test','55')",
+                        (trial.generation,))
+        self.assertIsNone(compete.recovery_batch(self.db, self.args, [self.post], "test"))
+        self.db.execute("DELETE FROM quality_assignments")
+        self.assertIsNone(compete.recovery_batch(self.db, self.args, [self.post], "public"))
+        fetch.return_value = ("test", [self.post], None)
+        research.return_value = NoteResult(post=self.post, note=note)
+        compete.batch(self.db, self.args)
+        first = revision_pilot.results(self.db)[0]
+        self.assertEqual((first["assigned"], first["attempted"], first["drafted"], first["x_positive"],
+                          first["in_prior_replay"], first["official_three_high"]["pending_or_unknown"]),
+                         (1, 1, 1, 1, True, 1))
+        self.assertEqual(research.call_args.kwargs["rejected"].note_text, old)
+        hint = research.call_args.kwargs["revision_hint"]
+        self.assertEqual(bool(hint), first["arm"] == "guided")
+        score.assert_called_once()
+        submit.assert_called_once_with(note, test_mode=True)
+        self.db.execute("INSERT INTO official_quality VALUES('test','55',1,NULL,0)")
+        self.assertEqual(revision_pilot.results(self.db)[0]["official_three_high"]["successful"], 1)
+        self.assertIsNone(self.db.execute("SELECT draft FROM revision_pilot").fetchone()[0])
+        compete.batch(self.db, self.args)
+        submit.assert_called_once()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pairs").fetchone()[0], 0)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM quality_assignments").fetchone()[0], 0)
+        research.return_value = NoteResult(post=self.post, note=note)
+        unchanged = compete.assess(self.post, self.log, rejected=note, require_changed_text=True)
+        self.assertEqual(unchanged.outcome, "UNCHANGED REJECTED DRAFT")
+        score.assert_called_once()
 
     def test_seed_only_failed_test_drafts_and_retry_transient_errors(self):
         sample = {

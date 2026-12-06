@@ -20,6 +20,7 @@ import dotenv
 import evidence_retry
 import public_corpus
 import quality
+import revision_pilot
 import rsi
 import rsi_feedback
 from check_scores import _evaluation_outcomes, get_notes_written
@@ -36,6 +37,7 @@ from note_writer.write_note import (
     reader_suggestions,
     research_post_and_write_note,
 )
+from replay_feedback_revisions import TRAITS
 
 START = datetime(2026, 12, 12, tzinfo=UTC).timestamp()
 END = datetime(2027, 2, 6, tzinfo=UTC).timestamp()
@@ -45,6 +47,7 @@ RATINGS_END = END + 7 * 86400
 def initialize(db):
     quality.initialize(db)
     evidence_retry.initialize(db)
+    revision_pilot.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS work (
@@ -193,6 +196,7 @@ def sync(db, log, mode):
     if mode == "test":
         metrics["historical_post_recovery"] = recovery_results(db)
         metrics["failed_evidence_research"] = evidence_retry.results(db)
+        metrics["revision_pilot"] = revision_pilot.results(db)
         metrics["admission_window"] = quality.admission_window(notes)
         metrics["recent_triple_high"] = quality.rate(
             [quality.triple_high(n) for n in recent]
@@ -282,6 +286,8 @@ def assess(
     image_inputs=None,
     failed_evidence=None,
     research_model=None,
+    revision_hint="",
+    require_changed_text=False,
 ):
     strategy = rsi.ResearchStrategy.decode(hint)
     if image_inputs is None:
@@ -306,11 +312,18 @@ def assess(
         verification_actions=page_actions,
         open_citations=strategy.open_citations,
         research_model=research_model,
+        revision_hint=revision_hint,
     )
     text = result.note.note_text if result.note else result.draft
     score = None
     if result.note is None:
         outcome = "error" if result.error else result.refusal or "error"
+    elif (
+        require_changed_text
+        and rejected is not None
+        and result.note.note_text.strip() == rejected.note_text.strip()
+    ):
+        outcome = "UNCHANGED REJECTED DRAFT"
     else:
         score = evaluate(log, result.note)
         if score is None or not math.isfinite(score):
@@ -335,7 +348,8 @@ def assess(
         attached_images=len(image_inputs),
         research_model=research_model or os.getenv("NOTE_MODEL_NAME", "grok-4.3"),
         **({"error_stage": result.error} if result.error else {}),
-        policy_id=sha256(hint.encode()).hexdigest()[:12],
+        **({"revision_hint": revision_hint} if revision_hint else {}),
+        policy_id=sha256((revision_hint or hint).encode()).hexdigest()[:12],
         outcome=outcome,
         draft_hash=sha256(text.encode()).hexdigest() if text else None,
         verified=result.note is not None,
@@ -356,6 +370,21 @@ def research_failed_evidence(post, log, draft):
         post, log, evidence_retry.INSTRUCTION, mode="test", failed_evidence=draft
     )
     return result, None, evidence_retry.PHASE, result
+
+
+def pilot_revision(post, log, trait, arm, previous):
+    rejected = ProposedMisleadingNote(
+        post_id=post.post.post_id, note_text=previous, misleading_tags=[]
+    )
+    result = assess(
+        post,
+        log,
+        rejected=rejected,
+        mode="test",
+        revision_hint=TRAITS[trait] if arm == "guided" else "",
+        require_changed_text=True,
+    )
+    return result, None, f"{revision_pilot.PHASE}/{trait}/{arm}", result
 
 
 def process_local(post, log, trial, paired, mode, corpus):
@@ -427,6 +456,10 @@ def remember(
         if mode == "test":
             if trial.phase == evidence_retry.PHASE:
                 evidence_retry.finish(db, post_id, decision)
+            elif trial.phase == revision_pilot.PHASE:
+                revision_pilot.finish(
+                    db, trial.model, trial.incumbent, post_id, decision
+                )
             elif learn and initial.failed_evidence and decision.outcome != "positive":
                 evidence_retry.queue(db, post_id, initial.failed_evidence)
             db.execute(
@@ -477,6 +510,8 @@ def remember(
             policy = (
                 trial.challenger if arm.startswith("challenger") else trial.incumbent
             )
+            if trial.phase == revision_pilot.PHASE:
+                policy = TRAITS[trial.incumbent] if arm.endswith("/guided") else ""
             policy_id = sha256(policy.encode()).hexdigest()[:12]
             db.execute(
                 """INSERT OR IGNORE INTO submissions
@@ -675,7 +710,7 @@ def recovery_batch(db, args, posts, mode):
             """
             WITH runs AS (
                 SELECT generation,phase FROM qualification_history WHERE post=:post AND outcome<>'error'
-                    AND phase<>'evidence_research'
+                    AND phase NOT IN ('evidence_research','revision_pilot')
                 UNION ALL SELECT generation,'paired' FROM pairs WHERE model=:model AND post=:post
             ), exposures AS (
                 SELECT e.generation,e.incumbent,e.challenger,r.phase
@@ -705,6 +740,23 @@ def recovery_batch(db, args, posts, mode):
     if not targets:
         targets = evidence_retry.eligible(db, args.model, generation, posts)
         if not targets:
+            pilot = getattr(args, "revision_pilot", None)
+            if pilot:
+                targets = revision_pilot.targets(
+                    db, pilot, args.model, generation, posts
+                )
+                if targets:
+                    return (
+                        targets,
+                        pilot.key,
+                        rsi.Trial(
+                            generation,
+                            args.model,
+                            pilot.trait,
+                            "",
+                            revision_pilot.PHASE,
+                        ),
+                    )
             return None
         trial = rsi.Trial(
             generation, args.model, evidence_retry.INSTRUCTION, "", evidence_retry.PHASE
@@ -877,6 +929,14 @@ def batch(db, args):
                         assigned_process, post, args.log, trial, mode, arm, corpus
                     )
                     assigned_jobs[job] = arm
+                elif trial.phase == revision_pilot.PHASE:
+                    arm, previous = db.execute(
+                        "SELECT arm,draft FROM revision_pilot WHERE model=? AND trait=? AND post=?",
+                        (trial.model, trial.incumbent, post_id),
+                    ).fetchone()
+                    job = pool.submit(
+                        pilot_revision, post, args.log, trial.incumbent, arm, previous
+                    )
                 elif trial.phase == evidence_retry.PHASE:
                     previous = db.execute(
                         "SELECT draft FROM evidence_retries WHERE post=?", (post_id,)
@@ -957,6 +1017,10 @@ def run(args):
         if args.learn_from_feedback:
             restore_qualification_history(db, args.log)
             evidence_retry.import_logs(db, getattr(args, "evidence_history", []))
+        if paths := getattr(args, "test_revision_pilot", None):
+            args.revision_pilot = revision_pilot.from_replays(
+                paths, args.model, getattr(args, "evidence_history", [])
+            )
         os.environ["NOTE_MODEL_NAME"] = args.model
         if not args.public_corpus and not model_api_key():
             raise SystemExit("Model credential missing")
@@ -967,6 +1031,9 @@ def run(args):
             event="started",
             model=args.model,
             live_enabled=args.publish_when_admitted,
+            test_revision_pilot=getattr(
+                getattr(args, "revision_pilot", None), "trait", None
+            ),
             compare_media=args.compare_media,
             compare_research=args.compare_research,
             learn_from_feedback=args.learn_from_feedback,
@@ -1027,6 +1094,13 @@ if __name__ == "__main__":
         help="Trial a verified source record before composition",
     )
     parser.add_argument("--publish-when-admitted", action="store_true")
+    parser.add_argument(
+        "--test-revision-pilot",
+        type=Path,
+        nargs=2,
+        metavar=("DISCOVERY", "CONFIRMATION"),
+        help="Compare learned and standard rewrites of completed test posts on idle pages",
+    )
     parser.add_argument(
         "--evidence-history",
         type=Path,

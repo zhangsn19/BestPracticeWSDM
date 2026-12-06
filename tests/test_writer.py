@@ -39,6 +39,19 @@ class WriterSmokeTest(TestCase):
         self.assertEqual(write.kwargs["model_override"], "challenger")
         self.assertIsNone(verify.kwargs.get("model_override"))
 
+    def test_revision_feedback_guides_rewrite_only(self):
+        from data_models import ProposedMisleadingNote
+
+        old = ProposedMisleadingNote(post_id="fixture", note_text=self.draft["note_text"], misleading_tags=[])
+        self.search.side_effect = [self.draft, {"supported": True}]
+        result = research_post_and_write_note(
+            self.post, rejected=old, claim_first=True, revision_hint="Check the stated scope."
+        )
+        self.assertIsNotNone(result.note)
+        rewrite, verify = self.search.call_args_list
+        self.assertIn("Check the stated scope.", rewrite.args[0])
+        self.assertNotIn("Check the stated scope.", verify.args[0])
+
     def test_open_citations_changes_only_verification(self):
         from rsi import ResearchStrategy
 

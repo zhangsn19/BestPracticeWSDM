@@ -18,6 +18,10 @@ def initialize(db):
             context TEXT, draft TEXT, positive INTEGER, score REAL, selected INTEGER, diagnosis TEXT,
             PRIMARY KEY(model,mode,post,digest)
         );
+        CREATE TABLE IF NOT EXISTS revision_misses (
+            model TEXT, post TEXT, winner_digest TEXT, draft TEXT, score REAL,
+            PRIMARY KEY(model,post)
+        );
         CREATE TABLE IF NOT EXISTS learning_designs (
             generation INTEGER PRIMARY KEY, dimension TEXT, hypothesis TEXT
         );
@@ -69,6 +73,26 @@ def remember_examples(db, mode, post, trial, result):
                 draft.score,
                 int(text == selected),
             ),
+        )
+    if mode == "test" and selected:
+        # Retain one contrasting draft before the rolling scored sample evicts it.
+        # A later read checks the selected text against the official graded receipt.
+        db.execute(
+            """INSERT OR REPLACE INTO revision_misses
+               SELECT model,post,?,draft,score FROM learning_examples
+               WHERE model=? AND mode='test' AND post=? AND positive=0 AND draft<>?
+               ORDER BY score DESC,digest LIMIT 1""",
+            (
+                sha256(selected.encode()).hexdigest(),
+                trial.model,
+                post.post.post_id,
+                selected,
+            ),
+        )
+        db.execute(
+            """DELETE FROM revision_misses WHERE rowid IN (
+               SELECT rowid FROM revision_misses WHERE model=? ORDER BY rowid DESC LIMIT -1 OFFSET 48)""",
+            (trial.model,),
         )
     for positive in (0, 1):
         db.execute(
@@ -288,6 +312,10 @@ def operational(directory, mode):
                                 "incumbent_positive",
                                 "challenger_positive",
                                 "posts_with_reader_suggestions",
+                                "stage",
+                                "excluded_discovery_posts",
+                                "training_pairs",
+                                "blinded_trait",
                                 "incumbent_model",
                                 "challenger_model",
                                 "verifier",
@@ -420,6 +448,24 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
     ]
     if mode == "test":
         quality = receipts.get("recent_triple_high", {})
+        for group in receipts.get("revision_pilot", []):
+            grade = group["official_three_high"]
+            exposure = (
+                "in prior replays"
+                if group["in_prior_replay"]
+                else "outside prior replays"
+            )
+            lines.extend(
+                [
+                    (
+                        f"Revision pilot {group['trait']} / {group['arm']} ({exposure}) recorded "
+                        f"{group['assigned']} assigned, {group['attempted']} attempted, {group['drafted']} drafted, "
+                        f"{grade['successful']}/{grade['resolved']} resolved three-High, "
+                        f"{grade['pending_or_unknown']} awaiting a grade."
+                    ),
+                    "",
+                ]
+            )
         if retry := receipts.get("failed_evidence_research"):
             ratings = retry["official_three_high"]
             lines += [

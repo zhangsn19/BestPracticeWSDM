@@ -294,6 +294,7 @@ def research_post_and_write_note(
     use_request_suggestions: bool = False,
     use_attached_media: bool = False,
     revisit_sources: bool = False,
+    revision_hint: str = "",
     separate_research: bool = False,
     search_recipe: str = "",
     image_inputs: tuple[tuple[str, str], ...] | None = None,
@@ -353,6 +354,8 @@ def research_post_and_write_note(
                     "interpretation of that assertion, return NO NOTE NEEDED. "
                     "Return just the schema, including the original supporting URL in the note."
                 )
+            if revision_hint:
+                prompt += "\nWhen the cited evidence supports a revision: " + revision_hint
             if revisit_sources:
                 prompt += (
                     "\nOpen the cited page(s) before rewriting. Locate the passage that bears "
