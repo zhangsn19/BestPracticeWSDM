@@ -86,6 +86,7 @@ class ResearchStrategy:
     use_attached_media: bool = False
     separate_research: bool = False
     search_recipe: str = ""
+    open_citations: bool = False
 
     @classmethod
     def decode(cls, policy):
@@ -103,6 +104,7 @@ class ResearchStrategy:
                     value["search_recipe"]
                     if isinstance(value.get("search_recipe"), str)
                     else "",
+                    value.get("open_citations") is True,
                 )
         return cls(policy)
 
@@ -112,6 +114,8 @@ class ResearchStrategy:
             del data["separate_research"]  # Keep existing policy IDs stable.
         if not self.search_recipe:
             del data["search_recipe"]
+        if not self.open_citations:
+            del data["open_citations"]
         return json.dumps(data, ensure_ascii=False)
 
 

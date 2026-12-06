@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from urllib.parse import urldefrag
 
 import dotenv
 
@@ -30,6 +31,7 @@ from funnel import public_yield
 from iterate import evaluate, record
 from note_writer.llm_util import model_api_key
 from note_writer.write_note import (
+    URL_PATTERN,
     attached_images,
     reader_suggestions,
     research_post_and_write_note,
@@ -283,6 +285,7 @@ def assess(
     strategy = rsi.ResearchStrategy.decode(hint)
     if image_inputs is None:
         image_inputs = attached_images(post) if strategy.use_attached_media else ()
+    page_actions = []
     result = research_post_and_write_note(
         post,
         research_hint=strategy.instruction
@@ -299,6 +302,8 @@ def assess(
         rejected=rejected,
         claim_first=True,
         image_inputs=image_inputs,
+        verification_actions=page_actions,
+        open_citations=strategy.open_citations,
     )
     text = result.note.note_text if result.note else result.draft
     score = None
@@ -310,6 +315,15 @@ def assess(
             score, outcome = None, "error"
         else:
             outcome = "positive" if score > 0 else "nonpositive"
+    verification = {}
+    if result.note or outcome == "DRAFT FAILED EVIDENCE CHECK":
+        cited = {urldefrag(u).url for u in URL_PATTERN.findall(text or "")}
+        opened = {urldefrag(u).url for u in page_actions}
+        verification = {
+            "cited_urls": len(cited),
+            "reported_page_action_urls": len(opened),
+            "cited_urls_with_reported_page_action": len(cited & opened),
+        }
     record(
         log,
         event="draft_attempt",
@@ -322,6 +336,7 @@ def assess(
         draft_hash=sha256(text.encode()).hexdigest() if text else None,
         verified=result.note is not None,
         score=score,
+        **verification,
     )
     return Draft(
         outcome,

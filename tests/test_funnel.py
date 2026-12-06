@@ -42,8 +42,23 @@ class FunnelTests(TestCase):
                 }
                 for i, (post, mode, digest) in enumerate(rows)
             ]
+            events[0].update(cited_urls=2, cited_urls_with_reported_page_action=0)
+            events[1].update(cited_urls=1, cited_urls_with_reported_page_action=1)
+            events[-1].update(cited_urls=1, cited_urls_with_reported_page_action=0)
             (root / "competition.jsonl").write_text("\n".join(map(json.dumps, events)))
-            cohort = summarize(root)["instrumented_test"]
+            report = summarize(root)
+            cohort = report["instrumented_test"]
+            actions = report["citation_page_actions_by_mode"]
+            self.assertEqual(
+                actions["test"],
+                {
+                    "checked_draft_versions": 2,
+                    "cited_urls": 3,
+                    "matching_urls": 1,
+                    "supported_with_no_matching_action": 1,
+                },
+            )
+            self.assertEqual(actions["public"]["checked_draft_versions"], 1)
         self.assertEqual(
             cohort["selection"],
             {

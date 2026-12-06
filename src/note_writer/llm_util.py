@@ -22,7 +22,7 @@ def model_api_key() -> str | None:
     return os.getenv("NOTE_MODEL_API_KEY")
 
 
-def _make_request(payload: dict) -> str:
+def _make_request(payload: dict, *, page_actions: list[str] | None = None) -> str:
     """
     Call the xAI Responses API and return the output text.
     Currently extremely simple and includes no retry logic.
@@ -36,6 +36,12 @@ def _make_request(payload: dict) -> str:
     if response.status_code != 200:
         raise RuntimeError(f"Model API returned HTTP {response.status_code}")
     data = response.json()
+    if page_actions is not None:
+        for item in data.get("output") or []:
+            action = item.get("action") or {}
+            if (item.get("type") == "web_search_call" and item.get("status") == "completed"
+                    and action.get("type") in {"open_page", "find_in_page"} and isinstance(action.get("url"), str)):
+                page_actions.append(action["url"])
     if data.get("output_text"):
         return data["output_text"]
     return "".join(
@@ -76,6 +82,7 @@ def get_grok_search_json_response(
     *,
     search: bool = True,
     images: tuple[tuple[str, str], ...] = (),
+    page_actions: list[str] | None = None,
 ) -> dict:
     """
     One call that lets Grok search the web and X, and answer with JSON
@@ -114,7 +121,7 @@ def get_grok_search_json_response(
     elif custom_gateway and payload["model"].startswith("gpt-"):
         payload["tools"] = [{"type": "web_search"}]
         payload["tool_choice"] = "required"
-    result = _make_request(payload).strip()
+    result = _make_request(payload, page_actions=page_actions).strip()
     try:
         return _parse_object(result, schema, custom_gateway)
     except json.JSONDecodeError:

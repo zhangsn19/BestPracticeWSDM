@@ -31,6 +31,19 @@ class WriterSmokeTest(TestCase):
         self.assertEqual(result.note.note_text, self.draft["note_text"])
         self.assertEqual(self.search.call_count, 2)
 
+    def test_open_citations_changes_only_verification(self):
+        from rsi import ResearchStrategy
+
+        old = ResearchStrategy("")
+        self.assertNotIn("open_citations", old.encode())
+        experimental = ResearchStrategy("", open_citations=True)
+        self.assertEqual(ResearchStrategy.decode(experimental.encode()), experimental)
+        self.search.side_effect = [self.draft, {"supported":False}]
+        self.assertIsNone(research_post_and_write_note(self.post,open_citations=True).note)
+        write,verify=self.search.call_args_list
+        self.assertNotIn("open the full cited URL",write.args[0])
+        self.assertIn("open the full cited URL",verify.args[0])
+
     def test_unsupported_note_is_skipped(self):
         self.search.side_effect = [self.draft, {"supported": False}]
         self.assertEqual(

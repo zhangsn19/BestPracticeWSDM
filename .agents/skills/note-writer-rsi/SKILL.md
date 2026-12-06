@@ -9,6 +9,10 @@ From the writer repository, read `src/compete.py` for the running entry point an
 
 For current qualification yield, `funnel.py` also reports `instrumented_test`. Its denominators count unique test posts with a logged model attempt and unique test posts with at least one logged draft. Retries count once per post. Both fractions use official three-High results observed so far. Its submission rate uses the same cohort and shows how many per-note results are pending. The older, partly reconstructed totals cover a longer time span.
 
+Read `citation_page_actions_by_mode` to audit how often the verifier's Responses trace reports a completed open or find action on a cited URL. The unit is a checked draft version. URL matches ignore fragments. Redirects, alternate URLs, search snippets and unreported tool actions can account for missing matches. Test a citation-handling change on matched drafts and keep the evidence decision, X precheck and official rating as distinct outcomes.
+
+The designer can set `open_citations` to request an explicit open or find on every cited page during verification. Consult `paired_verification_trace_audits` for how this changed URL matches and supported verdicts on the same drafts. Require fresh trial evidence for the effect on helpful coverage.
+
 ### Improve one policy
 
 When the writer runs with `--learn-from-feedback`, read its [generated feedback reference](references/feedback.md) from the installed skill if present. The writer refreshes it at page boundaries when configured with `--skill-memory PATH`. It records hypotheses, the trial stage, paired results and official outcomes. Use the retained and promoted experiments when choosing what to change in the algorithm or skill. A screened-out idea remains an observation about the tested sample.

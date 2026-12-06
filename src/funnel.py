@@ -53,6 +53,7 @@ def summarize(directory):
     test_verified, test_scored, test_positive = set(), set(), set()
     first_attempt_at = None
     counts = Counter()
+    citation_checks = {}
     for path in sorted(directory.glob("*.jsonl")):
         model = ""
         for line in path.read_text().splitlines():
@@ -106,6 +107,19 @@ def summarize(directory):
             ):
                 drafted.add(post)
             if kind == "draft_attempt":
+                if "cited_urls_with_reported_page_action" in row:
+                    actions = citation_checks.setdefault(
+                        row.get("mode", "unknown"), Counter()
+                    )
+                    actions.update(
+                        checked_draft_versions=1,
+                        cited_urls=row["cited_urls"],
+                        matching_urls=row["cited_urls_with_reported_page_action"],
+                        supported_with_no_matching_action=int(
+                            bool(row.get("verified"))
+                            and row["cited_urls_with_reported_page_action"] == 0
+                        ),
+                    )
                 counts["instrumented_model_attempts"] += 1
                 if row.get("mode") == "test":
                     test_attempts.add(post)
@@ -123,6 +137,7 @@ def summarize(directory):
                             test_positive.add(post)
     drafted.update(verified)
     report = {
+        "citation_page_actions_by_mode": citation_checks,
         "network_unique_candidate_posts": len(researched),
         "network_posts_with_generated_draft_lower_bound": len(drafted),
         "distinct_generated_texts_with_fingerprint_lower_bound": len(fingerprints),

@@ -194,6 +194,9 @@ def diagnose(db, model, mode):
 
 def operational(directory, mode):
     feedback = {}
+    funnel = summarize(directory)
+    if actions := funnel.get("citation_page_actions_by_mode", {}).get(mode):
+        feedback["reported_citation_page_actions"] = actions
     if mode == "public":
         for filename, key in (
             ("public-rating-lag.json", "public_rating_lag_benchmark"),
@@ -224,18 +227,36 @@ def operational(directory, mode):
             except (ValueError, KeyError, TypeError):
                 pass  # A missing or incomplete optional benchmark leaves writer observations usable.
     if mode == "test":
-        feedback["instrumented_test_cohort"] = summarize(directory).get(
-            "instrumented_test", {}
-        )
+        feedback["instrumented_test_cohort"] = funnel.get("instrumented_test", {})
         replays = []
         design_replays = []
+        verification_replays = []
         for path in sorted((directory / "replays").glob("*.jsonl")):
             for line in path.read_text().splitlines():
                 try:
                     row = json.loads(line)
                 except ValueError:
                     continue
-                if row.get("event") == "rewrite_replay_result":
+                if row.get("event") == "verification_replay_result":
+                    verification_replays.append(
+                        {
+                            k: row[k]
+                            for k in (
+                                "at",
+                                "sample",
+                                "comparable",
+                                "pairs_with_error",
+                                "standard",
+                                "explicit_open",
+                                "posts_with_more_matching_urls",
+                                "posts_with_fewer_matching_urls",
+                                "changed_to_supported",
+                                "changed_to_rejected",
+                            )
+                            if k in row
+                        }
+                    )
+                elif row.get("event") == "rewrite_replay_result":
                     replays.append(
                         {
                             k: row[k]
@@ -280,6 +301,10 @@ def operational(directory, mode):
         feedback["source_reread_replay_on_rejected_drafts"] = sorted(
             replays, key=lambda r: r["at"]
         )[-4:]
+        if verification_replays:
+            feedback["paired_verification_trace_audits"] = sorted(
+                verification_replays, key=lambda r: r["at"]
+            )[-4:]
         feedback["design_replay_on_rejected_drafts"] = sorted(
             design_replays, key=lambda r: r["at"]
         )[-4:]
@@ -291,6 +316,7 @@ DIMENSIONS = (
     "instruction",
     "use_request_suggestions",
     "separate_research",
+    "open_citations",
 )
 
 
@@ -325,7 +351,9 @@ def design(base, tried, history, feedback, groups, previous_designs):
         "official helpful results per attempted post and per submission. For search_recipe, give "
         "an explicit reusable method to construct 1-2 queries for an evidence-finding pass run "
         "before normal writing and independent verification. For instruction, give one reusable "
-        "writing or research instruction. For either boolean dimension, use change 'on' or 'off'. "
+        "writing or research instruction. For boolean dimensions, use change 'on' or 'off'. "
+        "open_citations explicitly asks verification to inspect each cited URL. Tool actions and "
+        "re-review decisions describe verification behavior; evaluate its helpful yield in fresh trials. "
         "Avoid rewording a previously unsuccessful idea. Prefer an untested mechanism when prior "
         "experiments repeatedly produced no gain. Describe the mechanism and predicted direction in "
         "the hypothesis. Numerical results are reported directly from the database. Each string "
@@ -338,7 +366,7 @@ def design(base, tried, history, feedback, groups, previous_designs):
         1 <= len(x) <= 500 for x in (change, hypothesis)
     ):
         raise ValueError("Invalid experiment design")
-    if dimension in ("use_request_suggestions", "separate_research"):
+    if dimension in ("use_request_suggestions", "separate_research", "open_citations"):
         if change not in ("on", "off"):
             raise ValueError("Invalid switch for experiment design")
         change = change == "on"
@@ -364,6 +392,10 @@ def describe_policy(encoded):
         ("use_request_suggestions", "Use reader search leads."),
         ("use_attached_media", "Inspect labeled attachments."),
         ("separate_research", "Compose from a source record."),
+        (
+            "open_citations",
+            "Explicitly open or find a supporting passage on each cited page during verification.",
+        ),
     ):
         if policy.get(key):
             parts.append(label)
