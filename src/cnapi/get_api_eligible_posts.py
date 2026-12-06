@@ -146,19 +146,22 @@ def get_posts_eligible_for_notes(
     Returns:
         A list of `Post` objects.
     """
-    response = _fetch_posts_eligible_for_notes(max_results, test_mode)
-    if not test_mode and not response.get("data"):
-        empty_page = response.get("data") == [] or (response.get("meta") or {}).get("result_count") == 0
-        if empty_page and not response.get("errors"):
-            return []
-        raise ValueError("Public feed returned no identifiable result")
-    return _parse_posts_eligible_response(response)
+    posts, _ = get_eligible_page(max_results, test_mode=test_mode)
+    return posts
 
 
 def get_eligible_page(
-    max_results: int, pagination_token: str | None = None, *, include_authors: bool = False,
+    max_results: int, pagination_token: str | None = None, *, include_authors: bool = False, test_mode: bool = True,
 ) -> tuple[list[PostWithContext], str | None]:
     response = _fetch_posts_eligible_for_notes(
-        max_results=max_results, test_mode=True, pagination_token=pagination_token, include_authors=include_authors
+        max_results=max_results, test_mode=test_mode, pagination_token=pagination_token, include_authors=include_authors
     )
+    if not test_mode and not response.get("data"):
+        empty_page = response.get("data") == [] or (response.get("meta") or {}).get("result_count") == 0
+        if not empty_page or response.get("errors"):
+            raise ValueError("Public feed returned no identifiable result")
     return _parse_posts_eligible_response(response), (response.get("meta") or {}).get("next_token")
+
+
+def get_public_page(max_results: int, pagination_token: str | None = None) -> tuple[list[PostWithContext], str | None]:
+    return get_eligible_page(max_results, pagination_token, test_mode=False)

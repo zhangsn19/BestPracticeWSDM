@@ -32,11 +32,11 @@ import rsi_feedback
 import score_outcomes
 import score_retry
 from check_scores import _evaluation_outcomes, get_notes_written
-from cnapi.get_api_eligible_posts import get_eligible_page, get_posts_eligible_for_notes
+from cnapi.get_api_eligible_posts import get_eligible_page, get_public_page
 from cnapi.submit_note import submit_note
 from cnapi.xurl_util import check_xurl_ready
 from data_models import ProposedMisleadingNote
-from funnel import public_yield
+from funnel import public_intake, public_yield
 from iterate import evaluate, record
 from note_writer.llm_util import model_api_key
 from note_writer.write_note import (
@@ -272,6 +272,10 @@ def sync(db, log, mode):
         metrics["public_yield"] = {
             "before_scoring": public_yield(db, 0, START),
             "scoring_window": public_yield(db, START, END),
+        }
+        metrics["public_intake_by_first_observation"] = {
+            "before_scoring": public_intake(db, 0, START, time.time()),
+            "scoring_window": public_intake(db, START, END, time.time()),
         }
         metrics["week_followup"] = {
             "before_scoring": quality.week_followup(db, 0, START, time.time()),
@@ -795,13 +799,50 @@ def flush(db, log, mode):
     )
 
 
+def recover_deferred_public_posts(db, args, head, cursor, page_size):
+    now = time.time()
+    missing = {post for (post,) in db.execute(
+        """SELECT i.post FROM public_feed_impressions i WHERE i.created>?
+           AND NOT EXISTS(SELECT 1 FROM public_attempts a WHERE a.post=i.post)
+           AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=i.post)
+           AND NOT EXISTS(SELECT 1 FROM work w WHERE w.mode='public' AND w.post=i.post AND w.retry_at IS NULL)""",
+        (now - 8 * 3600,),
+    )} - {p.post.post_id for p in head}
+    if not missing or not cursor or now < setting(db, "next_public_backlog_scan", 0):
+        return head
+    recovered = []
+    total = len(missing)
+    scanned = set()
+    cooldown = 60
+    status = None
+    error = None
+    while cursor and cursor not in scanned and len(scanned) < 2 and missing:
+        scanned.add(cursor)
+        try:
+            extra, cursor = get_public_page(page_size, cursor)
+        except Exception as exc:  # noqa: BLE001 -- primary-page service continues on optional fetch failure
+            status, error = http_status(exc), type(exc).__name__
+            if status == 429:
+                cooldown = 900
+            break
+        for post in extra:
+            if post.post.post_id in missing:
+                recovered.append(post)
+                missing.remove(post.post.post_id)
+    save(db, "next_public_backlog_scan", now + cooldown)
+    record(args.log, event="public_deferred_lookup", pending_off_head=total,
+           page_requests=len(scanned), found_still_listed=len(recovered),
+           http_status=status, error=error)
+    return [*head, *recovered]
+
+
 def fetch(db, args):
     if args.publish_when_admitted and (
         setting(db, "admitted", False) or time.time() >= setting(db, "next_probe", 0)
     ):
         page_size = getattr(args, "public_page_size", None) or args.posts
         try:
-            posts = get_posts_eligible_for_notes(page_size, test_mode=False)
+            posts, public_cursor = get_public_page(page_size)
         except Exception as exc:
             if http_status(exc) != 403 or setting(db, "admitted", False):
                 raise
@@ -832,6 +873,8 @@ def fetch(db, args):
             elif page_size != previous_size:
                 record(args.log, event="public_scan_size_changed", previous=previous_size,
                        current=page_size, snapshot_tail=len(baseline))
+            if admitted:
+                posts = recover_deferred_public_posts(db, args, posts, public_cursor, page_size)
             return "public", posts, None
     cursor = setting(db, "cursor")
     try:

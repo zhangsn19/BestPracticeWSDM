@@ -19,6 +19,25 @@ def reach(successes, posts):
     }
 
 
+def public_intake(db, start, end, now):
+    """Account for previously observed fresh arrivals, grouped by first observation time."""
+    rows = db.execute(
+        """SELECT i.created,EXISTS(SELECT 1 FROM public_attempts a WHERE a.post=i.post),
+                  s.stage,s.rating,s.at
+           FROM public_feed_impressions i LEFT JOIN submissions s ON s.mode='public' AND s.post=i.post
+           WHERE i.seen_at>=? AND i.seen_at<? AND i.seen_at<=?""",
+        (start, end, now),
+    ).fetchall()
+    attempted = sum(done for _, done, _, _, _ in rows)
+    waiting = sum(not done and created + 8*3600 > now for created, done, _, _, _ in rows)
+    submitted = [rating for _, _, stage, rating, at in rows if stage == "confirmed" and at is not None and at <= now]
+    return {
+        "fresh_arrivals_seen": len(rows), "with_completed_attempt": attempted,
+        "under_8h_without_completed_attempt": waiting, "aged_out_without_completed_attempt": len(rows)-attempted-waiting,
+        "confirmed_submissions": len(submitted), "currently_crh": sum(rating_label(v) == "CRH" for v in submitted),
+    }
+
+
 def public_yield(db, start, end):
     """Count distinct completed public posts and contemporaneous official submissions."""
     rows = db.execute(

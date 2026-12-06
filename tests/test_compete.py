@@ -457,9 +457,9 @@ class CompetitionTests(TestCase):
         for response in ({}, {"errors": [{"title": "Forbidden"}], "data": []}):
             fetch.return_value = response
             with self.assertRaises(ValueError):
-                compete.get_posts_eligible_for_notes(12, test_mode=False)
+                compete.get_public_page(12)
         fetch.return_value = {"meta": {"result_count": 0}}
-        self.assertEqual(compete.get_posts_eligible_for_notes(12, test_mode=False), [])
+        self.assertEqual(compete.get_public_page(12), ([], None))
 
     @patch("compete.get_notes_written")
     def test_public_mode_reconciles_last_test_grade_after_a_temporary_failure(self, notes):
@@ -479,7 +479,7 @@ class CompetitionTests(TestCase):
 
     @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_eligible_page", return_value=([], None))
-    @patch("compete.get_posts_eligible_for_notes")
+    @patch("compete.get_public_page")
     @patch("compete.assess")
     @patch("compete.submit_note", return_value={"data": {"id": "12345"}})
     def test_admission_automatically_publishes_before_scoring_and_survives_restart(
@@ -512,10 +512,10 @@ class CompetitionTests(TestCase):
         submit.side_effect = [{"data": {"id": str(n)}} for n in (12345, 12346)]
         public.side_effect = [
             RuntimeError("HTTP 403"),
-            [self.post],
-            [newer, self.post, stale],
-            [newest, later_snapshot],
-            [newest, later_snapshot],
+            ([self.post], None),
+            ([newer, self.post, stale], None),
+            ([newest, later_snapshot], None),
+            ([newest, later_snapshot], None),
         ]
         with patch("compete.time.time", return_value=before):
             compete.batch(self.db, self.args)
@@ -545,7 +545,7 @@ class CompetitionTests(TestCase):
         )
 
     @patch("compete.get_notes_written", return_value=[])
-    @patch("compete.get_posts_eligible_for_notes")
+    @patch("compete.get_public_page")
     @patch("compete.assess", return_value=compete.Draft("NO NOTE NEEDED"))
     def test_public_scan_can_be_wider_than_research_budget(self, assess, feed, receipts):
         del assess, receipts
@@ -560,7 +560,7 @@ class CompetitionTests(TestCase):
             p.post.created_at = datetime.fromtimestamp(now - 60, UTC)
             return p
         old, a, b, c, d, unseen_tail = map(post, ("old", "a", "b", "c", "d", "tail"))
-        feed.side_effect = [[old], [old,a,b,c], [d,c,b], [d,b], [old,a,b,c,d,unseen_tail]]
+        feed.side_effect = [(page,None) for page in [[old], [old,a,b,c], [d,c,b], [d,b], [old,a,b,c,d,unseen_tail]]]
         for step, expected in enumerate([set(), {"a"}, {"a","c"}, {"a","c","b"}, {"a","c","b","d"}]):
             if step == 4:
                 self.args.public_page_size = 6
@@ -573,6 +573,45 @@ class CompetitionTests(TestCase):
         self.assertEqual([call.args[0] for call in feed.call_args_list], [4,4,4,4,6])
         baseline = {p for (p,) in self.db.execute("SELECT post FROM work WHERE mode='public'")}
         self.assertEqual(baseline, {"old","tail"})
+
+    @patch("compete.get_notes_written",return_value=[])
+    @patch("compete.get_public_page")
+    @patch("compete.assess",return_value=compete.Draft("NO NOTE NEEDED"))
+    def test_revalidate_only_previously_seen_deferred_posts_beyond_first_public_page(self, assess, feed, receipts):
+        self.args.public_corpus=False
+        self.args.posts, self.args.public_page_size = 1, 3
+        now = self.post.post.created_at.timestamp()
+        def post(pid):
+            p = self.post.model_copy(deep=True)
+            p.post.post_id = pid
+            return p
+        baseline, a, b, c, d, e, historical = map(post, ("initial","a","b","c","d","e","historical"))
+        feed.side_effect = [
+            ([baseline], "baseline-next"), ([a,b,c], "2"), ([d,e], "2"),
+            ([historical,b,b], "3"), ([historical], "3"),
+        ]
+        for i in range(3):
+            with patch("compete.time.time", return_value=now+30*i):
+                compete.batch(self.db,self.args)
+        self.assertEqual(list(dict.fromkeys(c.args[0].post.post_id for c in assess.call_args_list)),["a","b"])
+        self.assertEqual([c.args for c in feed.call_args_list], [(3,),(3,),(3,),(3,"2"),(3,"3")])
+        report = compete.public_intake(self.db,0,compete.END,now+70)
+        self.assertEqual((report["fresh_arrivals_seen"],report["with_completed_attempt"],
+                          report["under_8h_without_completed_attempt"]), (5,2,3))
+        self.assertEqual(compete.public_intake(self.db,0,compete.END,now+8*3600)["aged_out_without_completed_attempt"],3)
+        traces=[json.loads(s) for s in self.log.read_text().splitlines()]
+        lookup=next(r for r in traces if r["event"]=="public_deferred_lookup")
+        self.assertEqual((lookup["pending_off_head"],lookup["found_still_listed"],lookup["page_requests"]),(2,1,2))
+
+    @patch("compete.get_public_page",side_effect=RuntimeError("X returned HTTP 429"))
+    def test_optional_backlog_lookup_error_preserves_head_and_backs_off(self, feed):
+        now=self.post.post.created_at.timestamp()
+        self.db.execute("INSERT INTO public_feed_impressions VALUES('missing',?,?,NULL)",(now,now))
+        with patch("compete.time.time",return_value=now):
+            for _ in range(2):
+                self.assertEqual(compete.recover_deferred_public_posts(self.db,self.args,[self.post],"more",100),[self.post])
+        self.assertEqual(compete.setting(self.db,"next_public_backlog_scan"),now+900)
+        feed.assert_called_once()
 
     def test_qualification_timing_separates_the_eight_hour_boundary_and_missing_times(self):
         created = compete.START
@@ -587,7 +626,7 @@ class CompetitionTests(TestCase):
         self.assertEqual(result["three_high_by_age"]["unknown"]["submitted"],1)
 
     @patch("compete.get_notes_written", return_value=[])
-    @patch("compete.get_posts_eligible_for_notes")
+    @patch("compete.get_public_page")
     @patch("compete.assess")
     @patch("compete.submit_note")
     def test_public_shadow_restarts_qualification_trial_and_can_publish_immediately(
@@ -602,7 +641,7 @@ class CompetitionTests(TestCase):
         fresh.post.post_id = "fresh"
         next_post = fresh.model_copy(deep=True)
         next_post.post.post_id = "next"
-        feed.side_effect = [[self.post], [fresh], [next_post, fresh]]
+        feed.side_effect = [([self.post], None), ([fresh], None), ([next_post, fresh], None)]
         note = public_corpus.match(self.post, [self.entry])
         at_shadow_start = {}
         def result(post, log, hint, **kw):
@@ -1133,7 +1172,7 @@ class CompetitionTests(TestCase):
 
     @patch("compete.public_corpus.read_public")
     @patch("compete.get_notes_written", return_value=[])
-    @patch("compete.get_posts_eligible_for_notes", side_effect=RuntimeError("HTTP 403"))
+    @patch("compete.get_public_page", side_effect=RuntimeError("HTTP 403"))
     @patch("compete.get_eligible_page")
     @patch("compete.evaluate", return_value=0.5)
     @patch("compete.submit_note", return_value={"data": {"id": "23456"}})
