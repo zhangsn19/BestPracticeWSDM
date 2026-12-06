@@ -29,6 +29,9 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS qualification_plan_inputs(
             model TEXT,post TEXT,name TEXT,links TEXT,cited INTEGER DEFAULT 0,PRIMARY KEY(model,post));
     """)
+    if "reader_leads_available" not in {c[1] for c in db.execute("PRAGMA table_info(qualification_plan_inputs)")}:
+        with db:
+            db.execute("ALTER TABLE qualification_plan_inputs ADD COLUMN reader_leads_available INTEGER")
 
 
 def completed(path, model):
@@ -192,10 +195,11 @@ def results(db, model, plan=""):
     if not setup:
         return {}
     groups = {}
-    for arm, outcome, drafted, confirmed, grade, cited in db.execute(
+    for arm, outcome, drafted, confirmed, grade, cited, reader_leads in db.execute(
         """
         SELECT c.arm,c.outcome,c.drafted,s.note_id,
-               CASE WHEN s.receipt_digest IS NULL OR s.receipt_digest=s.draft_digest THEN q.value END, i.cited
+               CASE WHEN s.receipt_digest=s.draft_digest OR (s.receipt_digest IS NULL AND i.reader_leads_available IS NULL)
+                    THEN q.value END, i.cited,i.reader_leads_available
         FROM research_trait_cases c
         LEFT JOIN qualification_plan_inputs i ON i.model=c.model AND i.post=c.post
         LEFT JOIN submissions s ON s.mode='test' AND s.post=c.post AND s.stage='confirmed' AND s.arm=(?||'/'||c.arm)
@@ -214,6 +218,11 @@ def results(db, model, plan=""):
         )
         if plan:
             counts["verified_drafts_citing_lead"] += int(bool(cited))
+        if reader_leads is not None:
+            counts["attempted_with_reader_suggestions"] += reader_leads
+            counts["attempted_without_reader_suggestions"] += 1 - reader_leads
+            counts["three_high_with_reader_suggestions"] += int(reader_leads == 1 and grade == 1)
+            counts["three_high_without_reader_suggestions"] += int(reader_leads == 0 and grade == 1)
         if confirmed:
             grades.append(grade)
     return {

@@ -11,7 +11,9 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import retry_signals
 import rsi
+import rsi_feedback
 from public_source_index import citation_urls
 from retry_yield import read_events, scored_versions
 
@@ -130,7 +132,7 @@ def register(db, model, path, log):
     data = json.loads(path.read_text())
     name = data["name"]
     if (
-        data["version"] not in (1, 2)
+        data["version"] not in (1, 2, 3)
         or data["model"] != model
         or not re.fullmatch("[a-z][a-z0-9_]{0,63}", name)
     ):
@@ -148,7 +150,14 @@ def register(db, model, path, log):
         raise ValueError("Qualification plan no longer matches the serving policy")
     base = rsi.ResearchStrategy.decode(trial.serving_policy)
     query_trial = data["version"] == 2
-    if query_trial:
+    signal_trial = data["version"] == 3
+    if signal_trial:
+        control = base
+        candidate = rsi.ResearchStrategy.decode(data["candidate"])
+        changed = {k for k in vars(base) if getattr(base, k) != getattr(candidate, k)}
+        if changed != {data["dimension"]} or data["dimension"] not in rsi_feedback.DIMENSIONS:
+            raise ValueError("The retry-signal design must change its single declared field")
+    elif query_trial:
         control = replace(base, search_recipe=data["control_query"])
         candidate = replace(base, search_recipe=data["candidate_query"])
         if (
@@ -180,11 +189,15 @@ def register(db, model, path, log):
             data["posts"],
             key=lambda p: sha256((data["seed"] + "/arm/" + p).encode()).digest(),
         )
-        eligible = eligible_posts(db, trial)
+        eligible = retry_signals.eligible_posts(db, trial) if signal_trial else eligible_posts(db, trial)
         assigned = Counter()
         for pid in rows:
             entry = data["posts"][pid]
-            if query_trial:
+            if signal_trial:
+                if entry not in retry_signals.TRIAL_GROUPS:
+                    raise ValueError("Unknown historical retry signal")
+                stratum, candidate_arm, links = entry, "designed", []
+            elif query_trial:
                 if entry not in RETRY_OUTCOMES:
                     raise ValueError("Invalid initial research outcome")
                 stratum, candidate_arm, links = entry, "record_terms", []
@@ -199,6 +212,8 @@ def register(db, model, path, log):
             if pid not in eligible:
                 continue
             arm = ("control", candidate_arm)[assigned[stratum] % 2]
+            if signal_trial:
+                arm = stratum + "_" + arm
             assigned[stratum] += 1
             hashes = [h for _, _, h in scores.get(pid, [])]
             db.execute(
@@ -221,7 +236,7 @@ def links_for(db, model, post):
 
 
 def policy_for(trial, arm, links):
-    if arm in {"detail", "record_terms"}:
+    if arm in {"detail", "record_terms"} or arm.endswith("_designed"):
         return trial.challenger
     if arm == "sources":
         strategy = rsi.ResearchStrategy.decode(trial.challenger)

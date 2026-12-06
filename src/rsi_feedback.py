@@ -198,6 +198,10 @@ def diagnose(db, model, mode):
                 "UPDATE learning_examples SET diagnosis=? WHERE rowid=?",
                 [(labels[i], c["rowid"]) for i, c in enumerate(cases)],
             )
+    return diagnosed_groups(db, model, mode)
+
+
+def diagnosed_groups(db, model, mode):
     return [
         dict(row)
         for row in db.execute(

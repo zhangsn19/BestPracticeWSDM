@@ -566,6 +566,9 @@ def remember(
         if mode == "test":
             if trial.phase == research_trait.PHASE:
                 research_plan.finish(db, trial.model, post_id, decision)
+                if arm and arm.endswith(("_designed", "_control")):
+                    db.execute("UPDATE qualification_plan_inputs SET reader_leads_available=? WHERE model=? AND post=?",
+                               (int(bool(reader_suggestions(post))), trial.model, post_id))
                 db.execute(
                     "UPDATE research_trait_cases SET outcome=?,drafted=max(drafted,?) WHERE model=? AND post=?",
                     (decision.outcome, int(decision.generated), trial.model, post_id),
