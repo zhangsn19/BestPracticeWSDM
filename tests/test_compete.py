@@ -1,0 +1,179 @@
+import json
+import time
+from argparse import Namespace
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+import compete
+import public_corpus
+import rsi
+from data_models import Post, PostWithContext
+
+URL = "https://fullfact.org/test/library/"
+CLAIM = "The Riverbend Library opened its first branch in 2002."
+CORRECTION = "The Riverbend archive records the first branch opening in 2001."
+
+
+class CompetitionTests(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = rsi.connect(self.root / "test.db")
+        self.addCleanup(self.db.close)
+        compete.initialize(self.db)
+        self.log = self.root / "events"
+        self.args = Namespace(
+            model="fullfact-local-v1",
+            public_corpus=True,
+            publish_when_admitted=True,
+            log=self.log,
+            posts=12,
+            workers=2,
+        )
+        self.post = PostWithContext(
+            post=Post(
+                post_id="55",
+                author_id="123",
+                created_at=datetime.now(UTC),
+                text=CLAIM,
+                media=[],
+            )
+        )
+        self.entry = {
+            "url": URL,
+            "published": self.post.post.created_at.date().isoformat(),
+            "claim": CLAIM,
+            "correction": CORRECTION,
+        }
+
+    def test_confirm_uses_fresh_posts_and_enters_next_generation(self):
+        trial = rsi.policy(self.db, "fixture")
+        for i in range(12):
+            rsi.observe(self.db, trial, str(i), "nonpositive", "positive")
+        self.assertEqual(rsi.advance(self.db, trial)["decision"], "confirm")
+        trial = rsi.policy(self.db, "fixture")
+        for i in range(12):
+            rsi.observe(self.db, trial, str(i), "nonpositive", "positive")
+        self.assertIsNone(rsi.advance(self.db, trial))
+        rsi.observe(self.db, trial, "network", "error", "positive")
+        for i in range(12, 36):
+            rsi.observe(
+                self.db,
+                trial,
+                str(i),
+                "nonpositive",
+                "positive" if i < 20 else "nonpositive",
+            )
+        self.assertEqual(rsi.advance(self.db, trial)["decision"], "promoted")
+        child = rsi.policy(
+            self.db, "fixture", propose=lambda *args: "New research guidance"
+        )
+        self.assertEqual(child.incumbent, trial.challenger)
+        self.assertNotEqual(child.generation, trial.generation)
+
+    def test_tied_strategy_retains_incumbent_on_resume(self):
+        trial = rsi.policy(self.db, "fixture")
+        for i in range(12):
+            rsi.observe(self.db, trial, str(i), "positive", "positive")
+        self.assertEqual(rsi.advance(self.db, trial)["decision"], "retained")
+        second = rsi.connect(self.root / "test.db")
+        self.addCleanup(second.close)
+        self.assertEqual(
+            rsi.policy(second, "fixture", propose=lambda *args: "variant").incumbent, ""
+        )
+
+    def test_local_corpus_rejects_unmatched_context(self):
+        corpus = [self.entry]
+        self.assertIsNotNone(public_corpus.match(self.post, corpus))
+        for text in (
+            CLAIM + " This is false.",
+            "Did " + CLAIM + "?",
+            "It is untrue that " + CLAIM,
+        ):
+            self.post.post.text = text
+            self.assertIsNone(public_corpus.match(self.post, corpus))
+        self.post.post.text = "Breaking: " + CLAIM
+        self.assertIsNone(public_corpus.match(self.post, corpus))
+        self.assertIsNotNone(
+            public_corpus.match(self.post, corpus, public_corpus.NEWS_PREFIX)
+        )
+        self.post.quoted_post = self.post.post
+        self.assertIsNone(
+            public_corpus.match(self.post, corpus, public_corpus.NEWS_PREFIX)
+        )
+
+    @patch("compete.submit_note")
+    def test_uncertain_write_reconciles_without_resend(self, submit):
+        trial = rsi.policy(self.db, "fixture")
+        draft = compete.Draft(
+            "positive", public_corpus.match(self.post, [self.entry]), 0.5
+        )
+        compete.remember(
+            self.db, "test", self.post, trial, (draft, None, "incumbent", draft)
+        )
+        submit.side_effect = TimeoutError()
+        compete.flush(self.db, self.log, "test")
+        compete.flush(self.db, self.log, "test")
+        self.assertEqual(submit.call_count, 1)
+        with patch(
+            "compete.get_notes_written",
+            return_value=[{"id": "12345", "info": {"post_id": "55"}}],
+        ):
+            compete.sync(self.db, self.log, "test")
+        row = self.db.execute("SELECT stage,note_id FROM submissions").fetchone()
+        self.assertEqual(tuple(row), ("confirmed", "12345"))
+
+    @patch("compete.public_corpus.read_public")
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_posts_eligible_for_notes", side_effect=RuntimeError("HTTP 403"))
+    @patch("compete.get_eligible_page")
+    @patch("compete.evaluate", return_value=0.5)
+    @patch("compete.submit_note", return_value={"data": {"id": "23456"}})
+    def test_local_worker_uses_only_public_feed_urls_and_one_test_submit(
+        self, submit, score, feed, live, notes, download
+    ):
+        feed.return_value = ([self.post], None)
+        data = {
+            "@type": "ClaimReview",
+            "url": URL,
+            "datePublished": self.entry["published"],
+            "reviewRating": {"alternateName": "False. " + CORRECTION},
+            "claimReviewed": CLAIM,
+        }
+        download.side_effect = [
+            f"<rss><channel><item><link>{URL}</link></item></channel></rss>".encode(),
+            f'<script type="application/ld+json">{json.dumps(data)}</script>'.encode(),
+        ]
+        with patch(
+            "note_writer.llm_util._make_request",
+            side_effect=AssertionError("unexpected model call"),
+        ):
+            compete.batch(self.db, self.args)
+            compete.batch(self.db, self.args)
+        self.assertEqual(
+            [c.args[0] for c in download.call_args_list], [public_corpus.FEED, URL]
+        )
+        self.assertTrue(submit.call_args.kwargs["test_mode"])
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual(score.call_count, 1)
+
+    @patch("compete.submit_note")
+    def test_public_quota_includes_unreconciled_writes(self, submit):
+        now = time.time()
+        self.db.executemany(
+            "INSERT INTO submissions(mode,post,stage,at) VALUES('public',?,'sending',?)",
+            [(str(i + 100), now) for i in range(65)],
+        )
+        trial = rsi.policy(self.db, "fixture")
+        draft = compete.Draft(
+            "positive", public_corpus.match(self.post, [self.entry]), 0.5
+        )
+        compete.remember(
+            self.db, "public", self.post, trial, (draft, None, "incumbent", draft)
+        )
+        compete.flush(self.db, self.log, "public")
+        submit.assert_not_called()

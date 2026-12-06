@@ -38,3 +38,11 @@ uv run --locked python src/check_scores.py
 `uv run --locked python src/iterate.py --submit-test --models gpt-5.4,gpt-6.2-astra --posts 24 --workers 8 --rounds 24 --log .run/qualification.jsonl` 向 X 测试模式提交通过来源核验且 X 草稿评分为正的 Note。提交成功后记录 Note ID，每轮读取已有测试注释及评估进度。支持用 --seed-log 恢复此前有正分记录的草稿。本入口始终显式提交 test_mode=true。X 发放公开写入权限后，公开提交流程走官方 starter 的非测试路径。
 
 用户授权转公开时，可加 `--publish-when-admitted --rounds 0`。进程会保存已处理候选和提交记录，持续跟踪资格赛。在 X 开放正式 feed 后，才从该 feed 自动筛选一条近 8 小时内的候选，通过相同格式、来源和正分门槛后提交首条公开候选，记录成功的 Note ID 后结束。该 Note 仍由 X 的贡献者评分决定是否广泛展示。
+
+## 运行 RSI writer
+
+用 `.venv/bin/python src/compete.py --model MODEL --publish-when-admitted` 启动单个 writer。它沿用已有模型、X 授权及核验配置。去掉公开发布参数可以只跑资格赛。另一种入口 `.venv/bin/python src/compete.py --public-corpus --publish-when-admitted` 只用本机文本匹配，独立读取 Full Fact 的公开订阅和 ClaimReview。这个入口要求原帖完整陈述与被核查主张匹配，保留原文的纠正说明，经 X 正分评估后才提交，因而覆盖范围有限。
+
+模型版针对首次检索指令做同帖对照。每代先比较 12 个不同帖子，如果新策略增加正分草稿，再用另外 24 个帖子确认。两个版本都经过相同的格式与来源核验。确认集按不一致结果计算单侧精确符号检验，达到 0.05 且净增为正时才晋级。这个门槛是单次决策参数，多轮搜索后不能据此宣称整个系统有 95% 的获胜概率。后一代根据近期失败分布、官方回执汇总和父代指令提出新策略。公开模式下只有当前采用策略的草稿可提交。研究版可能把候选原帖、引用语境、草稿及汇总反馈发送给配置的提供方。匹配版在预定义的有限集合上对照，不使用模型 API。
+
+`.run/competition.sqlite3` 保存每代策略、成对结果、页游标、已提交的 Note ID 和待核对的写请求。写入结果不明时通过官方回执对账。原路径重启可续跑。`.venv/bin/python src/rsi.py` 查询实验报告，`.venv/bin/python src/rsi.py --replay-legacy .run/qualification.jsonl` 回放已有改写记录。后台记录 `.run/competition.jsonl` 的 `official_receipts` 事件可核对测试评估和公开注释的评级。计分日期暂按 UTC 日界线，最终以官方榜单为准。采用日期见[赛程和评分规则](https://wsdmcup2027.github.io/)。

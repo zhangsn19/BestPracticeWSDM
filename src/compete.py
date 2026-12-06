@@ -1,0 +1,505 @@
+"""Run one competition writer, compare prompts, reconcile X receipts, and resume after restart."""
+
+import argparse
+import fcntl
+import json
+import math
+import os
+import re
+import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+import dotenv
+
+import public_corpus
+import rsi
+from check_scores import _evaluation_outcomes, get_notes_written
+from cnapi.get_api_eligible_posts import get_eligible_page, get_posts_eligible_for_notes
+from cnapi.submit_note import submit_note
+from cnapi.xurl_util import check_xurl_ready
+from data_models import ProposedMisleadingNote
+from iterate import evaluate, record
+from note_writer.llm_util import model_api_key
+from note_writer.write_note import research_post_and_write_note
+
+START = datetime(2026, 12, 12, tzinfo=UTC).timestamp()
+END = datetime(2027, 2, 6, tzinfo=UTC).timestamp()
+
+
+def initialize(db):
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS work (
+            mode TEXT, post TEXT, retry_at REAL, PRIMARY KEY(mode,post)
+        );
+        CREATE TABLE IF NOT EXISTS submissions (
+            mode TEXT, post TEXT, generation INTEGER, arm TEXT, body TEXT,
+            stage TEXT, at REAL, created REAL, note_id TEXT, rating TEXT, retry_at REAL DEFAULT 0,
+            PRIMARY KEY(mode,post)
+        );
+    """)
+
+
+def setting(db, key, default=None):
+    row = db.execute("SELECT value FROM state WHERE key=?", (key,)).fetchone()
+    return json.loads(row[0]) if row else default
+
+
+def save(db, key, value):
+    with db:
+        db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, json.dumps(value)))
+
+
+def http_status(exc):
+    # oauth1 returns a sanitized status; xurl includes JSON error details on stdout.
+    raw = str(exc) if not hasattr(exc, "stdout") else str(exc.stdout) + str(exc.stderr)
+    match = re.search(
+        r'(?:HTTP\s+|"status"\s*:\s*|status code\s*:?\s*)([45]\d\d)', raw, re.IGNORECASE
+    )
+    return int(match[1]) if match else None
+
+
+def receipt_time(note):
+    # X note IDs are Snowflakes. Use the request timestamp for local submissions.
+    return ((int(note["id"]) >> 22) + 1288834974657) / 1000
+
+
+def sync(db, log, mode):
+    notes = get_notes_written(test_mode=mode == "test")
+    buckets = Counter()
+    with db:
+        for note in notes:
+            info = note.get("info") or {}
+            post = info.get("post_id") or note.get("post_id")
+            if not post:
+                continue
+            rating = info.get("rating_status") or "unknown"
+            db.execute(
+                """INSERT INTO submissions(mode,post,stage,at,note_id,rating)
+                          VALUES(?,?,'confirmed',?,?,?) ON CONFLICT(mode,post) DO UPDATE SET
+                          stage='confirmed',note_id=excluded.note_id,rating=excluded.rating,body=NULL""",
+                (mode, str(post), receipt_time(note), str(note["id"]), rating),
+            )
+    recent = sorted(notes, key=lambda n: int(n["id"]), reverse=True)[:50]
+    for note in recent:
+        for item in _evaluation_outcomes(note):
+            buckets[item.get("evaluator_type"), item.get("evaluator_score_bucket")] += 1
+    metrics = {
+        "submitted": len(notes),
+        "evaluated": sum(bool(_evaluation_outcomes(n)) for n in notes),
+        "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
+    }
+    if mode == "public":
+        metrics["scoring_window_ratings"] = dict(
+            Counter(
+                (n.get("info") or {}).get("rating_status") or "unknown"
+                for n in notes
+                if START <= receipt_time(n) < END
+            )
+        )
+    save(db, "feedback_" + mode, metrics)
+    record(log, event="official_receipts", mode=mode, **metrics)
+    return metrics
+
+
+@dataclass
+class Draft:
+    outcome: str
+    note: ProposedMisleadingNote | None = None
+    score: float | None = None
+
+
+def assess(post, log, hint="", rejected=None):
+    result = research_post_and_write_note(
+        post, research_hint=hint, rejected=rejected, claim_first=True
+    )
+    if result.note is None:
+        return Draft("error" if result.error else result.refusal or "error")
+    score = evaluate(log, result.note)
+    if score is None or not math.isfinite(score):
+        return Draft("error")
+    return Draft("positive" if score > 0 else "nonpositive", result.note, score)
+
+
+def process_local(post, log, trial, paired, mode, corpus):
+    evaluated = {}
+
+    def one(policy):
+        note = public_corpus.match(post, corpus, policy)
+        if note is None:
+            return Draft("no exact supported claim")
+        if note.note_text not in evaluated:
+            evaluated[note.note_text] = evaluate(log, note)
+        score = evaluated[note.note_text]
+        if score is None or not math.isfinite(score):
+            return Draft("error")
+        return Draft("positive" if score > 0 else "nonpositive", note, score)
+
+    initial = one(trial.incumbent)
+    alternate = one(trial.challenger) if paired else None
+    if initial.outcome == "positive":
+        return initial, alternate, "incumbent", initial
+    if mode == "test" and alternate and alternate.outcome == "positive":
+        return initial, alternate, "challenger", alternate
+    return initial, alternate, None, initial
+
+
+def process(post, log, trial, paired, mode):
+    incumbent = assess(post, log, trial.incumbent)
+    challenger = assess(post, log, trial.challenger) if paired else None
+    options = [("incumbent", incumbent)]
+    if mode == "test" and challenger:
+        options.append(("challenger", challenger))
+    for arm, draft in options:
+        if draft.outcome == "positive":
+            return incumbent, challenger, arm, draft
+    # Preserve the previous writer's one evidence-checked revision.
+    for arm, draft in options:
+        if draft.outcome == "nonpositive":
+            revision = assess(post, log, rejected=draft.note)
+            if revision.outcome == "positive" or revision.outcome == "error":
+                return incumbent, challenger, arm + "_revision", revision
+            break
+    return (
+        incumbent,
+        challenger,
+        None,
+        Draft("error" if any(d.outcome == "error" for _, d in options) else "skipped"),
+    )
+
+
+def remember(db, mode, post, trial, result):
+    initial, alternate, arm, decision = result
+    post_id = post.post.post_id
+    with db:
+        if alternate:
+            rsi.observe(db, trial, post_id, initial.outcome, alternate.outcome)
+        db.execute(
+            "INSERT OR REPLACE INTO work VALUES(?,?,?)",
+            (
+                mode + "/" + trial.model,
+                post_id,
+                time.time() + 900 if decision.outcome == "error" else None,
+            ),
+        )
+        if decision.outcome == "positive":
+            db.execute(
+                """INSERT OR IGNORE INTO submissions
+                          (mode,post,generation,arm,body,stage,at,created) VALUES(?,?,?,?,?,'ready',?,?)""",
+                (
+                    mode,
+                    post_id,
+                    trial.generation,
+                    arm,
+                    decision.note.model_dump_json(),
+                    time.time(),
+                    post.post.created_at.timestamp(),
+                ),
+            )
+
+
+def flush(db, log, mode):
+    now = time.time()
+    if now >= END or now < setting(db, "submit_after_" + mode, 0):
+        return
+    if mode == "public":
+        # Count uncertain POST attempts too, until reconciled against the account.
+        used = db.execute(
+            """SELECT count(*) FROM submissions WHERE mode='public'
+            AND stage IN ('sending','confirmed') AND at>?""",
+            (now - 86400,),
+        ).fetchone()[0]
+        if used >= 65:
+            return
+    row = db.execute(
+        """SELECT * FROM submissions WHERE mode=? AND stage='ready' AND retry_at<=?
+                        ORDER BY created DESC LIMIT 1""",
+        (mode, now),
+    ).fetchone()
+    if not row:
+        return
+    key = (mode, row["post"])
+    if mode == "public" and now - row["created"] >= 8 * 3600:
+        with db:
+            db.execute(
+                "UPDATE submissions SET stage='expired',body=NULL WHERE mode=? AND post=?",
+                key,
+            )
+        return
+    note = ProposedMisleadingNote.model_validate_json(row["body"])
+    with db:
+        db.execute(
+            "UPDATE submissions SET stage='sending',at=? WHERE mode=? AND post=?",
+            (now, *key),
+        )
+    try:
+        response = submit_note(note, test_mode=mode == "test")
+        note_id = str(response["data"]["id"])
+        if not note_id.isdigit():
+            raise ValueError("missing X receipt")
+    except Exception as exc:  # noqa: BLE001 -- ambiguous POST failures require reconciliation
+        status = http_status(exc)
+        # A definite rejection is retryable when permission/quota returns. Ambiguous writes
+        # remain 'sending' and are reconciled by sync(); never blindly repeat a POST.
+        if status in (401, 403, 429):
+            delay = 900 if status == 429 else 1800
+            with db:
+                db.execute(
+                    "UPDATE submissions SET stage='ready',retry_at=? WHERE mode=? AND post=?",
+                    (now + delay, *key),
+                )
+            save(db, "submit_after_" + mode, now + delay)
+        elif status in (400, 404, 422):
+            with db:
+                db.execute(
+                    "UPDATE submissions SET stage='rejected',body=NULL WHERE mode=? AND post=?",
+                    key,
+                )
+        record(
+            log,
+            event="submission_error",
+            mode=mode,
+            post_id=row["post"],
+            http_status=status,
+            error=type(exc).__name__,
+        )
+        return
+    with db:
+        db.execute(
+            "UPDATE submissions SET stage='confirmed',body=NULL,note_id=? WHERE mode=? AND post=?",
+            (note_id, *key),
+        )
+    record(
+        log,
+        event="submitted",
+        mode=mode,
+        post_id=row["post"],
+        note_id=note_id,
+        generation=row["generation"],
+        arm=row["arm"],
+    )
+
+
+def fetch(db, args):
+    if args.publish_when_admitted and (
+        setting(db, "admitted", False) or time.time() >= setting(db, "next_probe", 0)
+    ):
+        try:
+            posts = get_posts_eligible_for_notes(args.posts, test_mode=False)
+        except Exception as exc:
+            if http_status(exc) != 403 or setting(db, "admitted", False):
+                raise
+            save(db, "next_probe", time.time() + 300)
+            record(args.log, event="public_access", http_status=403)
+        else:
+            if not setting(db, "admitted", False):
+                # Seed the live cursor from the first snapshot to favor newly arriving posts.
+                with db:
+                    db.executemany(
+                        "INSERT OR IGNORE INTO work VALUES('public',?,NULL)",
+                        [(p.post.post_id,) for p in posts],
+                    )
+                save(db, "admitted", True)
+                record(
+                    args.log,
+                    event="public_access",
+                    http_status=200,
+                    initial_snapshot=len(posts),
+                )
+            return "public", posts, None
+    cursor = setting(db, "cursor")
+    try:
+        posts, following = get_eligible_page(args.posts, cursor)
+    except Exception as exc:
+        if cursor and http_status(exc) == 400:
+            save(db, "cursor", None)
+        raise
+    return "test", posts, following
+
+
+def batch(db, args):
+    mode, posts, cursor = fetch(db, args)
+    if time.time() >= setting(db, "sync_after_" + mode, 0):
+        sync(db, args.log, mode)
+        save(db, "sync_after_" + mode, time.time() + 180)
+    flush(db, args.log, mode)
+    corpus = None
+    if args.public_corpus:
+        if time.time() >= setting(db, "next_refresh", 0):
+            processed, failed = public_corpus.refresh(db)
+            save(db, "next_refresh", time.time() + (900 if failed else 3600))
+            record(
+                args.log,
+                event="public_corpus_refresh",
+                articles=processed,
+                errors=failed,
+            )
+        corpus = list(
+            db.execute("SELECT * FROM evidence WHERE published>=date('now','-35 day')")
+        )
+    candidates = {}
+    for post in posts:
+        key = (mode, post.post.post_id)
+        work = db.execute(
+            "SELECT retry_at FROM work WHERE mode IN (?,?) AND post=? ORDER BY retry_at LIMIT 1",
+            (mode, mode + "/" + args.model, key[1]),
+        ).fetchone()
+        exists = db.execute(
+            "SELECT 1 FROM submissions WHERE mode=? AND post=?", key
+        ).fetchone()
+        if exists or work and (work[0] is None or work[0] > time.time()):
+            continue
+        if (
+            mode == "public"
+            and post.post.created_at.timestamp() <= time.time() - 8 * 3600
+        ):
+            continue
+        candidates[post.post.post_id] = post
+    if candidates:
+        try:
+            if args.public_corpus:
+                trial = rsi.policy(
+                    db,
+                    args.model,
+                    propose=public_corpus.propose,
+                    first=public_corpus.PUNCTUATION,
+                )
+            else:
+                trial = rsi.policy(db, args.model, setting(db, "feedback_" + mode))
+        except Exception as exc:
+            latest = db.execute(
+                "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
+                (args.model,),
+            ).fetchone()
+            if not latest or latest["phase"] not in {"promoted", "retained"}:
+                raise
+            hint = (
+                latest["challenger"]
+                if latest["phase"] == "promoted"
+                else latest["incumbent"]
+            )
+            trial = rsi.Trial(latest["generation"], args.model, hint, "", "serving")
+            record(args.log, event="reflection_deferred", error=type(exc).__name__)
+        sample = rsi.tally(rsi.observations(db, trial.generation, trial.phase))[
+            "comparable"
+        ]
+        slots = (rsi.SCREEN if trial.phase == "screen" else rsi.CONFIRM) - sample
+        record(
+            args.log,
+            event="batch",
+            mode=mode,
+            candidates=len(candidates),
+            generation=trial.generation,
+            phase=trial.phase,
+            model=args.model,
+        )
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            jobs = {}
+            for post_id, post in candidates.items():
+                tested = db.execute(
+                    "SELECT 1 FROM pairs WHERE model=? AND post=?",
+                    (args.model, post_id),
+                ).fetchone()
+                paired = trial.phase != "serving" and slots > 0 and not tested
+                if paired:
+                    slots -= 1
+                if corpus is None:
+                    job = pool.submit(process, post, args.log, trial, paired, mode)
+                else:
+                    job = pool.submit(
+                        process_local, post, args.log, trial, paired, mode, corpus
+                    )
+                jobs[job] = post
+            for job in as_completed(jobs):
+                post = jobs[job]
+                result = job.result()
+                remember(db, mode, post, trial, result)
+                record(
+                    args.log,
+                    event="decision",
+                    mode=mode,
+                    post_id=post.post.post_id,
+                    incumbent=result[0].outcome,
+                    challenger=result[1].outcome if result[1] else None,
+                    outcome=result[3].outcome,
+                    generation=trial.generation,
+                )
+                flush(db, args.log, mode)
+        decision = rsi.advance(db, trial) if trial.phase != "serving" else None
+        if decision:
+            record(args.log, event="rsi_decision", **decision)
+    if mode == "test":
+        save(db, "cursor", cursor)
+    return (5 if candidates else 30) if mode == "test" and cursor else 90
+
+
+def run(args):
+    args.log.parent.mkdir(parents=True, exist_ok=True)
+    args.db.parent.mkdir(parents=True, exist_ok=True)
+    with args.db.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another competition writer already owns this database")
+        db = rsi.connect(args.db)
+        initialize(db)
+        os.environ["NOTE_MODEL_NAME"] = args.model
+        if not args.public_corpus and not model_api_key():
+            raise SystemExit("Model credential missing")
+        if problem := check_xurl_ready():
+            raise SystemExit(problem)
+        record(
+            args.log,
+            event="started",
+            model=args.model,
+            live_enabled=args.publish_when_admitted,
+        )
+        delay = 15
+        while time.time() < END:
+            try:
+                wait = batch(db, args)
+                delay = 15
+            except Exception as exc:  # noqa: BLE001 -- preserve durable state and retry a failed batch
+                record(
+                    args.log,
+                    event="batch_error",
+                    error=type(exc).__name__,
+                    http_status=http_status(exc),
+                )
+                delay = min(900, delay * 2)
+                wait = delay
+            if args.once:
+                break
+            time.sleep(min(wait, max(0, END - time.time())))
+        db.close()
+
+
+if __name__ == "__main__":
+    dotenv.load_dotenv()
+    parser = argparse.ArgumentParser(description=__doc__)
+    backend = parser.add_mutually_exclusive_group(required=True)
+    backend.add_argument("--model")
+    backend.add_argument(
+        "--public-corpus",
+        action="store_true",
+        help="Use local matching against public Full Fact reviews",
+    )
+    parser.add_argument("--db", type=Path, default=Path(".run/competition.sqlite3"))
+    parser.add_argument("--log", type=Path, default=Path(".run/competition.jsonl"))
+    parser.add_argument(
+        "--posts", type=int, default=12, choices=range(1, 101), metavar="1..100"
+    )
+    parser.add_argument(
+        "--workers", type=int, default=4, choices=range(1, 17), metavar="1..16"
+    )
+    parser.add_argument("--publish-when-admitted", action="store_true")
+    parser.add_argument("--once", action="store_true")
+    os.umask(0o077)
+    args = parser.parse_args()
+    if args.public_corpus:
+        args.model = "fullfact-local-v1"
+    run(args)

@@ -20,12 +20,16 @@ import dotenv
 
 
 def get_all_test_notes_written() -> List[Dict]:
+    return get_notes_written(test_mode=True)
+
+
+def get_notes_written(test_mode: bool) -> List[Dict]:
     notes: List[Dict] = []
     pagination_token = None
     while True:
         path = (
             "/2/notes/search/notes_written"
-            "?test_mode=true"
+            f"?test_mode={str(test_mode).lower()}"
             "&max_results=100"
             "&note.fields=id,info,status,test_result"
         )

@@ -1,0 +1,273 @@
+"""Reflect on past failures and test research instructions on fresh paired posts."""
+
+import argparse
+import json
+import sqlite3
+from collections import Counter
+from dataclasses import dataclass
+from math import comb
+from pathlib import Path
+
+from note_writer.llm_util import get_grok_search_json_response
+
+SCREEN = 12
+CONFIRM = 24
+FIRST = (
+    "Locate the original attributable record for the checkable claim. Compare the "
+    "speaker, date, units or media provenance against that record. If a discrepancy "
+    "materially changes the interpretation, lead with that discrepancy and cite the "
+    "record directly. Preserve its scope and uncertainty."
+)
+
+
+@dataclass(frozen=True)
+class Trial:
+    generation: int
+    model: str
+    incumbent: str
+    challenger: str
+    phase: str
+
+
+def connect(path):
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        CREATE TABLE IF NOT EXISTS experiments (
+            generation INTEGER PRIMARY KEY, model TEXT NOT NULL, parent INTEGER,
+            incumbent TEXT NOT NULL, challenger TEXT NOT NULL, phase TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS pairs (
+            model TEXT, post TEXT, generation INTEGER, phase TEXT,
+            incumbent TEXT NOT NULL, challenger TEXT NOT NULL,
+            PRIMARY KEY (model, post)
+        );
+    """)
+    return db
+
+
+def tally(rows):
+    valid = [
+        (a == "positive", b == "positive") for a, b in rows if "error" not in (a, b)
+    ]
+    wins = sum(b and not a for a, b in valid)
+    losses = sum(a and not b for a, b in valid)
+    discordant = wins + losses
+    probability = (
+        sum(comb(discordant, k) for k in range(wins, discordant + 1)) / 2**discordant
+    )
+    return {
+        "comparable": len(valid),
+        "errors": len(rows) - len(valid),
+        "wins": wins,
+        "losses": losses,
+        "incumbent_positive": sum(a for a, _ in valid),
+        "challenger_positive": sum(b for _, b in valid),
+        "one_sided_sign_p": round(probability, 6),
+    }
+
+
+def observations(db, generation, phase):
+    return db.execute(
+        "SELECT incumbent, challenger FROM pairs WHERE generation=? AND phase=?",
+        (generation, phase),
+    ).fetchall()
+
+
+def reflect(parent, history, feedback):
+    schema = {
+        "type": "object",
+        "properties": {"instruction": {"type": "string"}},
+        "required": ["instruction"],
+        "additionalProperties": False,
+    }
+    prompt = (
+        "Improve one research or writing instruction for an autonomous Community Notes writer. "
+        "You get aggregate outcome counts and the last experiments. Propose a different, "
+        "testable change addressing a recurring failure. Return a standalone instruction "
+        "of at most 600 characters. It can guide evidence retrieval and phrasing only. "
+        "Keep abstention, independent source verification and all scoring gates intact. "
+        "Do not name particular posts, accounts, URLs or individuals. "
+        + json.dumps(
+            {
+                "current_instruction": parent,
+                "experiments": history,
+                "operational_feedback": feedback,
+            },
+            ensure_ascii=False,
+        )
+    )
+    hint = get_grok_search_json_response(prompt, schema, search=False)[
+        "instruction"
+    ].strip()
+    if not 1 <= len(hint) <= 600 or hint in {
+        parent,
+        *(h["challenger"] for h in history),
+    }:
+        raise ValueError("Reflector did not return a novel bounded instruction")
+    return hint
+
+
+def policy(db, model, feedback=None, propose=reflect, first=FIRST):
+    latest = db.execute(
+        "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
+        (model,),
+    ).fetchone()
+    if not latest or latest["phase"] in {"promoted", "retained"}:
+        history = []
+        for row in db.execute(
+            "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 4",
+            (model,),
+        ):
+            failures = {
+                side: dict(
+                    Counter(
+                        x[0]
+                        for x in db.execute(
+                            f"SELECT {side} FROM pairs WHERE generation=?",
+                            (row["generation"],),
+                        )
+                    )
+                )
+                for side in ("incumbent", "challenger")
+            }
+            history.append(
+                {
+                    "challenger": row["challenger"],
+                    "decision": row["phase"],
+                    "outcomes": failures,
+                    "confirmation": tally(
+                        observations(db, row["generation"], "confirm")
+                    ),
+                }
+            )
+        parent = (
+            (
+                latest["challenger"]
+                if latest["phase"] == "promoted"
+                else latest["incumbent"]
+            )
+            if latest
+            else ""
+        )
+        challenger = propose(parent, history, feedback or {}) if latest else first
+        if challenger is None:
+            return Trial(latest["generation"], model, parent, "", "serving")
+        with db:
+            db.execute(
+                "INSERT INTO experiments(model,parent,incumbent,challenger,phase) VALUES(?,?,?,?,'screen')",
+                (model, latest["generation"] if latest else None, parent, challenger),
+            )
+        return policy(db, model, feedback, propose, first)
+    return Trial(**{k: latest[k] for k in Trial.__annotations__})
+
+
+def observe(db, trial, post, incumbent, challenger):
+    db.execute(
+        "INSERT OR IGNORE INTO pairs VALUES(?,?,?,?,?,?)",
+        (trial.model, post, trial.generation, trial.phase, incumbent, challenger),
+    )
+
+
+def advance(db, trial):
+    rows = observations(db, trial.generation, trial.phase)
+    stats = tally(rows)
+    target = SCREEN if trial.phase == "screen" else CONFIRM
+    if stats["comparable"] < target:
+        return None
+    favored = stats["wins"] > stats["losses"]
+    if trial.phase == "screen":
+        decision = "confirm" if favored else "retained"
+    else:
+        decision = (
+            "promoted" if favored and stats["one_sided_sign_p"] <= 0.05 else "retained"
+        )
+    with db:
+        db.execute(
+            "UPDATE experiments SET phase=? WHERE generation=? AND phase=?",
+            (decision, trial.generation, trial.phase),
+        )
+    return dict(
+        generation=trial.generation, phase=trial.phase, decision=decision, **stats
+    )
+
+
+def report(db):
+    results = []
+    for row in db.execute(
+        "SELECT * FROM experiments ORDER BY generation DESC LIMIT 10"
+    ):
+        results.append(
+            {
+                **dict(row),
+                **{
+                    phase: tally(observations(db, row["generation"], phase))
+                    for phase in ("screen", "confirm")
+                },
+            }
+        )
+    return results
+
+
+def replay_revisions(paths):
+    """Replay completed legacy revision opportunities once per post, in log order."""
+    first_results = {}
+    for path in paths:
+        stages = {}
+        for line in path.read_text().splitlines():
+            event = json.loads(line)
+            kind, post = event["event"], event.get("post_id")
+            if kind == "decision":
+                stages[post] = {"stage": "initial"}
+            elif kind == "evaluation" and post in stages:
+                state = stages[post]
+                score = event["claim_opinion_score"]
+                if state["stage"] == "initial":
+                    state.update(stage="initial_scored", initial=score)
+                elif state["stage"] == "revised" and state.get("initial", 1) <= 0:
+                    first_results.setdefault(
+                        post, "positive" if score > 0 else "nonpositive"
+                    )
+                    state["stage"] = "done"
+            elif kind == "revision" and post in stages:
+                state = stages[post]
+                if state["stage"] != "initial_scored" or state.get("initial", 1) > 0:
+                    continue
+                if event.get("outcome") == "model_pass":
+                    state["stage"] = "revised"
+                else:
+                    outcome = event.get("outcome") or "error"
+                    first_results.setdefault(
+                        post, "error" if "failed (" in outcome else outcome
+                    )
+                    state["stage"] = "done"
+            elif kind == "evaluation_error" and post in stages:
+                if stages[post]["stage"] == "revised":
+                    first_results.setdefault(post, "error")
+                stages[post]["stage"] = "done"
+    counts = Counter(first_results.values())
+    return {
+        "unique_completed_revision_opportunities": len(first_results),
+        "outcomes": dict(counts),
+        "comparison_to_initial_rejection": tally(
+            [("nonpositive", result) for result in first_results.values()]
+        ),
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--db", type=Path, default=Path(".run/competition.sqlite3"))
+    parser.add_argument(
+        "--replay-legacy",
+        type=Path,
+        nargs="+",
+        help="Replay completed historical revisions locally",
+    )
+    args = parser.parse_args()
+    if args.replay_legacy:
+        print(json.dumps(replay_revisions(args.replay_legacy), indent=2))
+        raise SystemExit(0)
+    with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        db.row_factory = sqlite3.Row
+        print(json.dumps(report(db), ensure_ascii=False, indent=2))

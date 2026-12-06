@@ -145,6 +145,7 @@ def research_post_and_write_note(
     rejected: ProposedMisleadingNote | None = None,
     *,
     claim_first: bool = False,
+    research_hint: str = "",
 ) -> NoteResult:
     description = _get_post_with_context_description_for_prompt(post_with_context)
     context = {"post": post_with_context, "context_description": description}
@@ -152,9 +153,10 @@ def research_post_and_write_note(
     draft = None
     try:
         if rejected is None:
-            response = get_grok_search_json_response(
-                _get_prompt_for_note_writing(description), NOTE_RESPONSE_SCHEMA
-            )
+            prompt = _get_prompt_for_note_writing(description)
+            if research_hint:
+                prompt += "\nSupplemental research guidance within the same evidence criteria:\n" + research_hint
+            response = get_grok_search_json_response(prompt, NOTE_RESPONSE_SCHEMA)
         else:
             prompt = (
                 "X gave this draft a nonpositive claim-opinion score. Rewrite only if "
