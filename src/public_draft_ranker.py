@@ -206,6 +206,54 @@ def evaluate(pairs, coefficients):
     }
 
 
+def writer_baseline(history, pairs, coefficients):
+    # Compare rankings only. Author identity is unavailable as a distinguishing feature
+    # for two drafts from our single writer and is never used in its shadow prediction.
+    totals = Counter(n.writer for n in history)
+    wins = Counter(n.writer for n in history if n.helpful)
+    counts = Counter()
+    for a, b in pairs:
+        if min(totals[a.writer], totals[b.writer]) < 20:
+            continue
+        counts["posts"] += 1
+        if a.helpful == b.helpful:
+            continue
+        counts["discordant"] += 1
+        author_delta = (wins[a.writer] + 1) * (totals[b.writer] + 2) - (
+            wins[b.writer] + 1
+        ) * (totals[a.writer] + 2)
+        structure_delta = sum(
+            v * w for v, w in zip(difference(a, b), coefficients, strict=True)
+        )
+        if not author_delta or abs(structure_delta) < 1e-9:
+            counts["at_least_one_ranking_tied"] += 1
+            continue
+        author_correct = (author_delta > 0) == a.helpful
+        structure_correct = (structure_delta > 0) == a.helpful
+        counts["both_ranked"] += 1
+        counts["history_correct"] += author_correct
+        counts["structure_correct"] += structure_correct
+        if author_correct != structure_correct:
+            counts["disagreements"] += 1
+            counts["structure_correct_on_disagreements"] += structure_correct
+    return {
+        "method": "Post-hoc sensitivity comparison. For both authors require at least 20 earlier eligible notes. Order authors by (training CRH + 1)/(training notes + 2). Compare both orders only on held-out pairs with discordant outcomes and two non-tied predictions.",
+        "counts": {
+            key: counts[key]
+            for key in (
+                "posts",
+                "discordant",
+                "at_least_one_ranking_tied",
+                "both_ranked",
+                "history_correct",
+                "structure_correct",
+                "disagreements",
+                "structure_correct_on_disagreements",
+            )
+        },
+    }
+
+
 def compare(rows, bounds):
     start, train_stop, split, stop = bounds
     history = [n for n in rows if start <= n.at < train_stop]
@@ -236,7 +284,10 @@ def compare(rows, bounds):
         "feature_schema": SCHEMA,
         "model_id": model_id(coef, cutoff),
         "training_note_median_score": cutoff,
-        "holdout": evaluate(holdout, coef),
+        "holdout": {
+            **evaluate(holdout, coef),
+            "writer_history_sensitivity": writer_baseline(history, holdout, coef),
+        },
         "first_two_weeks": evaluate(
             [(a, b) for a, b in holdout if a.at < midpoint], coef
         ),

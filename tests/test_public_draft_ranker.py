@@ -10,6 +10,7 @@ from public_draft_ranker import (
     evaluate,
     select_pairs,
     shadow_prediction,
+    writer_baseline,
 )
 from public_length_pairs import Observation
 
@@ -28,6 +29,19 @@ class DraftRankingTests(TestCase):
             helpful=True,
             summary="A considerably longer account " + url,
         )
+
+    def test_historical_author_preference_can_disagree_with_structure(self):
+        past = [replace(self.a, helpful=True)] * 20 + [
+            replace(self.b, helpful=False)
+        ] * 20
+        holdout = [(self.a, self.b), (self.a, replace(self.b, writer="new"))]
+        weights = [1.0] + [0.0] * (len(FEATURES) - 1)
+        counts = writer_baseline(past, holdout, weights)["counts"]
+        self.assertEqual(counts["both_ranked"], 1)
+        self.assertEqual(counts["history_correct"], 0)
+        self.assertEqual(counts["structure_correct_on_disagreements"], 1)
+        tied = writer_baseline(past, holdout, [0] * len(FEATURES))["counts"]
+        self.assertEqual(tied["at_least_one_ranking_tied"], 1)
 
     def test_selection_is_blind_and_ties_receive_half_credit(self):
         near = replace(self.a, note="3", at=14, summary="Yet another wording")
