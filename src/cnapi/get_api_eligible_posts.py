@@ -8,7 +8,8 @@ from data_models import Media, Post, PostWithContext
 
 
 def _fetch_posts_eligible_for_notes(
-    max_results: int = 2, test_mode: bool = True, pagination_token: str | None = None
+    max_results: int = 2, test_mode: bool = True, pagination_token: str | None = None,
+    *, include_authors: bool = False,
 ) -> dict:
     """
     Fetch posts eligible for notes by calling the Community Notes API.
@@ -19,14 +20,19 @@ def _fetch_posts_eligible_for_notes(
     Returns:
         A dictionary containing the API response.
     """
+    expansions = "attachments.media_keys,referenced_tweets.id,referenced_tweets.id.attachments.media_keys"
+    if include_authors:
+        expansions += ",author_id,referenced_tweets.id.author_id"
     path = (
         "/2/notes/search/posts_eligible_for_notes"
         f"?test_mode={'true' if test_mode else 'false'}"
         f"&max_results={max_results}"
         "&tweet.fields=author_id,created_at,referenced_tweets,media_metadata,note_tweet,note_request_suggestions,suggested_source_links_with_counts"
-        "&expansions=attachments.media_keys,referenced_tweets.id,referenced_tweets.id.attachments.media_keys"
+        f"&expansions={expansions}"
         "&media.fields=alt_text,duration_ms,height,media_key,preview_image_url,public_metrics,type,url,width,variants"
     )
+    if include_authors:
+        path += "&user.fields=username,name"
     if pagination_token:
         path += "&" + urlencode({"pagination_token": pagination_token})
     cmd = [
@@ -35,7 +41,7 @@ def _fetch_posts_eligible_for_notes(
     ]
     return run_xurl(cmd)
 
-def _parse_individual_post(item: Dict, media_by_key: Dict[str, Dict]) -> Post:
+def _parse_individual_post(item: Dict, media_by_key: Dict[str, Dict], users: Dict[str, Dict]) -> Post:
     media_objs: List[Media] = []
     media_keys = item.get("attachments", {}).get("media_keys", [])
 
@@ -52,6 +58,8 @@ def _parse_individual_post(item: Dict, media_by_key: Dict[str, Dict]) -> Post:
     post = Post(
         post_id=item["id"],
         author_id=item["author_id"],
+        author_username=users.get(item["author_id"], {}).get("username"),
+        author_name=users.get(item["author_id"], {}).get("name"),
         created_at=datetime.fromisoformat(
             item["created_at"].replace("Z", "+00:00")
         ),
@@ -77,6 +85,7 @@ def _parse_posts_eligible_response(resp: Dict) -> List[PostWithContext]:
 
     includes_posts = resp.get("includes", {}).get("tweets", [])
     posts_by_id = {t["id"]: t for t in includes_posts}
+    users = {u["id"]: u for u in (resp.get("includes") or {}).get("users", [])}
 
     # rename type field to media_type to avoid name conflict with type
     for media_obj in media_by_key.values():
@@ -84,7 +93,7 @@ def _parse_posts_eligible_response(resp: Dict) -> List[PostWithContext]:
 
     posts: List[Post] = []
     for item in resp.get("data", []):
-        post = _parse_individual_post(item, media_by_key)
+        post = _parse_individual_post(item, media_by_key, users)
 
         # What people who requested a note on this post suggested. These are un-vetted user input.
         # The RSI research strategy may use suggestions as search leads.
@@ -101,7 +110,7 @@ def _parse_posts_eligible_response(resp: Dict) -> List[PostWithContext]:
                     print(f"For post {post.post_id}, referenced post {referenced_post_id} not found in posts_by_id; skipping.")
                     continue
                 referenced_post_item = posts_by_id[referenced_post_id]
-                referenced_post = _parse_individual_post(referenced_post_item, media_by_key)
+                referenced_post = _parse_individual_post(referenced_post_item, media_by_key, users)
 
                 if ref["type"] == "quoted":
                     assert quoted_post is None, "Multiple quoted posts found in a single post"
@@ -144,9 +153,9 @@ def get_posts_eligible_for_notes(
 
 
 def get_eligible_page(
-    max_results: int, pagination_token: str | None = None,
+    max_results: int, pagination_token: str | None = None, *, include_authors: bool = False,
 ) -> tuple[list[PostWithContext], str | None]:
     response = _fetch_posts_eligible_for_notes(
-        max_results=max_results, test_mode=True, pagination_token=pagination_token
+        max_results=max_results, test_mode=True, pagination_token=pagination_token, include_authors=include_authors
     )
     return _parse_posts_eligible_response(response), (response.get("meta") or {}).get("next_token")

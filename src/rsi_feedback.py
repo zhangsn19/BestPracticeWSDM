@@ -468,6 +468,22 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
     ]
     if mode == "test":
         quality = receipts.get("recent_triple_high", {})
+        if attribution := receipts.get("author_context_trial", {}).get(model):
+            pairs = attribution["paired"]
+            lines += [
+                f"Account attribution produced {pairs['challenger_positive']} X-positive drafts and "
+                f"the control produced {pairs['incumbent_positive']} on {pairs['comparable']} comparable posts "
+                f"with {pairs['errors']} incomplete pairs.",
+                "",
+            ]
+            for arm, counts in attribution["serving_arms"].items():
+                grade = counts["official_three_high"]
+                lines += [
+                    f"The {arm} serving arm had {counts['assigned']} assigned posts, {counts['drafted']} drafted, "
+                    f"and {grade['successful']}/{grade['resolved']} evaluated submissions with three High grades "
+                    f"({grade['pending_or_unknown']} pending).",
+                    "",
+                ]
         for group in receipts.get("revision_pilot", []):
             grade = group["official_three_high"]
             exposure = (

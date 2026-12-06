@@ -17,6 +17,7 @@ from urllib.parse import urldefrag
 
 import dotenv
 
+import author_context
 import evidence_retry
 import public_corpus
 import quality
@@ -45,6 +46,7 @@ RATINGS_END = END + 7 * 86400
 
 
 def initialize(db):
+    author_context.initialize(db)
     quality.initialize(db)
     evidence_retry.initialize(db)
     revision_pilot.initialize(db)
@@ -194,6 +196,8 @@ def sync(db, log, mode):
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
     if mode == "test":
+        models = db.execute("SELECT DISTINCT model FROM author_context_trials").fetchall()
+        metrics["author_context_trial"] = {m: author_context.results(db, m) for (m,) in models}
         metrics["historical_post_recovery"] = recovery_results(db)
         metrics["failed_evidence_research"] = evidence_retry.results(db)
         metrics["revision_pilot"] = revision_pilot.results(db)
@@ -458,7 +462,9 @@ def remember(
     post_id = post.post.post_id
     with db:
         if mode == "test":
-            if trial.phase == evidence_retry.PHASE:
+            if trial.phase == author_context.PHASE:
+                author_context.finish(db, trial.model, post_id, initial, alternate, decision)
+            elif trial.phase == evidence_retry.PHASE:
                 evidence_retry.finish(db, post_id, decision)
             elif trial.phase == revision_pilot.PHASE:
                 revision_pilot.finish(
@@ -500,7 +506,7 @@ def remember(
                     ),
                 ),
             )
-        if alternate:
+        if alternate and trial.phase != author_context.PHASE:
             rsi.observe(db, trial, post_id, initial.outcome, alternate.outcome)
         db.execute(
             "INSERT OR REPLACE INTO work VALUES(?,?,?)",
@@ -516,6 +522,8 @@ def remember(
             )
             if trial.phase == revision_pilot.PHASE:
                 policy = TRAITS[trial.incumbent] if arm.endswith("/guided") else ""
+            elif trial.phase == author_context.PHASE:
+                policy = arm
             policy_id = sha256(policy.encode()).hexdigest()[:12]
             db.execute(
                 """INSERT OR IGNORE INTO submissions
@@ -645,7 +653,8 @@ def fetch(db, args):
     cursor = setting(db, "cursor")
     try:
         posts, following = get_eligible_page(
-            getattr(args, "test_page_size", None) or args.posts, cursor
+            getattr(args, "test_page_size", None) or args.posts, cursor,
+            include_authors=getattr(args, "test_author_context", False),
         )
     except Exception as exc:
         if cursor and http_status(exc) == 400:
@@ -716,7 +725,7 @@ def recovery_batch(db, args, posts, mode):
             """
             WITH runs AS (
                 SELECT generation,phase FROM qualification_history WHERE post=:post AND outcome<>'error'
-                    AND phase NOT IN ('evidence_research','revision_pilot')
+                    AND phase NOT IN ('evidence_research','revision_pilot','author_context_v1')
                 UNION ALL SELECT generation,'paired' FROM pairs WHERE model=:model AND post=:post
             ), exposures AS (
                 SELECT e.generation,e.incumbent,e.challenger,r.phase
@@ -821,6 +830,16 @@ def batch(db, args):
             continue
         candidates[post.post.post_id] = post
     recovery = None if candidates else recovery_batch(db, args, posts, mode)
+    if (not candidates and not recovery and mode == "test" and not args.public_corpus
+            and getattr(args, "test_author_context", False)):
+        generation = db.execute(
+            "SELECT max(generation) FROM experiments WHERE model=?", (args.model,)
+        ).fetchone()[0]
+        if generation is not None:
+            targets = author_context.targets(db, args.model, generation, posts, min(args.posts, args.workers))
+            if targets:
+                recovery = (targets, f"test/{args.model}/{author_context.PHASE}",
+                            rsi.Trial(generation, args.model, "", "", author_context.PHASE))
     if recovery:
         candidates, work_key, recovery_trial = recovery
     available = len(candidates)
@@ -941,6 +960,12 @@ def batch(db, args):
                         assigned_process, post, args.log, trial, mode, arm, corpus
                     )
                     assigned_jobs[job] = arm
+                elif trial.phase == author_context.PHASE:
+                    served, accounts, retry = db.execute(
+                        "SELECT served,labels,served_outcome='error' FROM author_context_trials WHERE model=? AND post=?",
+                        (args.model, post_id),
+                    ).fetchone()
+                    job = pool.submit(author_context.compare, post, args.log, served, accounts, retry, assess)
                 elif trial.phase == revision_pilot.PHASE:
                     arm, previous = db.execute(
                         "SELECT arm,draft FROM revision_pilot WHERE model=? AND trait=? AND post=?",
@@ -1058,6 +1083,7 @@ def run(args):
             event="started",
             model=args.model,
             live_enabled=args.publish_when_admitted,
+            test_author_context=getattr(args, "test_author_context", False),
             test_revision_pilot=getattr(
                 getattr(args, "revision_pilot", None), "trait", None
             ),
@@ -1128,6 +1154,8 @@ if __name__ == "__main__":
         help="Trial a verified source record before composition",
     )
     parser.add_argument("--publish-when-admitted", action="store_true")
+    parser.add_argument("--test-author-context", action="store_true",
+                        help="Compare research with and without account attribution on idle test pages.")
     parser.add_argument(
         "--test-revision-pilot",
         type=Path,

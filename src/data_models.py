@@ -39,6 +39,8 @@ class Media(BaseModel):
 class Post(BaseModel):
     post_id: str
     author_id: str
+    author_username: Optional[str] = None
+    author_name: Optional[str] = None
     created_at: datetime
     text: str
     media: List[Media]
