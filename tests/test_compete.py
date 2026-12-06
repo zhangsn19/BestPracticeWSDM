@@ -378,6 +378,29 @@ class CompetitionTests(TestCase):
         )
         self.assertEqual(design.call_count, 2)
 
+    @patch("compete.get_notes_written")
+    def test_receipt_text_controls_draft_grade_through_partial_sync(self, receipts):
+        trial = rsi.policy(self.db, "fixture")
+        draft = compete.Draft("positive", public_corpus.match(self.post, [self.entry]), 0.5)
+        compete.remember(self.db, "test", self.post, trial, (draft, None, "incumbent", draft), learn=True)
+        self.db.execute("UPDATE submissions SET note_id='12345',stage='confirmed'")
+        grades = {"evaluation_outcome": [
+            {"evaluator_type": kind, "evaluator_score_bucket": "High"} for kind in quality.REQUIRED
+        ]}
+        wrong = {"id": "12345", "info": {"post_id": "55", "text": "Different text."}, "test_result": grades}
+        partial = {"id": "12345", "info": {"post_id": "55"}, "test_result": grades}
+        unrelated = {"id": "12346", "info": {"post_id": "55", "text": draft.note.note_text}}
+        for response in ([wrong], [partial, unrelated]):
+            receipts.return_value = response
+            metrics = compete.sync(self.db, self.log, "test")
+            self.assertIsNone(rsi_feedback.examples(self.db, "fixture", "test")[0]["three_high"])
+            self.assertEqual(metrics["receipt_text_attribution"]["with_receipt_text"], 1)
+        self.assertEqual(metrics["receipt_text_attribution"]["conflicting_note_ids_in_response"], 1)
+        wrong["info"]["text"] = draft.note.note_text
+        receipts.return_value = [wrong]
+        compete.sync(self.db, self.log, "test")
+        self.assertEqual(rsi_feedback.examples(self.db, "fixture", "test")[0]["three_high"], 1)
+
     def test_selected_revision_keeps_one_distinct_miss_after_sample_eviction(self):
         from hashlib import sha256
 

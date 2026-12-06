@@ -67,19 +67,23 @@ def first_clip(item, referenced, media):
     return None
 
 
+def download_clip(clip, video):
+    with requests.get(
+        clip.url, stream=True, allow_redirects=False, timeout=(5, 15)
+    ) as response:
+        if response.status_code != 200:
+            raise ValueError("Video unavailable")
+        with video.open("wb") as sink:
+            for chunk in response.iter_content(64 * 1024):
+                if sink.tell() + len(chunk) > 16 * 1024 * 1024:
+                    raise ValueError("Video exceeds replay size limit")
+                sink.write(chunk)
+
+
 def stills(clip):
     with TemporaryDirectory() as folder:
         video = Path(folder) / "clip.mp4"
-        with requests.get(
-            clip.url, stream=True, allow_redirects=False, timeout=(5, 15)
-        ) as response:
-            if response.status_code != 200:
-                raise ValueError("Video unavailable")
-            with video.open("wb") as sink:
-                for chunk in response.iter_content(64 * 1024):
-                    if sink.tell() + len(chunk) > 16 * 1024 * 1024:
-                        raise ValueError("Video exceeds replay size limit")
-                    sink.write(chunk)
+        download_clip(clip, video)
         frames = []
         for fraction in (0.15, 0.50, 0.85):
             at = clip.seconds * fraction
@@ -130,24 +134,10 @@ def stills(clip):
         return tuple(frames)
 
 
-def replay(args):
-    with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
-        eligible = {
-            p
-            for (p,) in db.execute(
-                """SELECT post FROM work WHERE mode=? AND retry_at IS NULL
-               EXCEPT SELECT post FROM submissions WHERE mode='test'""",
-                ("test/" + args.model,),
-            )
-        }
-        generation, incumbent, challenger, phase = db.execute(
-            "SELECT generation,incumbent,challenger,phase FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
-            (args.model,),
-        ).fetchone()
-    policy = challenger if phase == "promoted" else incumbent
+def visible_clips(eligible, pages):
     matches = {}
     cursor = None
-    for _ in range(args.pages):
+    for _ in range(pages):
         raw = _fetch_posts_eligible_for_notes(100, True, cursor)
         includes = raw.get("includes") or {}
         media = {m["media_key"]: m for m in includes.get("media", [])}
@@ -164,6 +154,25 @@ def replay(args):
         cursor = (raw.get("meta") or {}).get("next_token")
         if not cursor:
             break
+    return matches
+
+
+def replay(args):
+    with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        eligible = {
+            p
+            for (p,) in db.execute(
+                """SELECT post FROM work WHERE mode=? AND retry_at IS NULL
+               EXCEPT SELECT post FROM submissions WHERE mode='test'""",
+                ("test/" + args.model,),
+            )
+        }
+        generation, incumbent, challenger, phase = db.execute(
+            "SELECT generation,incumbent,challenger,phase FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
+            (args.model,),
+        ).fetchone()
+    policy = challenger if phase == "promoted" else incumbent
+    matches = visible_clips(eligible, args.pages)
     chosen = sorted(
         matches, key=lambda p: sha256((args.seed + "/" + p).encode()).digest()
     )[: args.posts]

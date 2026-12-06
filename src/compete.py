@@ -71,11 +71,11 @@ def initialize(db):
             PRIMARY KEY(mode,post)
         );
     """)
-    if "policy_id" not in {
-        row[1] for row in db.execute("PRAGMA table_info(submissions)")
-    }:
-        with db:
-            db.execute("ALTER TABLE submissions ADD COLUMN policy_id TEXT")
+    existing = {row[1] for row in db.execute("PRAGMA table_info(submissions)")}
+    with db:
+        for column in ("policy_id", "draft_digest", "receipt_digest"):
+            if column not in existing:
+                db.execute(f"ALTER TABLE submissions ADD COLUMN {column} TEXT")
 
 
 def setting(db, key, default=None):
@@ -172,29 +172,49 @@ def receipt_time(note):
 def sync(db, log, mode):
     notes = get_notes_written(test_mode=mode == "test")
     buckets = Counter()
+    conflicting_ids = 0
     with db:
         for note in notes:
             info = note.get("info") or {}
             post = info.get("post_id") or note.get("post_id")
             if not post:
                 continue
+            note_id = str(note["id"])
+            prior = db.execute(
+                "SELECT note_id FROM submissions WHERE mode=? AND post=?", (mode, str(post))
+            ).fetchone()
+            if prior and prior[0] and prior[0] != note_id:
+                # One locally tracked submission per post. Keep its grade bound to that Note ID.
+                conflicting_ids += 1
+                continue
+            receipt_text = info.get("text")
+            digest = sha256(receipt_text.encode()).hexdigest() if receipt_text else None
             rating = info.get("rating_status") or "unknown"
             quality.observe_receipt(
                 db, note, mode, str(post), time.time() - receipt_time(note)
             )
             db.execute(
-                """INSERT INTO submissions(mode,post,stage,at,note_id,rating)
-                          VALUES(?,?,'confirmed',?,?,?) ON CONFLICT(mode,post) DO UPDATE SET
-                          stage='confirmed',at=excluded.at,note_id=excluded.note_id,rating=excluded.rating,body=NULL""",
-                (mode, str(post), receipt_time(note), str(note["id"]), rating),
+                """INSERT INTO submissions(mode,post,stage,at,note_id,rating,receipt_digest)
+                          VALUES(?,?,'confirmed',?,?,?,?) ON CONFLICT(mode,post) DO UPDATE SET
+                          stage='confirmed',at=excluded.at,note_id=excluded.note_id,rating=excluded.rating,body=NULL,
+                          receipt_digest=coalesce(excluded.receipt_digest,submissions.receipt_digest)""",
+                (mode, str(post), receipt_time(note), note_id, rating, digest),
             )
     recent = sorted(notes, key=lambda n: int(n["id"]), reverse=True)[:50]
     for note in recent:
         for item in _evaluation_outcomes(note):
             buckets[item.get("evaluator_type"), item.get("evaluator_score_bucket")] += 1
+    confirmed, with_text = db.execute(
+        "SELECT count(*),count(receipt_digest) FROM submissions WHERE mode=? AND stage='confirmed'", (mode,)
+    ).fetchone()
     metrics = {
         "submitted": len(notes),
         "evaluated": sum(bool(_evaluation_outcomes(n)) for n in notes),
+        "receipt_text_attribution": {
+            "confirmed": confirmed,
+            "with_receipt_text": with_text,
+            "conflicting_note_ids_in_response": conflicting_ids,
+        },
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
     if mode == "test":
@@ -543,7 +563,7 @@ def remember(
             policy_id = sha256(policy.encode()).hexdigest()[:12]
             db.execute(
                 """INSERT OR IGNORE INTO submissions
-                          (mode,post,generation,arm,body,stage,at,created,policy_id) VALUES(?,?,?,?,?,'ready',?,?,?)""",
+                          (mode,post,generation,arm,body,stage,at,created,policy_id,draft_digest) VALUES(?,?,?,?,?,'ready',?,?,?,?)""",
                 (
                     mode,
                     post_id,
@@ -553,6 +573,7 @@ def remember(
                     time.time(),
                     post.post.created_at.timestamp(),
                     policy_id,
+                    sha256(decision.note.note_text.encode()).hexdigest(),
                 ),
             )
 
@@ -588,8 +609,8 @@ def flush(db, log, mode):
     note = ProposedMisleadingNote.model_validate_json(row["body"])
     with db:
         db.execute(
-            "UPDATE submissions SET stage='sending',at=? WHERE mode=? AND post=?",
-            (now, *key),
+            "UPDATE submissions SET stage='sending',at=?,draft_digest=? WHERE mode=? AND post=?",
+            (now, sha256(note.note_text.encode()).hexdigest(), *key),
         )
     try:
         response = submit_note(note, test_mode=mode == "test")

@@ -151,11 +151,11 @@ def results(db, model):
         counts, grades = groups.setdefault(band, (Counter(), []))
         counts.update(
             assigned=1,
-            attempted=outcome is not None,
+            attempted=int(outcome is not None),
             drafted=drafted,
-            errors=outcome == "error",
-            unchanged=outcome == "PREVIOUSLY SCORED DRAFT",
-            x_positive=outcome == "positive",
+            errors=int(outcome == "error"),
+            unchanged=int(outcome == "PREVIOUSLY SCORED DRAFT"),
+            x_positive=int(outcome == "positive"),
         )
         if post:
             grades.append(grade)

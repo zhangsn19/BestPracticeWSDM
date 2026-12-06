@@ -114,7 +114,7 @@ def examples(db, model, mode):
             SELECT e.post, e.context, e.draft, e.score, q.value, e.rowid, e.digest
             FROM learning_examples e
             LEFT JOIN submissions s ON s.mode=e.mode AND s.post=e.post AND s.stage='confirmed'
-                AND s.generation=e.generation AND e.selected=1
+                AND s.generation=e.generation AND e.selected=1 AND e.digest=coalesce(s.receipt_digest,s.draft_digest)
             LEFT JOIN official_quality q ON q.mode=s.mode AND q.post=s.post
             WHERE e.model=? AND e.mode=? AND e.positive=? AND e.diagnosis IS NULL
             ORDER BY (q.value IS NULL), e.rowid DESC
@@ -206,7 +206,7 @@ def diagnose(db, model, mode):
                count(q.value) AS officially_resolved,coalesce(sum(q.value),0) AS officially_successful
         FROM learning_examples e
         LEFT JOIN submissions s ON s.mode=e.mode AND s.post=e.post AND s.generation=e.generation
-            AND s.stage='confirmed' AND e.selected=1
+            AND s.stage='confirmed' AND e.selected=1 AND e.digest=coalesce(s.receipt_digest,s.draft_digest)
         LEFT JOIN official_quality q ON q.mode=s.mode AND q.post=s.post
         WHERE e.model=? AND e.mode=? AND e.diagnosis IS NOT NULL
         GROUP BY e.diagnosis HAVING count(DISTINCT e.post)>=3 ORDER BY e.diagnosis
@@ -360,6 +360,9 @@ def operational(directory, mode):
                                 "verifier",
                                 "by_stratum",
                                 "arm_outcomes",
+                                "speech_model",
+                                "audio_status",
+                                "arm_drafted",
                                 "distinct_donor_posts",
                                 "verified_drafts_citing_a_retrieved_url",
                             )
