@@ -10,10 +10,12 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
 
 import retry_signals
 import rsi
 import rsi_feedback
+from public_length_pairs import extract
 from public_source_index import citation_urls
 from retry_yield import read_events, scored_versions
 
@@ -247,6 +249,12 @@ def policy_for(trial, arm, links):
 
 
 def finish(db, model, pid, draft):
+    if draft.note:
+        _, urls = extract(draft.note.note_text)
+        if urls:
+            hosts = {(urlsplit(url).hostname or "").lower().removeprefix("www.").rstrip(".") for url in urls}
+            db.execute("UPDATE qualification_plan_inputs SET verified_host_count=? WHERE model=? AND post=?",
+                       (len(hosts),model,pid))
     links = links_for(db, model, pid) or draft.research_urls
     if links and draft.note:
         cited = bool(

@@ -239,6 +239,17 @@ def operational(directory, mode):
         except (ValueError, KeyError, TypeError):
             pass
     wording = directory / "public-length-pairs.json"
+    cross = directory / "citation-crossover.json"
+    if cross.is_file():
+        try:
+            public = json.loads(cross.read_text())
+            feedback["same_authors_citation_hosts"] = {
+                "method":public["method"], "limits":public["limits"], "endpoint":public["endpoint"],
+                **{period:{key:public[period][key]["balanced"] for key in ("all","shared_url")}
+                   for period in ("earlier","later")},
+            }
+        except (ValueError, KeyError, TypeError):
+            pass
     ranker = directory / "public-draft-ranker.json"
     if ranker.is_file():
         try:
