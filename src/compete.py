@@ -16,6 +16,7 @@ from pathlib import Path
 
 import dotenv
 
+import evidence_retry
 import public_corpus
 import quality
 import rsi
@@ -41,6 +42,7 @@ RATINGS_END = END + 7 * 86400
 
 def initialize(db):
     quality.initialize(db)
+    evidence_retry.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS work (
@@ -188,6 +190,7 @@ def sync(db, log, mode):
     }
     if mode == "test":
         metrics["historical_post_recovery"] = recovery_results(db)
+        metrics["failed_evidence_research"] = evidence_retry.results(db)
         metrics["admission_window"] = quality.admission_window(notes)
         metrics["recent_triple_high"] = quality.rate(
             [quality.triple_high(n) for n in recent]
@@ -264,15 +267,31 @@ class Draft:
     note: ProposedMisleadingNote | None = None
     score: float | None = None
     generated: bool = False
+    failed_evidence: str | None = None
 
 
-def assess(post, log, hint="", rejected=None, mode="test", *, image_inputs=None):
+def assess(
+    post,
+    log,
+    hint="",
+    rejected=None,
+    mode="test",
+    *,
+    image_inputs=None,
+    failed_evidence=None,
+):
     strategy = rsi.ResearchStrategy.decode(hint)
     if image_inputs is None:
         image_inputs = attached_images(post) if strategy.use_attached_media else ()
     result = research_post_and_write_note(
         post,
-        research_hint=strategy.instruction,
+        research_hint=strategy.instruction
+        if failed_evidence is None
+        else (
+            strategy.instruction
+            + "\n"
+            + json.dumps({"previous_draft": failed_evidence}, ensure_ascii=False)
+        ),
         use_request_suggestions=strategy.use_request_suggestions,
         use_attached_media=strategy.use_attached_media,
         separate_research=strategy.separate_research,
@@ -304,7 +323,20 @@ def assess(post, log, hint="", rejected=None, mode="test", *, image_inputs=None)
         verified=result.note is not None,
         score=score,
     )
-    return Draft(outcome, result.note, score, bool(text))
+    return Draft(
+        outcome,
+        result.note,
+        score,
+        bool(text),
+        text if outcome == "DRAFT FAILED EVIDENCE CHECK" else None,
+    )
+
+
+def research_failed_evidence(post, log, draft):
+    result = assess(
+        post, log, evidence_retry.INSTRUCTION, mode="test", failed_evidence=draft
+    )
+    return result, None, evidence_retry.PHASE, result
 
 
 def process_local(post, log, trial, paired, mode, corpus):
@@ -374,6 +406,10 @@ def remember(
     post_id = post.post.post_id
     with db:
         if mode == "test":
+            if trial.phase == evidence_retry.PHASE:
+                evidence_retry.finish(db, post_id, decision)
+            elif learn and initial.failed_evidence and decision.outcome != "positive":
+                evidence_retry.queue(db, post_id, initial.failed_evidence)
             db.execute(
                 "INSERT OR REPLACE INTO qualification_history VALUES(?,?,?,?)",
                 (post_id, trial.generation, trial.phase, decision.outcome),
@@ -620,6 +656,7 @@ def recovery_batch(db, args, posts, mode):
             """
             WITH runs AS (
                 SELECT generation,phase FROM qualification_history WHERE post=:post AND outcome<>'error'
+                    AND phase<>'evidence_research'
                 UNION ALL SELECT generation,'paired' FROM pairs WHERE model=:model AND post=:post
             ), exposures AS (
                 SELECT e.generation,e.incumbent,e.challenger,r.phase
@@ -647,7 +684,13 @@ def recovery_batch(db, args, posts, mode):
         if eligible:
             targets[pid] = post
     if not targets:
-        return None
+        targets = evidence_retry.eligible(db, args.model, generation, posts)
+        if not targets:
+            return None
+        trial = rsi.Trial(
+            generation, args.model, evidence_retry.INSTRUCTION, "", evidence_retry.PHASE
+        )
+        return targets, evidence_retry.WORK_KEY, trial
     trial = rsi.Trial(generation, args.model, policy, "", "recovery")
     return targets, key, trial
 
@@ -815,6 +858,13 @@ def batch(db, args):
                         assigned_process, post, args.log, trial, mode, arm, corpus
                     )
                     assigned_jobs[job] = arm
+                elif trial.phase == evidence_retry.PHASE:
+                    previous = db.execute(
+                        "SELECT draft FROM evidence_retries WHERE post=?", (post_id,)
+                    ).fetchone()[0]
+                    job = pool.submit(
+                        research_failed_evidence, post, args.log, previous
+                    )
                 elif corpus is None:
                     job = pool.submit(process, post, args.log, trial, paired, mode)
                 else:
@@ -887,6 +937,7 @@ def run(args):
         initialize(db)
         if args.learn_from_feedback:
             restore_qualification_history(db, args.log)
+            evidence_retry.import_logs(db, getattr(args, "evidence_history", []))
         os.environ["NOTE_MODEL_NAME"] = args.model
         if not args.public_corpus and not model_api_key():
             raise SystemExit("Model credential missing")
@@ -957,6 +1008,13 @@ if __name__ == "__main__":
         help="Trial a verified source record before composition",
     )
     parser.add_argument("--publish-when-admitted", action="store_true")
+    parser.add_argument(
+        "--evidence-history",
+        type=Path,
+        action="append",
+        default=[],
+        help="Import drafts rejected by evidence verification from a previous qualification log",
+    )
     parser.add_argument(
         "--learn-from-feedback",
         action="store_true",

@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import compete
+import evidence_retry
 import public_corpus
 import quality
 import rsi
@@ -473,6 +474,130 @@ class CompetitionTests(TestCase):
             (trial.generation,),
         )
         self.assertIsNone(recover())
+
+    @patch("rsi_feedback.diagnose", return_value=[])
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.fetch")
+    @patch("compete.submit_note", return_value={"data": {"id": "10101"}})
+    @patch("compete.evaluate", return_value=0.7)
+    @patch("compete.research_post_and_write_note")
+    def test_failed_evidence_is_researched_once_and_reconciled_outside_trial(
+        self, research, score, submit, fetch, notes, diagnose
+    ):
+        from data_models import NoteResult
+
+        self.args.model, self.args.public_corpus, self.args.learn_from_feedback = (
+            "fixture",
+            False,
+            True,
+        )
+        trial = rsi.policy(self.db, "fixture")
+        self.db.execute("UPDATE experiments SET phase='quality'")
+        old = "A historical draft which failed verification."
+        note = public_corpus.match(self.post, [self.entry])
+        failure = NoteResult(
+            post=self.post, draft=old, refusal="DRAFT FAILED EVIDENCE CHECK"
+        )
+        research.return_value = failure
+        rejected = compete.assess(self.post, self.log, mode="test")
+        compete.remember(
+            self.db,
+            "test",
+            self.post,
+            trial,
+            (rejected, None, None, rejected),
+            learn=True,
+        )
+        # This case has already exhausted ordinary recovery.
+        key = (
+            "test/fixture/recovery/"
+            + compete.sha256(trial.challenger.encode()).hexdigest()[:12]
+        )
+        self.db.execute("INSERT INTO work VALUES(?,'55',NULL)", (key,))
+        self.db.execute(
+            "INSERT INTO quality_assignments(generation,mode,post) VALUES(?,'test','55')",
+            (trial.generation,),
+        )
+        self.assertIsNone(
+            compete.recovery_batch(self.db, self.args, [self.post], "test")
+        )
+        self.assertIsNone(
+            compete.recovery_batch(self.db, self.args, [self.post], "public")
+        )
+        self.db.execute("DELETE FROM quality_assignments")
+        fetch.return_value = ("test", [self.post], None)
+        research.return_value = NoteResult(post=self.post, note=note)
+        compete.batch(self.db, self.args)
+        self.assertIn(old, research.call_args.kwargs["research_hint"])
+        score.assert_called_once_with(self.log, note)
+        submit.assert_called_once_with(note, test_mode=True)
+        self.assertEqual(
+            evidence_retry.results(self.db)["official_three_high"][
+                "pending_or_unknown"
+            ],
+            1,
+        )
+        self.db.execute("INSERT INTO official_quality VALUES('test','55',1,NULL,0)")
+        report = evidence_retry.results(self.db)
+        self.assertEqual(
+            (
+                report["attempted_posts"],
+                report["drafted_posts"],
+                report["official_three_high"]["successful"],
+            ),
+            (1, 1, 1),
+        )
+        evidence_retry.queue(self.db, "55", old)
+        self.assertIsNone(
+            self.db.execute(
+                "SELECT draft FROM evidence_retries WHERE post='55'"
+            ).fetchone()[0]
+        )
+        compete.batch(self.db, self.args)
+        submit.assert_called_once()
+        self.assertEqual(self.db.execute("SELECT count(*) FROM pairs").fetchone()[0], 0)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM quality_assignments").fetchone()[0], 0
+        )
+
+    def test_seed_only_failed_test_drafts_and_retry_transient_errors(self):
+        sample = {
+            "event": "decision",
+            "post_id": "55",
+            "draft": "unverified",
+            "outcome": "DRAFT FAILED EVIDENCE CHECK",
+        }
+        self.log.write_text(
+            "\n".join(
+                json.dumps(e)
+                for e in [
+                    sample,
+                    dict(sample, post_id="pub", mode="public"),
+                    dict(sample, post_id="passed", outcome="model_pass"),
+                ]
+            )
+            + "\n{"
+        )
+        evidence_retry.import_logs(self.db, [self.log, self.log])
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM evidence_retries").fetchone()[0], 1
+        )
+        self.db.execute("INSERT INTO work VALUES('test/fixture','55',NULL)")
+        self.db.execute(
+            "INSERT INTO work VALUES(?,'55',?)",
+            (evidence_retry.WORK_KEY, time.time() + 90),
+        )
+        evidence_retry.finish(self.db, "55", compete.Draft("error"))
+        self.assertFalse(evidence_retry.eligible(self.db, "fixture", 1, [self.post]))
+        self.db.execute(
+            "UPDATE work SET retry_at=0 WHERE mode=?", (evidence_retry.WORK_KEY,)
+        )
+        self.assertTrue(evidence_retry.eligible(self.db, "fixture", 1, [self.post]))
+        evidence_retry.finish(
+            self.db, "55", compete.Draft("nonpositive", generated=True)
+        )
+        evidence_retry.import_logs(self.db, [self.log])
+        self.assertFalse(evidence_retry.eligible(self.db, "fixture", 1, [self.post]))
 
     def test_unpaired_completed_work_can_be_recovered_without_entering_quality_trial(
         self,

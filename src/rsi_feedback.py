@@ -271,6 +271,12 @@ def operational(directory, mode):
                             if k in row
                         }
                     )
+                    if row.get("dimension") == "verification_gap_research":
+                        design_replays[-1]["gap_counts_on_at_least_three_posts"] = {
+                            reason: n
+                            for reason, n in row.get("gap_counts", {}).items()
+                            if isinstance(n, int) and n >= 3
+                        }
         feedback["source_reread_replay_on_rejected_drafts"] = sorted(
             replays, key=lambda r: r["at"]
         )[-4:]
@@ -377,6 +383,16 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
     ]
     if mode == "test":
         quality = receipts.get("recent_triple_high", {})
+        if retry := receipts.get("failed_evidence_research"):
+            ratings = retry["official_three_high"]
+            lines += [
+                (
+                    f"Re-research on evidence failures covered {retry['attempted_posts']} posts, "
+                    f"generated drafts on {retry['drafted_posts']}, and yielded {ratings['successful']} three-High "
+                    f"notes from {ratings['resolved']} evaluated submissions, with {ratings['pending_or_unknown']} pending."
+                ),
+                "",
+            ]
     else:
         quality = receipts.get("crh_at_72h", {})
     if quality:
