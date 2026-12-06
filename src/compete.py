@@ -272,6 +272,8 @@ def sync(db, log, mode):
         metrics["public_media_yield"] = public_media.summarize(db, log, START, END, time.time())
         if media_replays := rsi_feedback.public_media_replays(log.parent):
             metrics["public_media_replays"] = media_replays
+        if query_replays := rsi_feedback.reader_query_replays(log.parent):
+            metrics["reader_query_replays"] = query_replays
         metrics["public_evidence_retry"] = public_evidence_retry.results(db, START, END, time.time())
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
         metrics["weekly_prize_activity"] = quality.weekly_prize_activity(db, START, END, time.time())
@@ -424,6 +426,7 @@ def assess(
         use_attached_media=strategy.use_attached_media,
         separate_research=strategy.separate_research,
         search_recipe=strategy.search_recipe,
+        reader_query=strategy.reader_query,
         rejected=rejected,
         claim_first=True,
         image_inputs=image_inputs,
@@ -483,7 +486,7 @@ def assess(
         verified=result.note is not None,
         **({"draft_ranker_shadow": shadow} if shadow else {}),
         **({"preliminary_source_urls": len(set(research_urls))}
-           if strategy.search_recipe and rejected is None else {}),
+           if (strategy.search_recipe or strategy.reader_query and reader_suggestions(post)) and rejected is None else {}),
         **({"preliminary_queries": query_counts} if query_counts else {}),
         score=score,
         **verification,
@@ -1218,9 +1221,13 @@ def batch(db, args):
                 )
                 == challenger
             )
+            reader_query_only = (
+                incumbent.reader_query != challenger.reader_query
+                and replace(incumbent, reader_query=challenger.reader_query) == challenger
+            )
             for post_id, post in candidates.items():
                 eligible = (not media_only or bool(attached_images(post))) and (
-                    not suggestions_only or bool(reader_suggestions(post))
+                    not (suggestions_only or reader_query_only) or bool(reader_suggestions(post))
                 )
                 tested = db.execute(
                     "SELECT 1 FROM pairs WHERE model=? AND post=?",

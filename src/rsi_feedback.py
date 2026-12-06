@@ -221,32 +221,49 @@ def diagnosed_groups(db, model, mode):
     ]
 
 
-def public_media_replays(directory):
-    fields = (
-        "at",
-        "model",
-        "parent_generation",
-        "population",
-        "endpoint",
-        "eligible_visible",
-        "selected",
-        "excluded_prior_selections",
-        "comparable",
-        "errors",
-        "wins",
-        "losses",
-        "incumbent_positive",
-        "challenger_positive",
-        "arm_drafted",
-        "arm_outcomes",
-    )
+def completed_replays(directory, pattern, event, fields):
     finished = [
         {k: row[k] for k in fields if k in row}
-        for path in (directory / "replays").glob("public-media-*.jsonl")
+        for path in (directory / "replays").glob(pattern)
         for row in read_events(path)
-        if row.get("event") == "public_media_replay_result"
+        if row.get("event") == event and row.get("at")
     ]
     return sorted(finished, key=lambda row: row["at"])[-4:]
+
+
+def reader_query_replays(directory):
+    return completed_replays(
+        directory,
+        "reader-query-*.jsonl",
+        "reader_query_replay_result",
+        ("at", "model", "parent_generation", "groups", "prior_selections_excluded"),
+    )
+
+
+def public_media_replays(directory):
+    return completed_replays(
+        directory,
+        "public-media-*.jsonl",
+        "public_media_replay_result",
+        (
+            "at",
+            "model",
+            "parent_generation",
+            "population",
+            "endpoint",
+            "eligible_visible",
+            "selected",
+            "excluded_prior_selections",
+            "comparable",
+            "errors",
+            "wins",
+            "losses",
+            "incumbent_positive",
+            "challenger_positive",
+            "arm_drafted",
+            "arm_outcomes",
+        ),
+    )
 
 
 def operational(directory, mode):
@@ -524,6 +541,7 @@ DIMENSIONS = (
     "use_request_suggestions",
     "separate_research",
     "open_citations",
+    "reader_query",
 )
 
 
@@ -560,6 +578,9 @@ def design(
         "an explicit reusable method to construct 1-2 queries for an evidence-finding pass run "
         "before normal writing and independent verification. For instruction, give one reusable "
         "writing or research instruction. For boolean dimensions, use change 'on' or 'off'. "
+        "reader_query adds untrusted reader clues to preliminary query planning on posts with suggestions. "
+        "Use this option to test retrieval of primary records. Only the retrieved leads go to the writer "
+        "unless the separate use_request_suggestions option is already enabled. "
         "open_citations explicitly asks verification to inspect each cited URL. Tool actions and "
         "re-review decisions describe verification behavior; evaluate its helpful yield in fresh trials. "
         "Avoid rewording a previously unsuccessful idea. Prefer an untested mechanism when prior "
@@ -606,6 +627,7 @@ def describe_policy(encoded):
         parts.append("Search procedure — " + policy["search_recipe"])
     for key, label in (
         ("use_request_suggestions", "Use reader search leads."),
+        ("reader_query", "Use reader clues when planning searches for primary records."),
         ("use_attached_media", "Inspect labeled attachments."),
         ("separate_research", "Compose from a source record."),
         (
@@ -735,6 +757,18 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             ]
     else:
         quality = receipts.get("crh_at_72h", {})
+        for comparison in receipts.get("reader_query_replays", []):
+            if comparison["model"] != model:
+                continue
+            for group, data in comparison["groups"].items():
+                if data["selected"]:
+                    text, clues = (data["arms"][k] for k in ("post_only", "reader_clues"))
+                    lines.append(
+                        f"Query planning on {data['selected']} {group} posts returned a source on "
+                        f"{text['returned_source']} with the post and {clues['returned_source']} with reader clues. "
+                        f"In {data['comparable']} complete pairs, verified positive prechecks were "
+                        f"{data['incumbent_positive']} and {data['challenger_positive']}, respectively."
+                    )
         for comparison in receipts.get("public_media_replays", []):
             if comparison["model"] == model:
                 drafted = comparison["arm_drafted"]

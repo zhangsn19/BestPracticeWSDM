@@ -176,6 +176,24 @@ class WriterSmokeTest(TestCase):
         self.assertIsNone(result.note)
         self.assertEqual(result.error, "Evidence check failed (TimeoutError)")
 
+    def test_reader_queries_reach_planner_and_do_not_route_raw_clues_to_verification(self):
+        clue = "fictional reader clue"
+        self.post.note_request_suggestions = [{"suggestion":clue}]
+        self.search.side_effect = [
+            {"queries":["public catalogue"]},{"url":"https://example.org/archive","finding":"retrieved finding"},
+            self.draft,{"supported":True},
+        ]
+        self.assertIsNotNone(research_post_and_write_note(self.post, reader_query=True).note)
+        prompts = [c.args[0] for c in self.search.call_args_list]
+        self.assertEqual([clue in p for p in prompts],[True,False,False,False])
+        self.assertIn("retrieved finding",prompts[2])
+        self.assertNotIn("retrieved finding",prompts[3])
+        self.post.note_request_suggestions = []
+        self.search.reset_mock()
+        self.search.side_effect = [self.draft,{"supported":False}]
+        self.assertIsNone(research_post_and_write_note(self.post, reader_query=True).note)
+        self.assertEqual(self.search.call_count,2)
+
     def test_reader_leads_only_reach_research_when_enabled(self):
         self.post.note_request_suggestions = [{"suggestion": "fictional reader observation"}]
         self.search.side_effect = [self.draft, {"supported": True}, self.draft, {"supported": True}]
