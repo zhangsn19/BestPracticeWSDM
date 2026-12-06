@@ -103,7 +103,11 @@ class SubmittedScoreTests(TestCase):
         add("public", "at_cutoff", start, None, [(-3, 0.5, "match")])
         add("public", "young", now - 3600, None, [(-3, 0.7, "match")])
         add("public", "unlinked", start, None, [(2, 0.99, "match"), (-2, 0.3, "wrong")])
+        for post, at in (("a", start-day), ("at_cutoff", start), ("young", now-3600)):
+            db.execute("INSERT INTO public_feed_impressions VALUES(?,?,?,NULL)", (post, at-20, at-120))
+        events.append(dict(next(e for e in events if e["post_id"] == "young")))
         for event in events:
+            event["outcome"] = "positive" if event["score"] > 0 else "nonpositive"
             event["draft_ranker_shadow"] = {
                 "model_id": "fixture",
                 "value": 1.0,
@@ -121,6 +125,13 @@ class SubmittedScoreTests(TestCase):
             )
         )
         report = audit(db, log, start, compete.END, now)
+        timings = report["public_delivery_seconds"]
+        self.assertEqual(timings["before_scoring"]["seconds"]["first_seen_to_note_creation"]["median"], 20)
+        self.assertEqual(timings["scoring"]["coverage"]["multiple_matching_positives"], 1)
+        self.assertEqual(timings["scoring"]["coverage"]["timed"], 1)
+        self.assertEqual(timings["scoring"]["seconds"]["post_creation_to_first_seen"]["median"], 100)
+        self.assertEqual(timings["scoring"]["seconds"]["first_seen_to_positive"]["median"], 17)
+        self.assertEqual(timings["scoring"]["seconds"]["positive_to_note_creation"]["median"], 3)
         shadow = report["draft_ranker_shadow"]["fixture"]
         self.assertEqual(
             shadow["coverage"]["public"]["posts_with_multiple_versions"], 1

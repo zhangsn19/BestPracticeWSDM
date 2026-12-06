@@ -47,6 +47,8 @@ X 一旦开放正式 feed，writer 就持续写正式 Note，包括计分前。�
 
 `public_media_yield` 按原帖有附件、无附件和未知分别统计新到帖、研究帖、起草帖和正式回执。可用图片包括原帖、引用和回复里的照片或视频封面。传入研究流程的图片按帖去重，同一帖的线上策略、对照或补查任一调用带图即计一次。到达、研究和提交按各自发生时间区分计分前和计分期。当前 CRH 与提交后 72–84 小时的评级分别记录。
 
+`score_outcomes.py` 的 `public_delivery_seconds` 将正式提交分为原帖创建至首次观测、首次观测至同稿通过预评、通过预评至 X 创建 Note 三段。相同正文有多次正预评时单列。历史对照 `src/public_timing.py` 在同一帖子上选取一小时内两位 API 作者的注释，在多个帖子间配平这两位作者谁先发，再比较各自 72 小时内首次非 NMR 状态为 CRH 的数量。可用 `--help` 查看归档参数，汇总存为 `.run/public-timing.json` 供后续 RSI 读取。
+
 启用 `--learn-from-feedback --compare-media` 时，RSI 可以根据实际附件覆盖和过去单独测试媒体输入的配对结果，提出“开启或关闭图片输入”这一项变化。在仍可见、未投稿且证据补查后仍无法核实的正式帖上，用 `src/replay_public_media.py --model MODEL --log .run/replays/public-media-RUN.jsonl` 比较附图与纯文本研究。两组使用相同检索、核验和 X 预评。回放仅记录结果，正式 writer 在新帖子上检验策略并跟踪人评。
 
 领奖活跃度要求是八个正式计分周中至少六周各提交 100 条。公开回执里的 `weekly_prize_activity` 用正式 Note ID 的创建时间归周，给出各周已确认条数、距 100 条的差额和已达标周数。总榜按计分期 CRH 总数排序，同分时先比较投稿总数，较少者优先。[赛事排名与领奖规则](https://wsdmcup2027.github.io/)

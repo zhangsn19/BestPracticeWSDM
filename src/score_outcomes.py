@@ -15,6 +15,54 @@ from quality import PUBLIC_AGE, rate
 from retry_yield import read_events
 
 
+def delivery_summary(rows, intake, positive_times, start, end):
+    report = {}
+    for name, lower, upper in (("before_scoring", 0, start), ("scoring", start, end)):
+        coverage = Counter()
+        durations = defaultdict(list)
+        for mode, post, at, local, receipt, _ in rows:
+            if mode != "public" or not lower <= at < upper:
+                continue
+            coverage["confirmed"] += 1
+            if not (local and local == receipt):
+                coverage["without_exact_receipt_text"] += 1
+                continue
+            times = intake.get(post)
+            if times is None or not 0 <= times[0] <= times[1] <= at:
+                coverage["missing_or_inconsistent_intake"] += 1
+                continue
+            created, seen = times
+            checks = [
+                s
+                for s in positive_times.get((mode, post, receipt), ())
+                if seen <= s <= at
+            ]
+            if len(checks) != 1:
+                coverage[
+                    "multiple_matching_positives" if checks else "no_matching_positive"
+                ] += 1
+                continue
+            approved = checks[0]
+            coverage["timed"] += 1
+            durations["post_creation_to_first_seen"].append(seen - created)
+            durations["first_seen_to_positive"].append(approved - seen)
+            durations["positive_to_note_creation"].append(at - approved)
+            durations["first_seen_to_note_creation"].append(at - seen)
+        report[name] = {
+            "coverage": {"confirmed": 0, "timed": 0, **coverage},
+            "seconds": {
+                k: {
+                    "n": len(values),
+                    "min": round(min(values), 3),
+                    "median": round(median(values), 3),
+                    "max": round(max(values), 3),
+                }
+                for k, values in durations.items()
+            },
+        }
+    return report
+
+
 def audit(db, log, start, end, now):
     rows = db.execute(
         """SELECT s.mode,s.post,s.at,s.draft_digest,s.receipt_digest,q.value FROM submissions s
@@ -24,6 +72,7 @@ def audit(db, log, start, end, now):
     ).fetchall()
     at_by_text = {(m, p, receipt): at for m, p, at, _, receipt, _ in rows if receipt}
     prechecks = defaultdict(set)
+    positive_times = defaultdict(list)
     shadow_texts = defaultdict(set)
     reference, frozen = qualification_ranker_reference.read(log.parent)
     receipt_predictions = defaultdict(lambda: defaultdict(set))
@@ -60,6 +109,8 @@ def audit(db, log, start, end, now):
                     )
         if prior and type(score) in (float, int) and math.isfinite(score):
             prechecks[key].add(score)
+            if key[0] == "public" and score > 0 and event.get("outcome") == "positive":
+                positive_times[key].append(timestamp.timestamp())
 
     first_public = min((r[2] for r in rows if r[0] == "public"), default=math.inf)
     samples = defaultdict(list)
@@ -107,6 +158,15 @@ def audit(db, log, start, end, now):
         "selection": "Positive qualification scores from exact receipt-text matches before the first confirmed public note. Compare the serving gate (>0) and scores strictly above this median.",
         "endpoint": "Joint three High for test notes and CRH observed at 72–84 hours for mature public submissions. Only confirmed submissions can have an official outcome here.",
     }
+    intake = {
+        p: (created, seen)
+        for p, created, seen in db.execute(
+            "SELECT post,created,seen_at FROM public_feed_impressions"
+        )
+    }
+    report["public_delivery_seconds"] = delivery_summary(
+        rows, intake, positive_times, start, end
+    )
     shadow = {}
     if reference:
         report["qualification_draft_ranker_reference"] = reference

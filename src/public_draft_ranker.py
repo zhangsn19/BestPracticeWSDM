@@ -58,7 +58,7 @@ def features(summary, sources):
     )
 
 
-def select_pairs(rows):
+def select_pairs(rows, *, different_text=True, minimum_gap_ms=0):
     by_post = defaultdict(list)
     for note in rows:
         by_post[note.post].append(note)
@@ -67,7 +67,8 @@ def select_pairs(rows):
         candidates = (
             (a, b)
             for a, b in combinations(sorted(notes, key=lambda n: (n.at, n.note)), 2)
-            if a.writer != b.writer and b.at - a.at <= HOUR and a.summary != b.summary
+            if a.writer != b.writer and minimum_gap_ms <= b.at - a.at <= HOUR
+            and (not different_text or a.summary != b.summary)
         )
         closest = min(
             candidates,

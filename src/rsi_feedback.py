@@ -350,6 +350,22 @@ def operational(directory, mode):
         except (ValueError, TypeError, KeyError):
             pass
     if mode == "public":
+        timing_path = directory / "public-timing.json"
+        if timing_path.is_file():
+            try:
+                timing = json.loads(timing_path.read_text())
+                feedback["same_post_publication_timing"] = {
+                    key: timing[key] for key in ("snapshot", "endpoint", "method", "limits",
+                                                  "api_timely_notes_without_status", "period_bounds_ms")
+                }
+                for period in ("earlier_period", "later_period"):
+                    group = timing[period]
+                    feedback["same_post_publication_timing"][period] = {
+                        "all": group["overall"]["balanced"], "identical_urls": group["identical_urls"]["balanced"],
+                        "by_gap": {k: v["balanced"] for k, v in group["by_posting_gap"].items()},
+                    }
+            except (TypeError, KeyError, ValueError):
+                feedback.pop("same_post_publication_timing", None)
         for filename, key in (
             ("public-rating-lag.json", "public_rating_lag_benchmark"),
             ("public-api-writer-rating-lag.json", "api_writer_rating_lag_benchmark"),
