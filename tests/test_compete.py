@@ -127,6 +127,20 @@ class CompetitionTests(TestCase):
             rsi.policy(second, "fixture", propose=lambda *args: "variant").incumbent, ""
         )
 
+    def test_research_trial_resumes_and_preserves_prior_policy(self):
+        media_id = '{"instruction": "", "use_request_suggestions": false, "use_attached_media": true}'
+        first = rsi.policy(self.db, "fixture", compare_media=True)
+        self.assertEqual(first.challenger, media_id)
+        resume = rsi.policy(self.db, "fixture", compare_media=True, compare_research=True)
+        self.assertEqual(first, resume)
+        self.db.execute("UPDATE experiments SET phase='promoted'")
+        second = rsi.policy(self.db, "fixture", compare_media=True, compare_research=True)
+        self.assertEqual(second.incumbent, media_id)
+        treatment = rsi.ResearchStrategy.decode(second.challenger)
+        self.assertEqual(treatment, rsi.ResearchStrategy("", use_attached_media=True, separate_research=True))
+        self.assertEqual(rsi.ResearchStrategy.decode(media_id).encode(), media_id)
+        self.assertEqual(rsi.ResearchStrategy.decode("legacy hint"), rsi.ResearchStrategy("legacy hint"))
+
     def test_local_corpus_rejects_unmatched_context(self):
         corpus = [self.entry]
         self.assertIsNotNone(public_corpus.match(self.post, corpus))

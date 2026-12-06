@@ -82,6 +82,7 @@ class ResearchStrategy:
     instruction: str
     use_request_suggestions: bool = False
     use_attached_media: bool = False
+    separate_research: bool = False
 
     @classmethod
     def decode(cls, policy):
@@ -95,11 +96,15 @@ class ResearchStrategy:
                     value["instruction"],
                     value.get("use_request_suggestions") is True,
                     value.get("use_attached_media") is True,
+                    value.get("separate_research") is True,
                 )
         return cls(policy)
 
     def encode(self):
-        return json.dumps(asdict(self), ensure_ascii=False)
+        data = asdict(self)
+        if not self.separate_research:
+            del data["separate_research"]  # Keep existing policy IDs stable.
+        return json.dumps(data, ensure_ascii=False)
 
 
 def research_settings(policy):
@@ -160,7 +165,15 @@ def reflect(parent, history, feedback):
     raise ValueError("Reflector proposed a previously tried strategy")
 
 
-def policy(db, model, feedback=None, propose=reflect, first=FIRST, compare_media=False):
+def policy(
+    db,
+    model,
+    feedback=None,
+    propose=reflect,
+    first=FIRST,
+    compare_media=False,
+    compare_research=False,
+):
     latest = db.execute(
         "SELECT * FROM experiments WHERE model=? ORDER BY generation DESC LIMIT 1",
         (model,),
@@ -210,19 +223,20 @@ def policy(db, model, feedback=None, propose=reflect, first=FIRST, compare_media
             else ""
         )
         base = ResearchStrategy.decode(parent)
-        media = (
-            replace(base, use_attached_media=True).encode()
-            if compare_media and not base.use_attached_media
-            else None
-        )
-        if (
-            media
-            and not db.execute(
-                "SELECT 1 FROM experiments WHERE model=? AND challenger=? LIMIT 1",
-                (model, media),
-            ).fetchone()
-        ):
-            challenger = media
+        interventions = []
+        if compare_media and not base.use_attached_media:
+            interventions.append(replace(base, use_attached_media=True))
+        if compare_research and not base.separate_research:
+            interventions.append(replace(base, separate_research=True))
+        used = {
+            ResearchStrategy.decode(r[0])
+            for r in db.execute(
+                "SELECT challenger FROM experiments WHERE model=?", (model,)
+            )
+        }
+        intervention = next((s for s in interventions if s not in used), None)
+        if intervention:
+            challenger = intervention.encode()
         else:
             challenger = propose(parent, history, feedback or {}) if latest else first
         if challenger is None:
@@ -232,7 +246,9 @@ def policy(db, model, feedback=None, propose=reflect, first=FIRST, compare_media
                 "INSERT INTO experiments(model,parent,incumbent,challenger,phase) VALUES(?,?,?,?,'screen')",
                 (model, latest["generation"] if latest else None, parent, challenger),
             )
-        return policy(db, model, feedback, propose, first, compare_media)
+        return policy(
+            db, model, feedback, propose, first, compare_media, compare_research
+        )
     return Trial(**{k: latest[k] for k in Trial.__annotations__})
 
 

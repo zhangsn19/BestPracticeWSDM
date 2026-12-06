@@ -51,6 +51,50 @@ class WriterSmokeTest(TestCase):
         self.assertEqual(research_post_and_write_note(self.post).refusal, "NO NOTE NEEDED")
         self.search.assert_called_once()
 
+    def test_source_record_restricts_citations_and_verifies_independently(self):
+        library_url = "https://example.org/calendar"
+        record = {
+            "decision": "WRITE NOTE",
+            "post_claim": "The library opens on Monday.",
+            "material_difference": "The first opening is Tuesday.",
+            "sources": [{"url": library_url, "support": "Tuesday is the first open day."}],
+        }
+        for supported in (False, True):
+            with self.subTest(supported=supported):
+                self.search.reset_mock()
+                self.search.side_effect = [record, self.draft, {"supported": supported}]
+                result = research_post_and_write_note(self.post, separate_research=True)
+                self.assertEqual(result.note is not None, supported)
+                research, compose, verify = self.search.call_args_list
+                self.assertTrue(research.kwargs.get("search", True))
+                self.assertFalse(compose.kwargs["search"])
+                self.assertTrue(verify.kwargs.get("search", True))
+                self.assertNotIn(record["sources"][0]["support"], verify.args[0])
+        self.search.reset_mock()
+        wrong_source = self.draft["note_text"].replace(library_url, library_url + "-other")
+        self.search.side_effect = [record, dict(self.draft, note_text=wrong_source)]
+        rejected = research_post_and_write_note(self.post, separate_research=True)
+        self.assertIsNone(rejected.note)
+        self.assertEqual(rejected.draft, wrong_source)
+        self.assertEqual(self.search.call_count, 2)
+
+    def test_research_abstention_and_malformed_response(self):
+        for record, refusal in (
+            ({"decision": "NO NOTE NEEDED"}, "NO NOTE NEEDED"),
+            ({"decision": "WRITE NOTE", "post_claim": "one", "material_difference": "two",
+              "sources": []}, "NOT ENOUGH EVIDENCE"),
+            ({"decision": "WRITE NOTE"}, None),
+        ):
+            with self.subTest(record=record):
+                self.search.reset_mock()
+                self.search.return_value = record
+                result = research_post_and_write_note(self.post, separate_research=True)
+                self.assertIsNone(result.note)
+                self.assertIsNone(result.draft)
+                self.assertEqual(result.refusal, refusal)
+                self.assertEqual(result.error is not None, refusal is None)
+                self.search.assert_called_once()
+
     def test_provider_failure_never_produces_note(self):
         self.search.side_effect = [self.draft, TimeoutError()]
         result = research_post_and_write_note(self.post)

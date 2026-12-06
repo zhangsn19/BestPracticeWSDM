@@ -172,6 +172,7 @@ def assess(post, log, hint="", rejected=None, mode="test"):
         research_hint=strategy.instruction,
         use_request_suggestions=strategy.use_request_suggestions,
         use_attached_media=strategy.use_attached_media,
+        separate_research=strategy.separate_research,
         rejected=rejected,
         claim_first=True,
     )
@@ -536,6 +537,7 @@ def batch(db, args):
                     args.model,
                     setting(db, "feedback_" + mode),
                     compare_media=getattr(args, "compare_media", False),
+                    compare_research=getattr(args, "compare_research", False),
                 )
         except Exception as exc:
             latest = db.execute(
@@ -659,6 +661,8 @@ def run(args):
             event="started",
             model=args.model,
             live_enabled=args.publish_when_admitted,
+            compare_media=args.compare_media,
+            compare_research=args.compare_research,
         )
         delay = 15
         while time.time() < END:
@@ -702,6 +706,11 @@ if __name__ == "__main__":
         "--compare-media",
         action="store_true",
         help="Trial X image inputs with a vision-capable backend",
+    )
+    parser.add_argument(
+        "--compare-research",
+        action="store_true",
+        help="Trial a verified source record before composition",
     )
     parser.add_argument("--publish-when-admitted", action="store_true")
     parser.add_argument("--once", action="store_true")
