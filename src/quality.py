@@ -61,13 +61,20 @@ def admission_window(notes):
     }
 
 
+def receipt_status(note):
+    """X returns the current rating in status. Older receipts can nest it in info."""
+    return note.get("status") or (note.get("info") or {}).get("rating_status") or "unknown"
+
+
 def rating_label(value):
     key = "".join(c for c in (value or "").lower() if c.isalnum())
     return {
         "currentlyratedhelpful": "CRH",
+        "ratedhelpful": "CRH",
         "helpful": "CRH",
         "crh": "CRH",
         "currentlyratednothelpful": "CRNH",
+        "ratednothelpful": "CRNH",
         "nothelpful": "CRNH",
         "crnh": "CRNH",
         "needsmoreratings": "NMR",
@@ -125,7 +132,7 @@ def initialize(db):
 
 
 def observe_receipt(db, note, mode, post, age):
-    rating = rating_label((note.get("info") or {}).get("rating_status"))
+    rating = rating_label(receipt_status(note))
     if mode == "test":
         value = triple_high(note)
     else:

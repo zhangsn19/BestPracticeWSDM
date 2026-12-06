@@ -167,7 +167,9 @@ class CompetitionTests(TestCase):
         }
         scored = {
             "id": official_id(at),
-            "info": {"post_id": "new", "rating_status": "NMR"},
+            "info": {"post_id": "new"},
+            "status": "needs_more_ratings",
+            "scoring_status": {"has_access": False},
         }
         fetch.return_value = [before, scored]
         with patch("compete.time.time", return_value=at + 60):
@@ -177,12 +179,17 @@ class CompetitionTests(TestCase):
                 ],
                 0,
             )
+        self.assertEqual(
+            self.db.execute("SELECT rating FROM submissions WHERE mode='public' AND post='new'").fetchone()[0],
+            "needs_more_ratings",
+        )
         with patch("compete.time.time", return_value=at + 2 * 3600):
-            scored["info"]["rating_status"] = "CURRENTLY_RATED_HELPFUL"
+            scored["status"] = "currently_rated_helpful"
             compete.sync(self.db, self.log, "public")
         with patch("compete.time.time", return_value=at + 4 * 3600):
-            scored["info"]["rating_status"] = "CRNH"
+            scored["status"] = "CRNH"
             final = compete.sync(self.db, self.log, "public")
+        self.assertEqual(final["scoring_window_ratings"], {"CRNH": 1})
         self.assertEqual(
             final["reader_feedback"]["scoring_window"]["notes_with_access"], 0
         )
@@ -197,16 +204,16 @@ class CompetitionTests(TestCase):
             },
         )
         with patch("compete.time.time", return_value=at + quality.PUBLIC_AGE + 1):
-            scored["info"]["rating_status"] = "NMR"
+            scored["status"] = "NMR"
             young = compete.sync(self.db, self.log, "public")
             self.assertEqual(
                 young["week_followup"]["scoring_window"]["seven_day_crh"]["submitted"],
                 0,
             )
         with patch("compete.time.time", return_value=at + quality.PUBLIC_WEEK + 1):
-            scored["info"]["rating_status"] = "CRH"
+            scored["status"] = "CRH"
             final = compete.sync(self.db, self.log, "public")
-            scored["info"]["rating_status"] = "CRNH"
+            scored["status"] = "CRNH"
             replay = compete.sync(self.db, self.log, "public")
         followup = final["week_followup"]["scoring_window"]
         self.assertEqual(followup, replay["week_followup"]["scoring_window"])

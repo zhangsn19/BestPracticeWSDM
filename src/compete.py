@@ -204,7 +204,7 @@ def sync(db, log, mode):
                 continue
             receipt_text = info.get("text")
             digest = sha256(receipt_text.encode()).hexdigest() if receipt_text else None
-            rating = info.get("rating_status") or "unknown"
+            rating = quality.receipt_status(note)
             quality.observe_receipt(
                 db, note, mode, str(post), time.time() - receipt_time(note)
             )
@@ -314,7 +314,7 @@ def sync(db, log, mode):
         )
         metrics["scoring_window_ratings"] = dict(
             Counter(
-                (n.get("info") or {}).get("rating_status") or "unknown"
+                quality.receipt_status(n)
                 for n in notes
                 if START <= receipt_time(n) < END
             )
