@@ -26,6 +26,7 @@ import research_trait
 import revision_pilot
 import rsi
 import rsi_feedback
+import score_outcomes
 import score_retry
 from check_scores import _evaluation_outcomes, get_notes_written
 from cnapi.get_api_eligible_posts import get_eligible_page, get_posts_eligible_for_notes
@@ -1005,6 +1006,9 @@ def batch(db, args):
                 latest = rsi.latest_trial(db, args.model, mode) if learn else None
                 if learn and (not latest or latest.phase in ("retained", "promoted")):
                     feedback.update(rsi_feedback.operational(args.log.parent, mode))
+                    feedback["submitted_precheck_outcomes"] = score_outcomes.audit(
+                        db, args.log, START, END, time.time()
+                    )
                 trial = rsi.policy(
                     db,
                     args.model,

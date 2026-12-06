@@ -5,6 +5,8 @@ description: Improve a WSDM Cup Community Notes writer from experiment traces, t
 
 ### Establish the current state
 
+Run `src/score_outcomes.py` with the repository Python to compare the X precheck of the exact submitted text with its official outcome. It reports qualification three High and mature public CRH separately, splits positive scores at the linked qualification median, and counts unlinked receipts and notes awaiting observation. A stricter gate trades the known helpful notes in the lower band against any change in success per submission. Use early public receipts and a fresh prospective comparison when deciding whether to change it.
+
 Read `crh_by_initial_impressions` in public receipts to compare 72–84 hour ratings with the post's impressions when the writer first selected it for research. Check post age at observation, missing impressions, NMR counts and the number with a recorded rating. The pre-scoring and scoring cohorts use submission time. Use a prospective comparison to evaluate any change in candidate priority. [Contest engagement guidance](https://wsdmcup2027.github.io/tips.html#engagement)
 
 In public screening and confirmation, the model writer queues the serving decision and tries to submit any eligible note before requesting the shadow draft for that post. Read `public_shadow_result` alongside `submitted` and the RSI pair counts. A shadow can time out after a confirmed publication. A process interruption can leave a pair in `unobserved_shadows`; only completed comparisons enter the paired yield.
