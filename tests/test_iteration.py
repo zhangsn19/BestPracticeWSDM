@@ -13,11 +13,11 @@ class IterationTest(TestCase):
     @patch.dict("os.environ")
     @patch("iterate.run_xurl")
     @patch("iterate.research_post_and_write_note")
-    @patch("iterate.get_posts_eligible_for_notes")
+    @patch("iterate.get_eligible_page")
     def test_continues_until_x_returns_positive_score(self, feed, research, request):
-        feed.return_value = [
+        feed.return_value = ([
             SimpleNamespace(post=SimpleNamespace(post_id=post_id)) for post_id in ("1", "2")
-        ]
+        ], None)
         research.side_effect = lambda candidate, rejected=None: SimpleNamespace(
             note=SimpleNamespace(post_id=candidate.post.post_id, note_text="Example draft")
         )

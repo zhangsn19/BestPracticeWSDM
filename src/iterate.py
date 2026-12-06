@@ -11,7 +11,7 @@ import time
 
 import dotenv
 
-from cnapi.get_api_eligible_posts import get_posts_eligible_for_notes
+from cnapi.get_api_eligible_posts import get_eligible_page, get_posts_eligible_for_notes
 from cnapi.legacy_auth import ENV_KEYS
 from cnapi.xurl_util import check_xurl_ready, run_xurl
 from data_models import ProposedMisleadingNote
@@ -76,12 +76,13 @@ def run(args):
     args.log.parent.mkdir(parents=True, exist_ok=True)
     seen = set()
     models = args.models.split(",")
+    pagination_token = None
     for round_index in range(args.rounds):
         model = models[round_index % len(models)]
         os.environ["NOTE_MODEL_NAME"] = model
         record(args.log, event="round", model=model, round=round_index + 1)
         try:
-            posts = get_posts_eligible_for_notes(args.posts, test_mode=True)
+            posts, pagination_token = get_eligible_page(args.posts, pagination_token)
         except Exception as exc:
             record(args.log, event="feed_error", reason=str(exc))
             time.sleep(args.pause)

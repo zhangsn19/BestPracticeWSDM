@@ -1,5 +1,6 @@
 from datetime import datetime
 from typing import Dict, List
+from urllib.parse import urlencode
 
 from cnapi.xurl_util import run_xurl
 
@@ -7,7 +8,7 @@ from data_models import Media, Post, PostWithContext
 
 
 def _fetch_posts_eligible_for_notes(
-    max_results: int = 2, test_mode: bool = True
+    max_results: int = 2, test_mode: bool = True, pagination_token: str | None = None
 ) -> dict:
     """
     Fetch posts eligible for notes by calling the Community Notes API.
@@ -26,6 +27,8 @@ def _fetch_posts_eligible_for_notes(
         "&expansions=attachments.media_keys,referenced_tweets.id,referenced_tweets.id.attachments.media_keys"
         "&media.fields=alt_text,duration_ms,height,media_key,preview_image_url,public_metrics,type,url,width,variants"
     )
+    if pagination_token:
+        path += "&" + urlencode({"pagination_token": pagination_token})
     cmd = [
         "xurl",
         path,
@@ -135,3 +138,12 @@ def get_posts_eligible_for_notes(
     return _parse_posts_eligible_response(
         _fetch_posts_eligible_for_notes(max_results, test_mode)
     )
+
+
+def get_eligible_page(
+    max_results: int, pagination_token: str | None = None,
+) -> tuple[list[PostWithContext], str | None]:
+    response = _fetch_posts_eligible_for_notes(
+        max_results=max_results, test_mode=True, pagination_token=pagination_token
+    )
+    return _parse_posts_eligible_response(response), (response.get("meta") or {}).get("next_token")
