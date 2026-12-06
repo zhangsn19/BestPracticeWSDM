@@ -203,6 +203,10 @@ def sync(db, log, mode):
         )
     if mode == "public":
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
+        metrics["crh_by_post_age_at_writing"] = {
+            "before_scoring": quality.crh_by_post_age_at_writing(db, 0, START, time.time()),
+            "scoring_window": quality.crh_by_post_age_at_writing(db, START, END, time.time()),
+        }
         metrics["public_yield"] = {
             "before_scoring": public_yield(db, 0, START),
             "scoring_window": public_yield(db, START, END),
@@ -624,7 +628,13 @@ def fetch(db, args):
             record(args.log, event="public_access", http_status=403)
         else:
             if not setting(db, "admitted", False):
-                save(db, "admitted", True)
+                # The organizers recommend publishing on fresh arrivals after the initial snapshot.
+                with db:
+                    db.executemany(
+                        "INSERT OR IGNORE INTO work VALUES('public',?,NULL)",
+                        [(p.post.post_id,) for p in posts],
+                    )
+                    db.execute("INSERT OR REPLACE INTO state VALUES('admitted','true')")
                 record(
                     args.log,
                     event="public_access",
@@ -1014,9 +1024,11 @@ def batch(db, args):
             )
         except OSError as exc:
             record(args.log, event="skill_memory_error", error=type(exc).__name__)
+    if mode == "public":
+        return 30
     if repeat_page:
         return 5
-    return (5 if candidates else 30) if mode == "test" and cursor else 90
+    return (5 if candidates else 30) if cursor else 90
 
 
 def run(args):

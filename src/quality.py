@@ -211,6 +211,31 @@ def week_followup(db, start, end, now):
     }
 
 
+def crh_by_post_age_at_writing(db, start, end, now):
+    """Compare 72-hour outcomes by the original post's age at public submission."""
+    rows = db.execute(
+        """SELECT s.at-s.created AS age,q.value FROM submissions s
+           LEFT JOIN official_quality q ON q.mode='public' AND q.post=s.post
+           WHERE s.mode='public' AND s.stage='confirmed' AND s.at>=? AND s.at<?
+             AND s.at<=?""",
+        (start, end, now - PUBLIC_AGE),
+    )
+    groups = {}
+    for age, value in rows:
+        if age is None or age < 0:
+            band = "unknown"
+        elif age < 3600:
+            band = "under_1h"
+        elif age < 4 * 3600:
+            band = "1_to_under_4h"
+        elif age < 8 * 3600:
+            band = "4_to_under_8h"
+        else:
+            band = "8h_or_more"
+        groups.setdefault(band, []).append(value)
+    return {band: rate(values) for band, values in groups.items()}
+
+
 def rating_reasons(notes):
     """Aggregate a single receipt snapshot within each X model and factor bucket."""
     visible = 0

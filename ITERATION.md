@@ -41,7 +41,7 @@ uv run --locked python src/check_scores.py
 
 ## 运行 RSI writer
 
-当前参赛使用 `.venv/bin/python src/compete.py --model MODEL --publish-when-admitted` 启动单个 writer。X 正式 feed 首次成功响应后，它从这一批返回的合格候选开始核验和正式提交，并用同一份提交记录处理后续批次。首条提交成功后继续处理下一条，计分前也运行。正式 Note ID 确认提交，计分期以 X 的 CRH 和主办方榜单检验成绩。它沿用已有模型、X 授权及核验配置。去掉公开发布参数可以只跑资格赛。另一种入口 `.venv/bin/python src/compete.py --public-corpus --publish-when-admitted` 只用本机文本匹配，独立读取 Full Fact 的公开订阅和 ClaimReview。这个入口要求原帖完整陈述与被核查主张匹配，保留原文的纠正说明，经 X 正分评估后才提交，因而覆盖范围有限。
+当前参赛使用 `.venv/bin/python src/compete.py --model MODEL --publish-when-admitted` 启动单个 writer。X 正式 feed 首次成功响应后，它记录当时已存在的帖子。每个正式批次结束后等待 30 秒，再检查新到的候选。按原帖在正式提交时的年龄分组，比较提交后 72–84 小时的 CRH 率。首条提交成功后继续处理下一条，计分前也运行。正式 Note ID 确认提交，计分期以 X 的 CRH 和主办方榜单检验成绩。它沿用已有模型、X 授权及核验配置。去掉公开发布参数可以只跑资格赛。另一种入口 `.venv/bin/python src/compete.py --public-corpus --publish-when-admitted` 只用本机文本匹配，独立读取 Full Fact 的公开订阅和 ClaimReview。这个入口要求原帖完整陈述与被核查主张匹配，保留原文的纠正说明，经 X 正分评估后才提交，因而覆盖范围有限。
 
 模型版用同一批帖子的两个版本进行初筛（12 帖）和独立确认（另外 24 帖）。两组经过相同格式、证据核验和 X 草稿评分。候选版能产生合格草稿且覆盖量持平或增加，才进入官方质量对照。对照开始前按帖子分配策略，测试期约一半分给候选，公开期约五分之一，每组最多预留 8 次提交。资格赛逐条核对三项是否全部 High；公开期在每条发出 72–84 小时时固定一次 CRH 观测。官方榜单随后的评级另行跟踪。
 

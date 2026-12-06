@@ -216,6 +216,34 @@ class CompetitionTests(TestCase):
         self.assertEqual(followup["seven_day_crh"]["rate"], 1)
 
     @patch("compete.get_notes_written")
+    def test_post_age_at_writing_compares_mature_public_receipts(self, fetch):
+        now = compete.START + 10 * 86400
+        mature = now - 73 * 3600
+        cases = [
+            ("1", mature, mature - 3599, "CRH"),
+            ("2", mature, mature - 3600, "NMR"),
+            ("3", mature, None, "NMR"),
+            ("4", mature, mature - 4 * 3600, None),
+            ("5", now - 60, now - 120, "CRH"),
+        ]
+        notes = []
+        for post, at, created, status in cases:
+            self.db.execute(
+                "INSERT INTO submissions(mode,post,created,stage) VALUES('public',?,?,'sending')",
+                (post, created),
+            )
+            note_id = str(((int(at * 1000) - 1288834974657) << 22) + int(post))
+            notes.append({"id": note_id, "info": {"post_id": post, "rating_status": status}})
+        fetch.return_value = notes
+        with patch("compete.time.time", return_value=now):
+            groups = compete.sync(self.db, self.log, "public")["crh_by_post_age_at_writing"]
+        self.assertEqual(groups["before_scoring"], {})
+        self.assertEqual(groups["scoring_window"], {
+            "under_1h": quality.rate([1]), "1_to_under_4h": quality.rate([0]),
+            "unknown": quality.rate([0]), "4_to_under_8h": quality.rate([None]),
+        })
+
+    @patch("compete.get_notes_written")
     def test_public_yield_deduplicates_drafts_and_keeps_period_and_ratings(self, fetch):
         start = compete.START
         trial = rsi.policy(self.db, "fixture")
@@ -424,11 +452,11 @@ class CompetitionTests(TestCase):
             )
 
         assess.side_effect = passing_draft
-        submit.side_effect = [{"data": {"id": str(n)}} for n in (12345, 12346, 12347)]
+        submit.side_effect = [{"data": {"id": str(n)}} for n in (12345, 12346)]
         public.side_effect = [
             RuntimeError("HTTP 403"),
-            [stale, self.post],
-            [newer, self.post],
+            [self.post],
+            [newer, self.post, stale],
             [newest, newer],
             [newest, newer],
         ]
@@ -437,10 +465,9 @@ class CompetitionTests(TestCase):
             self.assertFalse(compete.setting(self.db, "admitted"))
             submit.assert_not_called()
         with patch("compete.time.time", return_value=before + 301):
-            compete.batch(self.db, self.args)
+            self.assertEqual(compete.batch(self.db, self.args), 30)
             self.assertTrue(compete.setting(self.db, "admitted"))
-            self.assertEqual(submit.call_count, 1)
-            self.assertFalse(submit.call_args.kwargs["test_mode"])
+            submit.assert_not_called()
             reopened = rsi.connect(self.root / "test.db")
             self.addCleanup(reopened.close)
             compete.batch(reopened, self.args)
@@ -448,14 +475,14 @@ class CompetitionTests(TestCase):
             compete.batch(reopened, self.args)
         self.assertEqual(
             [(call.args[0].post_id, call.kwargs["test_mode"]) for call in submit.call_args_list],
-            [(self.post.post.post_id, False), ("new", False), ("next", False)],
+            [("new", False), ("next", False)],
         )
         self.assertEqual(test_page.call_count, 1)
         self.assertEqual(
             [tuple(row) for row in reopened.execute(
                 "SELECT mode,stage,note_id FROM submissions ORDER BY note_id"
             )],
-            [("public", "confirmed", str(n)) for n in (12345, 12346, 12347)],
+            [("public", "confirmed", str(n)) for n in (12345, 12346)],
         )
 
     def test_test_feed_recovery_uses_only_untried_confirmed_policy(self):
