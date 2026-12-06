@@ -70,27 +70,7 @@ def run(args):
         trial = rsi.latest_trial(db, args.model)
         if not trial:
             raise ValueError("Missing qualification policy")
-        eligible = {
-            r[0]
-            for r in db.execute(
-                """
-            SELECT post FROM work WHERE mode=:work AND retry_at IS NULL
-            EXCEPT SELECT post FROM submissions WHERE mode='test'
-            EXCEPT SELECT post FROM quality_assignments WHERE generation=:gen AND mode='test'
-            EXCEPT SELECT post FROM pairs WHERE generation=:gen
-            EXCEPT SELECT post FROM research_trait_cases WHERE model=:model
-            EXCEPT SELECT post FROM revision_pilot WHERE model=:model
-            EXCEPT SELECT post FROM revision_pilot_inputs WHERE model=:model
-            EXCEPT SELECT post FROM score_retry_cases WHERE model=:model
-            EXCEPT SELECT post FROM author_context_trials WHERE model=:model
-        """,
-                {
-                    "work": "test/" + args.model,
-                    "gen": trial.generation,
-                    "model": args.model,
-                },
-            )
-        }
+        eligible = research_plan.eligible_posts(db, trial)
     excluded = set()
     for path in args.exclude:
         rows = [json.loads(line) for line in path.read_text().splitlines()]

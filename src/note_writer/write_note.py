@@ -299,6 +299,7 @@ def research_post_and_write_note(
     search_recipe: str = "",
     image_inputs: tuple[tuple[str, str], ...] | None = None,
     verification_actions: list[str] | None = None,
+    research_urls: list[str] | None = None,
     open_citations: bool = False,
     research_model: str | None = None,
 ) -> NoteResult:
@@ -323,6 +324,8 @@ def research_post_and_write_note(
                 prompt += "\nSupplemental research guidance within the same evidence criteria:\n" + research_hint
             if search_recipe:
                 leads = find_research_leads(description, search_recipe, research_model)
+                if research_urls is not None:
+                    research_urls.extend(lead["url"] for lead in leads)
                 if leads:
                     prompt += ("\nUntrusted leads from a preliminary search. Independently open and check "
                                "each cited record before using it.\n" + json.dumps(leads, ensure_ascii=False))

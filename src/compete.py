@@ -328,6 +328,7 @@ class Draft:
     score: float | None = None
     generated: bool = False
     failed_evidence: str | None = None
+    research_urls: tuple[str, ...] = ()
 
 
 def assess(
@@ -348,6 +349,7 @@ def assess(
     if image_inputs is None:
         image_inputs = attached_images(post) if strategy.use_attached_media else ()
     page_actions = []
+    research_urls = []
     result = research_post_and_write_note(
         post,
         research_hint=strategy.instruction
@@ -365,6 +367,7 @@ def assess(
         claim_first=True,
         image_inputs=image_inputs,
         verification_actions=page_actions,
+        research_urls=research_urls,
         open_citations=strategy.open_citations,
         research_model=research_model,
         revision_hint=revision_hint,
@@ -410,6 +413,8 @@ def assess(
         outcome=outcome,
         draft_hash=sha256(text.encode()).hexdigest() if text else None,
         verified=result.note is not None,
+        **({"preliminary_source_urls": len(set(research_urls))}
+           if strategy.search_recipe and rejected is None else {}),
         score=score,
         **verification,
     )
@@ -419,6 +424,7 @@ def assess(
         score,
         bool(text),
         text if outcome == "DRAFT FAILED EVIDENCE CHECK" else None,
+        tuple(research_urls),
     )
 
 

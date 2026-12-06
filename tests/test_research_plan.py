@@ -1,3 +1,4 @@
+import json
 from argparse import Namespace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,6 +15,102 @@ from data_models import Post, PostWithContext, ProposedMisleadingNote
 
 
 class ResearchPlanTests(TestCase):
+    def test_query_plan_restores_model_balances_first_failures_and_tracks_actual_sources(
+        self,
+    ):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        folder = Path(tmp.name)
+        db = rsi.connect(folder / "db")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        rsi.policy(db, "fixture")
+        ids = [str(i) for i in range(8)]
+        db.executemany(
+            "INSERT INTO work VALUES('test/fixture',?,NULL)", [(p,) for p in ids]
+        )
+        events = []
+
+        def attempt(pid, outcome, **extra):
+            return dict(
+                event="draft_attempt",
+                post_id=pid,
+                outcome=outcome,
+                stage="initial",
+                mode="test",
+                **extra,
+            )
+
+        events += [
+            attempt("7", "nonpositive"),
+            {"event": "started", "model": "fixture"},
+        ]
+        events += [
+            attempt(p, "DRAFT FAILED EVIDENCE CHECK" if int(p) < 2 else "nonpositive")
+            for p in ids[:4]
+        ]
+        events += [
+            attempt("4", "NO NOTE NEEDED"),
+            attempt("4", "nonpositive"),
+            attempt("5", "nonpositive", research_model="other"),
+            attempt("6", "nonpositive"),
+        ]
+        db.execute(
+            "INSERT INTO submissions(mode,post,stage) VALUES('test','6','confirmed')"
+        )
+        log, path = folder / "events", folder / "plan"
+        log.write_text("".join(json.dumps(e) + "\n" for e in events))
+        self.assertEqual(
+            research_plan.query_plan(db, "fixture", log, path, 12, "seed")["chosen"], 4
+        )
+        name = research_plan.register(db, "fixture", path, log)
+        reserved = research_trait.pending(db, "fixture", name)
+        self.assertEqual(set(reserved), set(ids[:4]))
+        for group in (ids[:2], ids[2:4]):
+            self.assertEqual(
+                {reserved[p][0] for p in group}, {"control", "record_terms"}
+            )
+        post = PostWithContext(
+            post=Post(
+                post_id="0",
+                author_id="a",
+                created_at=datetime.now(UTC),
+                text="Claim",
+                media=[],
+            )
+        )
+        _, _, trial = research_trait.select(db, "fixture", [post], reserved, 1, name)
+        self.assertEqual(
+            rsi.ResearchStrategy.decode(
+                research_plan.policy_for(trial, "record_terms", [])
+            ).search_recipe,
+            research_plan.RECORD_QUERY,
+        )
+        self.assertEqual(
+            rsi.ResearchStrategy.decode(
+                research_plan.policy_for(trial, "control", [])
+            ).search_recipe,
+            research_plan.CONTROL_QUERY,
+        )
+        note = ProposedMisleadingNote(
+            post_id="0",
+            note_text="A fact. https://example.org/item",
+            misleading_tags=[],
+        )
+        research_plan.finish(
+            db,
+            "fixture",
+            "0",
+            compete.Draft(
+                "nonpositive", note, research_urls=("https://example.org/item#detail",)
+            ),
+        )
+        groups = research_trait.results(db, "fixture", name)["arms"]
+        self.assertEqual(groups[reserved["0"][0]]["verified_drafts_citing_lead"], 1)
+        self.assertEqual(
+            db.execute("SELECT count(*) FROM submissions").fetchone()[0], 1
+        )
+
     @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_eligible_page")
     @patch("compete.assess")

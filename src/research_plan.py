@@ -1,15 +1,52 @@
-"""Freeze a pre-registered URL retrieval trial for the single qualification writer."""
+"""Freeze source and search-query trials for the single qualification writer."""
 
+import argparse
 import json
 import os
 import re
+import sqlite3
+from collections import Counter
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import rsi
 from public_source_index import citation_urls
 from retry_yield import read_events, scored_versions
+
+CONTROL_QUERY = (
+    "Look for a primary record that could confirm or contradict the original author's factual claim. "
+    "Use the claim's own terms and language to construct the searches."
+)
+RECORD_QUERY = (
+    "Look for a primary record that could confirm or contradict the original author's factual claim. "
+    "Use the vocabulary the record's publisher would use, including an official name or a local-language "
+    "term when identifiable. Do not assume a discrepancy."
+)
+RETRY_OUTCOMES = {"NOT ENOUGH EVIDENCE", "DRAFT FAILED EVIDENCE CHECK", "nonpositive"}
+
+
+def eligible_posts(db, trial):
+    return {
+        r[0]
+        for r in db.execute(
+            """SELECT post FROM work WHERE mode=:work AND retry_at IS NULL
+           EXCEPT SELECT post FROM submissions WHERE mode='test'
+           EXCEPT SELECT post FROM pairs WHERE generation=:gen
+           EXCEPT SELECT post FROM quality_assignments WHERE mode='test' AND generation=:gen
+           EXCEPT SELECT post FROM research_trait_cases WHERE model=:model
+           EXCEPT SELECT post FROM revision_pilot_inputs WHERE model=:model
+           EXCEPT SELECT post FROM revision_pilot WHERE model=:model
+           EXCEPT SELECT post FROM author_context_trials WHERE model=:model
+           EXCEPT SELECT post FROM score_retry_cases WHERE model=:model""",
+            {
+                "work": "test/" + trial.model,
+                "gen": trial.generation,
+                "model": trial.model,
+            },
+        )
+    }
 
 
 def write(
@@ -30,6 +67,10 @@ def write(
         "excluded": excluded,
         "posts": sample,
     }
+    save_plan(path, data)
+
+
+def save_plan(path, data):
     path.parent.mkdir(exist_ok=True, parents=True)
     with NamedTemporaryFile(mode="w", dir=path.parent) as f:
         json.dump(data, f)
@@ -37,11 +78,59 @@ def write(
         os.link(f.name, path)
 
 
+def query_plan(db, model, log, path, limit, seed):
+    trial = rsi.latest_trial(db, model)
+    if trial is None:
+        raise ValueError("No qualification policy for this model")
+    eligible = eligible_posts(db, trial)
+    first = {}
+    batch_model = None
+    for row in read_events(log):
+        if row.get("event") == "started":
+            batch_model = row.get("model")
+        elif row.get("event") == "batch":
+            batch_model = row.get("model", batch_model)
+        if (
+            row.get("event") == "draft_attempt"
+            and row.get("mode") == "test"
+            and (row.get("research_model") or batch_model) == model
+            and row.get("stage") == "initial"
+            and row.get("post_id") in eligible
+        ):
+            first.setdefault(row["post_id"], row["outcome"])
+    pool = [p for p, outcome in first.items() if outcome in RETRY_OUTCOMES]
+    chosen = sorted(
+        pool, key=lambda p: sha256((seed + "/draw/" + p).encode()).digest()
+    )[:limit]
+    if not any(n >= 2 for n in Counter(first[p] for p in chosen).values()):
+        raise ValueError(
+            "No initial outcome group contains enough posts for both procedures"
+        )
+    data = {
+        "version": 2,
+        "name": "record_terms_v1",
+        "model": model,
+        "generation": trial.generation,
+        "base_policy": trial.serving_policy,
+        "seed": seed,
+        "eligible": len(pool),
+        "control_query": CONTROL_QUERY,
+        "candidate_query": RECORD_QUERY,
+        "posts": {p: first[p] for p in chosen},
+    }
+    save_plan(path, data)
+    return {
+        "eligible": len(pool),
+        "chosen": len(chosen),
+        "first_outcomes": dict(Counter(data["posts"].values())),
+    }
+
+
 def register(db, model, path, log):
     data = json.loads(path.read_text())
     name = data["name"]
     if (
-        data["version"] != 1
+        data["version"] not in (1, 2)
         or data["model"] != model
         or not re.fullmatch("[a-z][a-z0-9_]{0,63}", name)
     ):
@@ -58,10 +147,20 @@ def register(db, model, path, log):
     ):
         raise ValueError("Qualification plan no longer matches the serving policy")
     base = rsi.ResearchStrategy.decode(trial.serving_policy)
-    control = replace(base, instruction=base.instruction + "\n" + data["guidance"])
-    candidate = replace(
-        control, instruction=control.instruction + "\n" + data["lead_instruction"]
-    )
+    query_trial = data["version"] == 2
+    if query_trial:
+        control = replace(base, search_recipe=data["control_query"])
+        candidate = replace(base, search_recipe=data["candidate_query"])
+        if (
+            not all(s.search_recipe.strip() for s in (control, candidate))
+            or control == candidate
+        ):
+            raise ValueError("A query trial needs two distinct search recipes")
+    else:
+        control = replace(base, instruction=base.instruction + "\n" + data["guidance"])
+        candidate = replace(
+            control, instruction=control.instruction + "\n" + data["lead_instruction"]
+        )
     scores = scored_versions(read_events(log))
     # Recheck eligibility in the writer transaction, as work may advance after the draw.
     with db:
@@ -74,44 +173,37 @@ def register(db, model, path, log):
                 control.encode(),
                 candidate.encode(),
                 data["eligible"],
-                data["excluded"],
+                data.get("excluded", 0),
             ),
         )
         rows = sorted(
             data["posts"],
             key=lambda p: sha256((data["seed"] + "/arm/" + p).encode()).digest(),
         )
-        for i, pid in enumerate(rows):
-            links = data["posts"][pid]
-            if (
-                not pid.isdecimal()
-                or not 1 <= len(links) <= 3
-                or any(citation_urls(u) != [u] for u in links)
-            ):
-                raise ValueError("Invalid source trial entry")
-            ok = db.execute(
-                """SELECT 1 FROM work WHERE mode=:work AND post=:post AND retry_at IS NULL
-               AND NOT EXISTS(SELECT 1 FROM submissions WHERE mode='test' AND post=:post)
-               AND NOT EXISTS(SELECT 1 FROM pairs WHERE generation=:gen AND post=:post)
-               AND NOT EXISTS(SELECT 1 FROM quality_assignments WHERE mode='test' AND generation=:gen AND post=:post)
-               AND NOT EXISTS(SELECT 1 FROM research_trait_cases WHERE model=:model AND post=:post)
-               AND NOT EXISTS(SELECT 1 FROM revision_pilot_inputs WHERE model=:model AND post=:post)
-               AND NOT EXISTS(SELECT 1 FROM revision_pilot WHERE model=:model AND post=:post)
-               AND NOT EXISTS(SELECT 1 FROM author_context_trials WHERE model=:model AND post=:post)
-               AND NOT EXISTS(SELECT 1 FROM score_retry_cases WHERE model=:model AND post=:post)""",
-                {
-                    "work": "test/" + model,
-                    "gen": trial.generation,
-                    "post": pid,
-                    "model": model,
-                },
-            ).fetchone()
-            if not ok:
+        eligible = eligible_posts(db, trial)
+        assigned = Counter()
+        for pid in rows:
+            entry = data["posts"][pid]
+            if query_trial:
+                if entry not in RETRY_OUTCOMES:
+                    raise ValueError("Invalid initial research outcome")
+                stratum, candidate_arm, links = entry, "record_terms", []
+            else:
+                if not 1 <= len(entry) <= 3 or any(
+                    citation_urls(u) != [u] for u in entry
+                ):
+                    raise ValueError("Invalid source trial entry")
+                stratum, candidate_arm, links = "", "sources", entry
+            if not pid.isdecimal():
+                raise ValueError("Invalid post ID")
+            if pid not in eligible:
                 continue
+            arm = ("control", candidate_arm)[assigned[stratum] % 2]
+            assigned[stratum] += 1
             hashes = [h for _, _, h in scores.get(pid, [])]
             db.execute(
                 "INSERT INTO research_trait_cases(model,post,arm,prior_hashes) VALUES(?,?,?,?)",
-                (model, pid, ("control", "sources")[i % 2], json.dumps(hashes)),
+                (model, pid, arm, json.dumps(hashes)),
             )
             db.execute(
                 "INSERT INTO qualification_plan_inputs(model,post,name,links) VALUES(?,?,?,?)",
@@ -129,7 +221,7 @@ def links_for(db, model, post):
 
 
 def policy_for(trial, arm, links):
-    if arm == "detail":
+    if arm in {"detail", "record_terms"}:
         return trial.challenger
     if arm == "sources":
         strategy = rsi.ResearchStrategy.decode(trial.challenger)
@@ -140,10 +232,35 @@ def policy_for(trial, arm, links):
 
 
 def finish(db, model, pid, draft):
-    links = links_for(db, model, pid)
+    links = links_for(db, model, pid) or draft.research_urls
     if links and draft.note:
-        cited = bool(set(citation_urls(draft.note.note_text)).intersection(links))
+        cited = bool(
+            set(citation_urls(draft.note.note_text)).intersection(
+                citation_urls(" ".join(links))
+            )
+        )
         db.execute(
             "UPDATE qualification_plan_inputs SET cited=max(cited,?) WHERE model=? AND post=?",
             (int(cited), model, pid),
+        )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(
+        description="Freeze a qualification comparison of post wording vs primary-record search terms."
+    )
+    parser.add_argument("--db", type=Path, default=Path(".run/competition.sqlite3"))
+    parser.add_argument("--log", type=Path, default=Path(".run/competition.jsonl"))
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument(
+        "--posts", type=int, choices=range(2, 501), default=48, metavar="2..500"
+    )
+    parser.add_argument("--seed", default="record-terms-v1")
+    args = parser.parse_args()
+    with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
+        print(
+            json.dumps(
+                query_plan(db, args.model, args.log, args.output, args.posts, args.seed)
+            )
         )

@@ -142,7 +142,9 @@ class WriterSmokeTest(TestCase):
             {"url": "https://example.org/archive", "finding": "archived lead"},
             {"url": "", "finding": ""}, self.draft, {"supported": False},
         ]
-        result = research_post_and_write_note(self.post, search_recipe="Look for dated schedules.")
+        leads = []
+        result = research_post_and_write_note(self.post, search_recipe="Look for dated schedules.", research_urls=leads)
+        self.assertEqual(leads, ["https://example.org/archive"])
         self.assertEqual(result.refusal, "DRAFT FAILED EVIDENCE CHECK")
         plan, lookup1, lookup2, write, verify = self.search.call_args_list
         self.assertFalse(plan.kwargs["search"])
