@@ -112,6 +112,8 @@ def freeze_inputs(db, pilot, model):
            FROM learning_examples e WHERE model=? AND mode='test' AND positive=0
            AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='test' AND s.post=e.post)
            AND NOT EXISTS(SELECT 1 FROM revision_pilot p WHERE p.model=e.model AND p.trait=? AND p.post=e.post)
+           AND NOT EXISTS(SELECT 1 FROM research_trait_cases r WHERE r.model=e.model AND r.post=e.post
+                          AND (r.outcome IS NULL OR r.outcome='error'))
            AND NOT EXISTS(SELECT 1 FROM revision_pilot_inputs p WHERE p.model=e.model AND p.trait=? AND p.post=e.post))
            WHERE rank=1 ORDER BY post LIMIT ?""",
             (model, pilot.trait, pilot.trait, LIMIT - reservations),

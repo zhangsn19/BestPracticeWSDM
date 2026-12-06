@@ -516,6 +516,16 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
     ]
     if mode == "test":
         quality = receipts.get("recent_triple_high", {})
+        if trial := receipts.get("research_trait_trial", {}).get(model):
+            for arm, stats in trial["arms"].items():
+                grade = stats["official_three_high"]
+                lines.append(
+                    f"Research instruction {trial['trait']} ({arm}) assigned {stats['assigned']}, "
+                    f"processed {stats['attempted']} and drafted on {stats['drafted']} posts. "
+                    f"{grade['successful']}/{grade['resolved']} evaluated submissions received three High grades, "
+                    f"with {grade['pending_or_unknown']} pending."
+                )
+            lines.append("")
         for band, result in receipts.get("score_stratified_research", {}).get(model, {}).items():
             grades = result["official_three_high"]
             lines += [
