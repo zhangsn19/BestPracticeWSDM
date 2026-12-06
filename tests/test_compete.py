@@ -54,6 +54,30 @@ class CompetitionTests(TestCase):
             "correction": CORRECTION,
         }
 
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_eligible_page")
+    @patch("compete.process")
+    def test_large_qualification_page_drains_across_restart(self, process, feed, notes):
+        self.args.public_corpus = self.args.publish_when_admitted = False
+        self.args.model, self.args.posts, self.args.test_page_size = "fixture", 2, 100
+        posts = [self.post.model_copy(deep=True) for _ in range(3)]
+        for i, post in enumerate(posts):
+            post.post.post_id = str(i)
+        feed.return_value = posts, "next"
+        skipped = compete.Draft("NO NOTE NEEDED")
+        process.return_value = skipped, None, None, skipped
+        compete.save(self.db, "cursor", "current")
+        self.assertEqual(compete.batch(self.db, self.args), 5)
+        self.assertEqual(compete.setting(self.db, "cursor"), "current")
+        other = rsi.connect(self.root / "test.db")
+        self.addCleanup(other.close)
+        compete.batch(other, self.args)
+        self.assertEqual(compete.setting(other, "cursor"), "next")
+        self.assertEqual([item.args for item in feed.call_args_list], [(100, "current")]*2)
+        self.assertEqual(sorted(c.args[0].post.post_id for c in process.call_args_list), ["0", "1", "2"])
+        pages = [r for line in self.log.read_text().splitlines() if (r:=json.loads(line))["event"]=="test_page"]
+        self.assertEqual([(r["processed"],r["repeat_page"]) for r in pages], [(2,True),(1,False)])
+
     def test_confirm_uses_fresh_posts_and_enters_next_generation(self):
         trial = rsi.policy(self.db, "fixture")
         for i in range(12):

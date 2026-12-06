@@ -221,6 +221,24 @@ def operational(directory, mode):
     funnel = summarize(directory)
     if actions := funnel.get("citation_page_actions_by_mode", {}).get(mode):
         feedback["reported_citation_page_actions"] = actions
+    citation_benchmark = directory / "public-citation-host-validation.json"
+    if citation_benchmark.is_file():
+        try:
+            public = json.loads(citation_benchmark.read_text())
+            feedback["historical_citation_host_validation"] = {
+                key: public[key]
+                for key in (
+                    "snapshot",
+                    "endpoint",
+                    "history_notes",
+                    "validation_notes",
+                    "same_post_within_hour",
+                    "within_writer_week_post_age",
+                    "comparison_method",
+                )
+            }
+        except (ValueError, TypeError, KeyError):
+            pass
     if mode == "public":
         for filename, key in (
             ("public-rating-lag.json", "public_rating_lag_benchmark"),
@@ -312,6 +330,8 @@ def operational(directory, mode):
                                 "incumbent_positive",
                                 "challenger_positive",
                                 "posts_with_reader_suggestions",
+                                "posts_with_excerpt",
+                                "fetch_errors",
                                 "stage",
                                 "excluded_discovery_posts",
                                 "training_pairs",

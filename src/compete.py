@@ -640,7 +640,9 @@ def fetch(db, args):
             return "public", posts, None
     cursor = setting(db, "cursor")
     try:
-        posts, following = get_eligible_page(args.posts, cursor)
+        posts, following = get_eligible_page(
+            getattr(args, "test_page_size", None) or args.posts, cursor
+        )
     except Exception as exc:
         if cursor and http_status(exc) == 400:
             save(db, "cursor", None)
@@ -815,6 +817,10 @@ def batch(db, args):
     recovery = None if candidates else recovery_batch(db, args, posts, mode)
     if recovery:
         candidates, work_key, recovery_trial = recovery
+    available = len(candidates)
+    repeat_page = mode == "test" and available > args.posts
+    if repeat_page:
+        candidates = dict(list(candidates.items())[: args.posts])
     if candidates:
         learn = bool(
             getattr(args, "learn_from_feedback", False) and not args.public_corpus
@@ -988,7 +994,18 @@ def batch(db, args):
             else:
                 record(args.log, event="feedback_diagnosis", mode=mode, groups=groups)
     if mode == "test":
-        save(db, "cursor", cursor)
+        if not repeat_page:
+            save(db, "cursor", cursor)
+        if getattr(args, "test_page_size", None):
+            record(
+                args.log,
+                event="test_page",
+                returned=len(posts),
+                available=available,
+                processed=len(candidates),
+                repeat_page=repeat_page,
+                following=bool(cursor),
+            )
     if path := getattr(args, "skill_memory", None):
         try:
             rsi_feedback.write_skill_memory(
@@ -1001,6 +1018,8 @@ def batch(db, args):
             )
         except OSError as exc:
             record(args.log, event="skill_memory_error", error=type(exc).__name__)
+    if repeat_page:
+        return 5
     return (5 if candidates else 30) if mode == "test" and cursor else 90
 
 
@@ -1079,6 +1098,13 @@ if __name__ == "__main__":
     parser.add_argument("--log", type=Path, default=Path(".run/competition.jsonl"))
     parser.add_argument(
         "--posts", type=int, default=12, choices=range(1, 101), metavar="1..100"
+    )
+    parser.add_argument(
+        "--test-page-size",
+        type=int,
+        choices=range(1, 101),
+        metavar="1..100",
+        help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
     parser.add_argument(
         "--workers", type=int, default=4, choices=range(1, 17), metavar="1..16"

@@ -1,0 +1,99 @@
+"""Read the public excerpts of source posts suggested by Community Notes requesters."""
+
+import re
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
+
+import requests
+
+STATUS_PATH = re.compile(r"/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,20})/?")
+
+
+def suggested_posts(context):
+    known = {
+        p.post_id
+        for p in (context.post, context.quoted_post, context.in_reply_to_post)
+        if p
+    }
+    ranked = {}
+    for entry in context.suggested_source_links_with_counts:
+        url = entry.get("url")
+        if not isinstance(url, str):
+            continue
+        try:
+            parsed = urlsplit(url)
+        except ValueError:
+            continue
+        if parsed.scheme != "https" or parsed.netloc.lower() not in {
+            "x.com",
+            "www.x.com",
+            "twitter.com",
+            "www.twitter.com",
+        }:
+            continue
+        match = STATUS_PATH.fullmatch(parsed.path)
+        if not match or (post_id := match[1]) in known:
+            continue
+        count = entry.get("count", 0)
+        votes = (
+            min(int(str(count)), 10**9)
+            if re.fullmatch(r"[0-9]{1,12}", str(count))
+            else 0
+        )
+        if post_id not in ranked or votes > ranked[post_id][0]:
+            ranked[post_id] = votes, f"https://x.com{parsed.path.rstrip('/')}"
+    return [url for _, url in sorted(ranked.values(), key=lambda item: -item[0])[:2]]
+
+
+class Excerpt(HTMLParser):
+    """Take the paragraph of the embedded status, excluding widget scripts and attribution markup."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_quote = False
+        self.in_paragraph = False
+        self.seen = False
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "blockquote":
+            self.in_quote = True
+        elif self.in_quote and tag == "p" and not self.seen:
+            self.in_paragraph = self.seen = True
+        elif tag == "br" and self.in_paragraph:
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag == "p":
+            self.in_paragraph = False
+        if tag == "blockquote":
+            self.in_paragraph = self.in_quote = False
+
+    def handle_data(self, text):
+        if self.in_paragraph:
+            self.parts.append(text)
+
+
+def fetch_excerpt(url):
+    response = requests.get(
+        "https://publish.x.com/oembed",
+        params={"url": url, "omit_script": "true", "dnt": "true"},
+        allow_redirects=False,
+        timeout=(5, 10),
+    )
+    if response.status_code in {401, 403, 404, 410}:
+        return None
+    response.raise_for_status()
+    if response.status_code != 200:
+        raise ValueError("Unexpected public embed response")
+    data = response.json()
+    parser = Excerpt()
+    parser.feed(data.get("html") or "")
+    text = " ".join("".join(parser.parts).split())[:1200]
+    if not text:
+        return None
+    return {
+        "source_post": url,
+        "displayed_author": str(data.get("author_name") or "")[:100],
+        "excerpt": text,
+    }
