@@ -1,0 +1,225 @@
+import time
+from argparse import Namespace
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import compete
+import public_evidence_retry as retry
+import rsi
+from data_models import Post, PostWithContext, ProposedMisleadingNote
+
+
+class PublicEvidenceRetryTests(TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = rsi.connect(self.root / "writer.db")
+        self.addCleanup(self.db.close)
+        compete.initialize(self.db)
+        self.args = Namespace(
+            model="fixture",
+            public_corpus=False,
+            publish_when_admitted=True,
+            workers=2,
+            posts=2,
+            public_evidence_retry=True,
+            log=self.root / "events",
+        )
+        self.now = time.time()
+        self.trial = rsi.policy(self.db, self.args.model, mode="public")
+
+    def post(self, pid, age=3600):
+        return PostWithContext(
+            post=Post(
+                post_id=pid,
+                author_id="1",
+                media=[],
+                text="The reserve opened in 2010.",
+                created_at=datetime.fromtimestamp(self.now - age, UTC),
+            )
+        )
+
+    def note(self, pid):
+        return ProposedMisleadingNote(
+            post_id=pid,
+            note_text="The public register dates the opening to 2011. https://example.org/register",
+            misleading_tags=["factual_error"],
+        )
+
+    def seed(
+        self,
+        pid,
+        original="DRAFT FAILED EVIDENCE CHECK",
+        shadow="NO NOTE NEEDED",
+        age=3600,
+        trial=None,
+    ):
+        trial = trial or self.trial
+        self.db.execute(
+            "INSERT INTO public_feed_impressions VALUES(?,?,?,?)",
+            (pid, self.now, self.now - age, 100),
+        )
+        self.db.execute("INSERT INTO public_attempts VALUES(0,?,1)", (pid,))
+        rsi.observe(self.db, trial, pid, original, shadow)
+
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_public_page")
+    @patch("compete.submit_note")
+    @patch("compete.assess")
+    def test_public_batch_uses_remaining_slot_and_joins_exact_mature_receipt(
+        self, assess, send, feed, notes
+    ):
+        post = self.post("215")
+        feed.side_effect = [([], None), ([post], None), ([post], None)]
+        note = self.note("215")
+        assess.side_effect = [
+            compete.Draft(retry.OUTCOMES[0], generated=True),
+            compete.Draft("skipped"),
+            compete.Draft("positive", note, 0.2, generated=True),
+        ]
+        ident = str((int(self.now * 1000) - 1288834974657) << 22)
+        send.return_value = {"data": {"id": ident}}
+        compete.batch(self.db, self.args)
+        compete.batch(self.db, self.args)
+        self.assertEqual(assess.call_count, 3)
+        self.assertTrue(
+            assess.call_args.kwargs["trace_stage"].startswith(retry.TRIAL + "/")
+        )
+        send.assert_called_once_with(note, test_mode=False)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM public_attempts").fetchone()[0], 1
+        )
+        self.assertEqual(
+            tuple(self.db.execute("SELECT incumbent,challenger FROM pairs").fetchone()),
+            (retry.OUTCOMES[0], "skipped"),
+        )
+        compete.batch(self.db, self.args)
+        self.assertEqual(send.call_count, 1)
+        status = {
+            "id": ident,
+            "info": {
+                "post_id": "215",
+                "text": "Other text",
+                "rating_status": "CURRENTLY_RATED_HELPFUL",
+            },
+        }
+        notes.return_value = [status]
+        with patch("compete.time.time", return_value=self.now + 73 * 3600):
+            first = compete.sync(self.db, self.args.log, "public")[
+                "public_evidence_retry"
+            ][0]
+            self.assertEqual(first["currently_crh"], 1)
+            self.assertEqual(first["exact_crh_at_72h"]["pending_or_unknown"], 1)
+            status["info"]["text"] = note.note_text
+            matched = compete.sync(self.db, self.args.log, "public")[
+                "public_evidence_retry"
+            ][0]
+        self.assertEqual(matched["exact_crh_at_72h"]["successful"], 1)
+        self.assertEqual(matched["confirmed"], 1)
+
+    def test_assignments_are_blind_balanced_and_disjoint_from_first_page_and_test(self):
+        old = rsi.policy(self.db, "fixture", mode="test")
+        for pid, original, shadow, age, trial in (
+            ("11", retry.OUTCOMES[0], "positive", 300, self.trial),
+            ("22", retry.OUTCOMES[0], "skipped", 300, self.trial),
+            ("33", retry.OUTCOMES[1], "error", 300, self.trial),
+            ("44", retry.OUTCOMES[1], "positive", 300, self.trial),
+            ("55", "NO NOTE NEEDED", retry.OUTCOMES[0], 300, self.trial),
+            ("66", retry.OUTCOMES[0], "skipped", 8 * 3600, self.trial),
+            ("77", retry.OUTCOMES[0], "skipped", 300, old),
+            ("88", retry.OUTCOMES[0], "skipped", 300, self.trial),
+        ):
+            self.seed(pid, original, shadow, age, trial)
+        self.db.execute(
+            "INSERT INTO submissions(mode,post,stage) VALUES('public','88','sending')"
+        )
+        self.db.execute("INSERT INTO work VALUES('public','baseline',NULL)")
+        retry.enroll(self.db, "fixture", self.now)
+        retry.enroll(self.db, "fixture", self.now)
+        rows = self.db.execute(
+            "SELECT initial,arm FROM public_evidence_retry"
+        ).fetchall()
+        self.assertCountEqual(
+            [tuple(r) for r in rows],
+            [(s, a) for s in retry.OUTCOMES for a in ("repeat", "targeted")],
+        )
+        assess, send = Mock(), Mock()
+        retry.run(
+            self.db,
+            "fixture",
+            [self.post("66"), self.post("baseline")],
+            2,
+            self.args.log,
+            assess,
+            send,
+            compete.START,
+            compete.END,
+        )
+        assess.assert_not_called()
+        for arm in ("repeat", "targeted"):
+            parent = rsi.ResearchStrategy(
+                "Try public records", use_attached_media=True, open_citations=True
+            )
+            changed = rsi.ResearchStrategy.decode(
+                retry.policy_for(parent.encode(), arm)
+            )
+            self.assertTrue(changed.open_citations and changed.use_attached_media)
+            self.assertEqual(
+                changed.instruction != parent.instruction, arm == "targeted"
+            )
+
+    def test_error_backoff_expiry_and_nonpositive_do_not_send(self):
+        post = self.post("12")
+        self.seed("12")
+        assess, send = Mock(side_effect=ConnectionError), Mock()
+
+        def run(now):
+            with patch("public_evidence_retry.time.time", return_value=now):
+                retry.run(
+                    self.db,
+                    "fixture",
+                    [post],
+                    1,
+                    self.args.log,
+                    assess,
+                    send,
+                    compete.START,
+                    compete.END,
+                )
+
+        run(self.now)
+        run(self.now + 1)
+        self.assertEqual(assess.call_count, 1)
+        assess.side_effect = None
+        assess.return_value = compete.Draft("nonpositive", self.note("12"), -0.1, True)
+        run(self.now + 901)
+        run(self.now + 1000)
+        self.assertEqual(assess.call_count, 2)
+        self.seed("13")
+        with patch(
+            "public_evidence_retry.time.time",
+            side_effect=[self.now, self.now + 8 * 3600],
+        ):
+            assess.return_value = compete.Draft("positive", self.note("13"), 0.1, True)
+            retry.run(
+                self.db,
+                "fixture",
+                [self.post("13")],
+                1,
+                self.args.log,
+                assess,
+                send,
+                compete.START,
+                compete.END,
+            )
+        self.assertEqual(
+            self.db.execute(
+                "SELECT outcome FROM public_evidence_retry WHERE post='13'"
+            ).fetchone()[0],
+            "expired",
+        )
+        send.assert_not_called()

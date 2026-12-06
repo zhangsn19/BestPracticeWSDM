@@ -21,6 +21,7 @@ import author_context
 import evidence_retry
 import public_corpus
 import public_draft_ranker
+import public_evidence_retry
 import qualification_gate
 import quality
 import replay_recheck
@@ -60,6 +61,7 @@ def initialize(db):
     author_context.initialize(db)
     quality.initialize(db)
     evidence_retry.initialize(db)
+    public_evidence_retry.initialize(db)
     revision_pilot.initialize(db)
     revision_sources.initialize(db)
     qualification_gate.initialize(db)
@@ -265,6 +267,7 @@ def sync(db, log, mode):
             [quality.triple_high(n) for n in recent]
         )
     if mode == "public":
+        metrics["public_evidence_retry"] = public_evidence_retry.results(db, START, END, time.time())
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
         metrics["weekly_prize_activity"] = quality.weekly_prize_activity(db, START, END, time.time())
         metrics["crh_by_initial_impressions"] = {
@@ -1371,6 +1374,9 @@ def batch(db, args):
                 repeat_page=repeat_page,
                 following=bool(cursor),
             )
+    if mode == "public" and getattr(args, "public_evidence_retry", False) and not args.public_corpus:
+        public_evidence_retry.run(db,args.model,posts,min(args.workers,args.posts-len(candidates)),
+                                  args.log,assess,flush,START,END)
     if path := getattr(args, "skill_memory", None):
         try:
             rsi_feedback.write_skill_memory(
@@ -1450,6 +1456,7 @@ def run(args):
             event="started",
             model=args.model,
             live_enabled=args.publish_when_admitted,
+            public_evidence_retry=getattr(args,"public_evidence_retry",False),
             test_qualify_score_band=getattr(args, "test_qualify_score_band", False),
             test_fresh_score_band=getattr(args, "test_fresh_score_band", False),
             test_revision_sources=getattr(args, "test_revision_sources", False),
@@ -1532,6 +1539,8 @@ if __name__ == "__main__":
         action="store_true",
         help="Trial a verified source record before composition",
     )
+    parser.add_argument("--public-evidence-retry", action="store_true",
+                        help="Compare fresh searches on still-eligible public posts whose serving attempt lacked evidence.")
     parser.add_argument("--publish-when-admitted", action="store_true")
     parser.add_argument("--recover-test-replay-positives", action="store_true",
                         help="Re-research unsubmitted X-positive cases from completed --test-trait-replays when visible in the test feed.")

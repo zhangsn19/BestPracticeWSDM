@@ -681,6 +681,15 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             ]
     else:
         quality = receipts.get("crh_at_72h", {})
+        for group in receipts.get("public_evidence_retry", []):
+            grade = group["exact_crh_at_72h"]
+            lines.append(
+                f"Public evidence retries ({group['enrollment_period']}, {group['initial_serving_outcome']}, "
+                f"{group['research_arm']}) attempted {group['attempted']}/{group['assigned']} posts, "
+                f"drafted on {group['drafted']} and confirmed {group['confirmed']} submissions. "
+                f"Exact-text 72-hour CRH was {grade['successful']}/{grade['resolved']} with "
+                f"{grade['pending_or_unknown']} pending or unlinked."
+            )
         if activity := receipts.get("weekly_prize_activity"):
             lines.append(
                 f"Weekly prize activity has {activity['weeks_met']} of {activity['required_weeks']} "
