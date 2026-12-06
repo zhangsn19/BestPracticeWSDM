@@ -1346,8 +1346,10 @@ def batch(db, args):
                 record(args.log, event="feedback_diagnosis", mode=mode, groups=groups)
     if mode == "test":
         band_enabled = (getattr(args, "test_qualify_score_band", False) or getattr(args, "test_fresh_score_band", False)) and not args.public_corpus and time.time() < END
-        if band_enabled and getattr(args, "test_fresh_score_band", False) and not candidates:
-            qualification_gate.research_fresh(db, args.model, posts, args.log, assess, min(args.workers, args.posts))
+        spare_jobs = min(args.workers, args.posts - len(candidates))
+        if band_enabled and getattr(args, "test_fresh_score_band", False) and spare_jobs > 0:
+            remainder = [post for post in posts if post.post.post_id not in candidates]
+            qualification_gate.research_fresh(db, args.model, remainder, args.log, assess, spare_jobs)
         if band_enabled and qualification_gate.step(db, args.model, posts, args.log):
             flush(db, args.log, "test")
             save(db, "sync_after_test", 0)
@@ -1535,7 +1537,7 @@ if __name__ == "__main__":
     parser.add_argument("--test-author-context", action="store_true",
                         help="Compare research with and without account attribution on idle test pages.")
     parser.add_argument("--test-fresh-score-band", action="store_true",
-                        help="Independently research a disjoint near-cutoff cohort on idle qualification pages, sharing the three-submission calibration cap.")
+                        help="Independently research a disjoint near-cutoff cohort with unused qualification batch capacity, sharing the three-submission calibration cap.")
     parser.add_argument("--test-qualify-score-band", action="store_true",
                         help="Collect up to three sequential official test grades near the X precheck cutoff before 50 submissions.")
     parser.add_argument("--test-revision-sources", action="store_true",

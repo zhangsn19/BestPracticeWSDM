@@ -309,6 +309,32 @@ class GateTests(TestCase):
         )
 
     @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_eligible_page")
+    @patch("compete.process")
+    @patch("qualification_gate.research_fresh")
+    def test_mixed_page_allocates_only_remaining_slots_after_ordinary_jobs(
+        self, research, process, feed, receipts
+    ):
+        self.args.test_fresh_score_band = True
+        self.args.posts, self.args.workers = 2, 2
+        for pid in ("1", "2", "3"):
+            self.seed(pid, -0.1)
+        self.db.execute("DELETE FROM work WHERE post='1'")
+        feed.return_value = self.posts, None
+        skipped = compete.Draft("NO NOTE NEEDED")
+        process.return_value = (skipped, None, None, skipped)
+        compete.batch(self.db, self.args)
+        self.assertEqual(process.call_args.args[0].post.post_id, "1")
+        self.assertEqual(
+            [p.post.post_id for p in research.call_args.args[2]], ["2", "3"]
+        )
+        self.assertEqual(research.call_args.args[-1], 1)
+        research.reset_mock()
+        self.db.execute("DELETE FROM work WHERE post IN ('1','2')")
+        compete.batch(self.db, self.args)
+        research.assert_not_called()
+
+    @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_public_page", return_value=([], None))
     @patch("qualification_gate.step")
     def test_public_batch_skips_gate(self, step, page, receipts):
