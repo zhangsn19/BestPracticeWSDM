@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from statistics import median
 
+import qualification_ranker_reference
 from quality import PUBLIC_AGE, rate
 from retry_yield import read_events
 
@@ -24,6 +25,7 @@ def audit(db, log, start, end, now):
     at_by_text = {(m, p, receipt): at for m, p, at, _, receipt, _ in rows if receipt}
     prechecks = defaultdict(set)
     shadow_texts = defaultdict(set)
+    reference, frozen = qualification_ranker_reference.read(log.parent)
     receipt_predictions = defaultdict(lambda: defaultdict(set))
     events = read_events(log) if log.is_file() else ()
     for event in events:
@@ -44,7 +46,18 @@ def audit(db, log, start, end, now):
         if model and type(above) is bool and all(key):
             shadow_texts[model, key[0]].add((key[1], key[2]))
             if prior:
-                receipt_predictions[key][model].add(above)
+                receipt_predictions[key][model, "training"].add(above)
+                value = prediction.get("value")
+                if (
+                    model == reference.get("model_id")
+                    and frozen is not None
+                    and timestamp.timestamp() >= frozen
+                    and type(value) in (int, float)
+                    and math.isfinite(value)
+                ):
+                    receipt_predictions[key][model, "qualification"].add(
+                        value > reference["qualification_median"]
+                    )
         if prior and type(score) in (float, int) and math.isfinite(score):
             prechecks[key].add(score)
 
@@ -65,13 +78,13 @@ def audit(db, log, start, end, now):
         stats = attribution[period]
         stats["confirmed"] += 1
         if receipt and local == receipt:
-            for ident, bands in receipt_predictions.get(
+            for (ident, reference_type), bands in receipt_predictions.get(
                 (mode, post, receipt), {}
             ).items():
                 if len(bands) == 1:
-                    shadow_receipts[ident, period, next(iter(bands))].append(
-                        (mode == "test" or now - at >= PUBLIC_AGE, value)
-                    )
+                    shadow_receipts[
+                        ident, period, reference_type, next(iter(bands))
+                    ].append((mode == "test" or now - at >= PUBLIC_AGE, value))
         scores = prechecks.get((mode, post, receipt), set())
         if not receipt:
             stats["receipt_text_unavailable"] += 1
@@ -95,6 +108,8 @@ def audit(db, log, start, end, now):
         "endpoint": "Joint three High for test notes and CRH observed at 72–84 hours for mature public submissions. Only confirmed submissions can have an official outcome here.",
     }
     shadow = {}
+    if reference:
+        report["qualification_draft_ranker_reference"] = reference
     for (ident, mode), texts in sorted(shadow_texts.items()):
         counts = Counter(post for post, digest in texts)
         item = shadow.setdefault(ident, {"coverage": {}, "official_by_period": {}})
@@ -106,20 +121,23 @@ def audit(db, log, start, end, now):
         for period in (
             ("qualification",) if mode == "test" else ("before_scoring", "scoring")
         ):
-            groups = {}
-            for above, label in (
-                (False, "through_training_median"),
-                (True, "above_training_median"),
-            ):
-                data = shadow_receipts[ident, period, above]
-                groups[label] = {
-                    "exact_submissions": len(data),
-                    "too_young": sum(not mature for mature, _ in data),
-                    "official_quality": rate(
-                        [value for mature, value in data if mature]
-                    ),
-                }
-            item["official_by_period"][period] = groups
+            references = [("training", "official_by_period")]
+            if ident == reference.get("model_id"):
+                references.append(
+                    ("qualification", "official_after_qualification_freeze")
+                )
+            for name, section in references:
+                groups = {}
+                for above, prefix in ((False, "through"), (True, "above")):
+                    data = shadow_receipts[ident, period, name, above]
+                    groups[f"{prefix}_{name}_median"] = {
+                        "exact_submissions": len(data),
+                        "too_young": sum(not mature for mature, _ in data),
+                        "official_quality": rate(
+                            [value for mature, value in data if mature]
+                        ),
+                    }
+                item.setdefault(section, {})[period] = groups
     report["draft_ranker_shadow"] = shadow
     for period in ("qualification", "before_scoring", "scoring"):
         groups = {"nonpositive": [], "positive": []}
