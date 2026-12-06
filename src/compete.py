@@ -513,10 +513,12 @@ def assigned_process(post, log, trial, mode, arm, corpus):
 
 
 def remember(
-    db, mode, post, trial, result, work_key=None, assignment=None, learn=False
+    db, mode, post, trial, result, work_key=None, assignment=None, learn=False,
+    *, shadow_pending=False,
 ):
     initial, alternate, arm, decision = result
     post_id = post.post.post_id
+    public_window = None
     with db:
         if mode == "test":
             if trial.phase == research_trait.PHASE:
@@ -543,6 +545,7 @@ def remember(
                 (post_id, trial.generation, trial.phase, decision.outcome),
             )
         elif mode == "public" and (now := time.time()) < END:
+            public_window = START if now >= START else 0
             drafted = any(
                 d and (d.generated or d.note is not None)
                 for d in (initial, alternate, decision)
@@ -550,7 +553,7 @@ def remember(
             db.execute(
                 """INSERT INTO public_attempts(window_start,post,drafted) VALUES(?,?,?)
                    ON CONFLICT(window_start,post) DO UPDATE SET drafted=max(drafted,excluded.drafted)""",
-                (START if now >= START else 0, post_id, int(drafted)),
+                (public_window, post_id, int(drafted)),
             )
         if learn:
             rsi_feedback.remember_examples(db, mode, post, trial, result)
@@ -572,7 +575,9 @@ def remember(
                     ),
                 ),
             )
-        if alternate and trial.phase != author_context.PHASE:
+        if shadow_pending:
+            rsi.observe(db, trial, post_id, initial.outcome, "shadow_pending")
+        elif alternate and trial.phase != author_context.PHASE:
             rsi.observe(db, trial, post_id, initial.outcome, alternate.outcome)
         db.execute(
             "INSERT OR REPLACE INTO work VALUES(?,?,?)",
@@ -608,6 +613,27 @@ def remember(
                     policy_id,
                     sha256(decision.note.note_text.encode()).hexdigest(),
                 ),
+            )
+    return public_window
+
+
+def finish_public_shadow(db, trial, post, result, shadow, public_window, learn):
+    pid = post.post.post_id
+    with db:
+        db.execute(
+            """UPDATE pairs SET challenger=? WHERE generation=? AND phase=? AND model=?
+               AND post=? AND challenger='shadow_pending'""",
+            (shadow.outcome, trial.generation, trial.phase, trial.model, pid),
+        )
+        if public_window is not None and (shadow.generated or shadow.note):
+            db.execute(
+                "UPDATE public_attempts SET drafted=1 WHERE window_start=? AND post=?",
+                (public_window, pid),
+            )
+        if learn:
+            initial, _, arm, decision = result
+            rsi_feedback.remember_examples(
+                db, "public", post, trial, (initial, shadow, arm, decision)
             )
 
 
@@ -997,6 +1023,8 @@ def batch(db, args):
             )
             assigned_jobs = {}
             jobs = {}
+            deferred_shadows = set()
+            shadow_jobs = {}
             incumbent = rsi.ResearchStrategy.decode(trial.incumbent)
             challenger = rsi.ResearchStrategy.decode(trial.challenger)
             media_only = (
@@ -1074,6 +1102,9 @@ def batch(db, args):
                         research_failed_evidence, post, args.log, previous
                     )
                 elif corpus is None:
+                    if mode == "public" and paired:
+                        deferred_shadows.add(post_id)
+                        paired = False
                     job = pool.submit(process, post, args.log, trial, paired, mode)
                 else:
                     job = pool.submit(
@@ -1083,7 +1114,8 @@ def batch(db, args):
             for job in as_completed(jobs):
                 post = jobs[job]
                 result = job.result()
-                remember(
+                needs_shadow = post.post.post_id in deferred_shadows
+                public_window = remember(
                     db,
                     mode,
                     post,
@@ -1092,6 +1124,7 @@ def batch(db, args):
                     work_key,
                     assigned_jobs.get(job),
                     learn,
+                    shadow_pending=needs_shadow,
                 )
                 record(
                     args.log,
@@ -1104,6 +1137,27 @@ def batch(db, args):
                     generation=trial.generation,
                 )
                 flush(db, args.log, mode)
+                if needs_shadow:
+                    shadow_job = pool.submit(
+                        assess, post, args.log, trial.challenger, mode="public"
+                    )
+                    shadow_jobs[shadow_job] = (post, result, public_window)
+            for job in as_completed(shadow_jobs):
+                post, result, public_window = shadow_jobs[job]
+                try:
+                    shadow = job.result()
+                except Exception as exc:  # noqa: BLE001 -- isolate a failed research job from public writes
+                    record(
+                        args.log, event="public_shadow_error", generation=trial.generation,
+                        post_id=post.post.post_id, error=type(exc).__name__,
+                    )
+                    shadow = Draft("error")
+                finish_public_shadow(db, trial, post, result, shadow, public_window, learn)
+                record(
+                    args.log, event="public_shadow_result", mode="public",
+                    post_id=post.post.post_id, generation=trial.generation,
+                    incumbent=result[0].outcome, challenger=shadow.outcome,
+                )
         decision = (
             rsi.advance(db, trial) if trial.phase in {"screen", "confirm"} else None
         )

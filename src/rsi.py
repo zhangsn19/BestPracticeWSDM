@@ -97,8 +97,10 @@ def latest_trial(db, model, mode="test"):
 
 
 def tally(rows):
+    unobserved = sum(b == "shadow_pending" for _, b in rows)
     valid = [
-        (a == "positive", b == "positive") for a, b in rows if "error" not in (a, b)
+        (a == "positive", b == "positive")
+        for a, b in rows if b != "shadow_pending" and "error" not in (a, b)
     ]
     wins = sum(b and not a for a, b in valid)
     losses = sum(a and not b for a, b in valid)
@@ -108,7 +110,8 @@ def tally(rows):
     )
     return {
         "comparable": len(valid),
-        "errors": len(rows) - len(valid),
+        "errors": len(rows) - len(valid) - unobserved,
+        "unobserved_shadows": unobserved,
         "wins": wins,
         "losses": losses,
         "incumbent_positive": sum(a for a, _ in valid),

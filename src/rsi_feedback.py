@@ -657,6 +657,8 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
         ]
         for phase in ("screen", "confirm"):
             stat = row[phase]
+            if unseen := stat.get("unobserved_shadows"):
+                lines.append(f"- {phase} has {unseen} public shadow comparisons without a result.")
             if stat["comparable"] or stat["errors"]:
                 lines.append(
                     f"- {phase} produced {stat['challenger_positive']} vs {stat['incumbent_positive']} "

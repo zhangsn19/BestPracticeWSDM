@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import time
 from argparse import Namespace
 from datetime import UTC, datetime
@@ -526,7 +527,17 @@ class CompetitionTests(TestCase):
         next_post.post.post_id = "next"
         feed.side_effect = [[self.post], [fresh], [next_post, fresh]]
         note = public_corpus.match(self.post, [self.entry])
+        at_shadow_start = {}
         def result(post, log, hint, **kw):
+            pid = post.post.post_id
+            if hint == "qualification candidate":
+                with sqlite3.connect(self.root / "test.db") as reader:
+                    at_shadow_start[pid] = (
+                        reader.execute("SELECT note_id FROM submissions WHERE mode='public' AND post=?", (pid,)).fetchone(),
+                        reader.execute("SELECT challenger FROM pairs WHERE model='fixture' AND post=?", (pid,)).fetchone(),
+                    )
+                if pid == "next":
+                    raise TimeoutError("shadow interrupted")
             if post.post.post_id == "fresh" and hint == "serving writer":
                 return compete.Draft("NO NOTE NEEDED")
             return compete.Draft("positive", note.model_copy(update={"post_id": post.post.post_id}), 0.5, True)
@@ -541,14 +552,40 @@ class CompetitionTests(TestCase):
         submit.assert_called_once()
         self.assertFalse(submit.call_args.kwargs["test_mode"])
         self.assertEqual(submit.call_args.args[0].post_id, "next")
+        self.assertEqual(at_shadow_start, {
+            "fresh": (None, ("shadow_pending",)),
+            "next": (("12002",), ("shadow_pending",)),
+        })
+        self.assertEqual(
+            tuple(restarted.execute("SELECT drafted FROM public_attempts WHERE post='fresh'").fetchone()), (1,)
+        )
         live = rsi.latest_trial(restarted, "fixture", "public")
         self.assertEqual((live.incumbent,live.challenger,live.phase),
                          ("serving writer","qualification candidate","screen"))
         self.assertNotEqual(old.generation, live.generation)
         self.assertEqual(len(rsi.observations(restarted, live.generation, "screen")), 2)
+        stats = rsi.tally(rsi.observations(restarted, live.generation, "screen"))
+        self.assertEqual((stats["comparable"], stats["errors"], stats["unobserved_shadows"]), (1, 1, 0))
         self.assertEqual(len(rsi.observations(restarted, live.generation, "confirm")), 0)
         self.assertEqual(rsi.latest_trial(restarted, "fixture", "test").phase, "quality")
         self.assertEqual(rsi.experiment_history(restarted, "fixture","public")[0]["confirmation"]["comparable"],0)
+
+    def test_interrupted_shadow_preserves_serving_attempt_and_period(self):
+        trial = rsi.policy(self.db, "fixture", mode="public")
+        skipped = compete.Draft("skipped")
+        result = (skipped, None, None, skipped)
+        with patch("compete.time.time", return_value=compete.START - 1):
+            window = compete.remember(self.db, "public", self.post, trial, result, shadow_pending=True)
+        reopened = rsi.connect(self.root / "test.db")
+        self.addCleanup(reopened.close)
+        stats = rsi.tally(rsi.observations(reopened, trial.generation, trial.phase))
+        self.assertEqual((stats["comparable"], stats["errors"], stats["unobserved_shadows"]), (0, 0, 1))
+        with patch("compete.time.time", return_value=compete.START + 1):
+            compete.finish_public_shadow(reopened, trial, self.post, result,
+                                         compete.Draft("nonpositive", generated=True), window, False)
+        self.assertEqual([tuple(r) for r in reopened.execute("SELECT window_start,drafted FROM public_attempts")],
+                         [(0, 1)])
+        self.assertEqual(reopened.execute("SELECT count(*) FROM submissions").fetchone()[0], 0)
 
     def test_legacy_mixed_experiment_can_seed_public_without_using_its_results(self):
         import sqlite3
