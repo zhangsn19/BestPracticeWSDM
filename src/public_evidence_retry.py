@@ -38,31 +38,52 @@ def initialize(db):
         ("returned_source", "INTEGER"),
         ("verified_citing_source", "INTEGER"),
         ("exact_rating_72h", "TEXT"),
+        ("serving_sample", "TEXT NOT NULL DEFAULT 'paired'"),
     ):
         if column not in existing:
             db.execute(f"ALTER TABLE public_evidence_retry ADD COLUMN {column} {dtype}")
+    db.execute("""CREATE TABLE IF NOT EXISTS public_unpaired_gaps(
+        generation INTEGER NOT NULL, post TEXT NOT NULL, initial TEXT NOT NULL,
+        PRIMARY KEY(generation,post))""")
+    db.execute("""CREATE VIEW IF NOT EXISTS public_serving_gaps AS
+        SELECT p.generation,p.post,p.incumbent AS initial,'paired' AS serving_sample
+        FROM pairs p JOIN experiments e ON e.generation=p.generation AND e.model=p.model
+        WHERE e.mode='public' AND p.phase IN ('screen','confirm')
+          AND p.incumbent IN ('DRAFT FAILED EVIDENCE CHECK','NOT ENOUGH EVIDENCE')
+        UNION ALL
+        SELECT u.generation,u.post,u.initial,'unpaired' AS serving_sample
+        FROM public_unpaired_gaps u JOIN experiments e ON e.generation=u.generation
+        WHERE e.mode='public' AND NOT EXISTS(
+            SELECT 1 FROM pairs p WHERE p.generation=u.generation AND p.post=u.post)""")
+
+
+def pending(db, model, now):
+    """Only still-young, previously observed formal posts can enter or resume a retry."""
+    return db.execute(
+        """SELECT g.post,g.generation,g.initial,g.serving_sample,c.arm
+           FROM public_serving_gaps g JOIN experiments e USING(generation)
+           JOIN public_feed_impressions i ON i.post=g.post
+           LEFT JOIN public_evidence_retry c ON c.post=g.post
+           WHERE e.model=? AND i.created>? AND (c.post IS NULL OR
+                 (c.generation=g.generation AND (c.outcome IS NULL OR c.outcome='error') AND c.retry_at<=?))
+             AND EXISTS(SELECT 1 FROM public_attempts a WHERE a.post=g.post)
+             AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=g.post)
+             AND NOT EXISTS(SELECT 1 FROM quality_assignments a WHERE a.mode='public' AND a.post=g.post)
+           ORDER BY i.seen_at,g.post""",
+        (model, now - 8 * 3600, now),
+    ).fetchall()
 
 
 def enroll(db, model, now, reader_contexts=None):
     # Only actual public arrivals with a durable serving decision qualify. The challenger is blinded.
-    rows = db.execute(
-        """
-        SELECT p.post,p.generation,p.incumbent FROM pairs p
-        JOIN experiments e ON e.generation=p.generation AND e.mode='public'
-        JOIN public_feed_impressions i ON i.post=p.post AND i.created>?
-        WHERE p.model=? AND p.phase IN ('screen','confirm') AND p.incumbent IN (?,?)
-        AND EXISTS(SELECT 1 FROM public_attempts a WHERE a.post=p.post)
-        AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=p.post)
-        AND NOT EXISTS(SELECT 1 FROM public_evidence_retry c WHERE c.post=p.post)
-        ORDER BY i.seen_at,p.post
-    """,
-        (now - 8 * 3600, model, *OUTCOMES),
-    ).fetchall()
+    rows = pending(db, model, now)
     if not rows:
         return
     with db:
-        for post, generation, initial in rows:
-            if reader_contexts is not None and post not in reader_contexts:
+        for post, generation, initial, sample, assigned in rows:
+            if assigned or (
+                reader_contexts is not None and post not in reader_contexts
+            ):
                 continue
             clues = (
                 reader_suggestions(reader_contexts[post])
@@ -72,16 +93,18 @@ def enroll(db, model, now, reader_contexts=None):
             arms = QUERY_ARMS if clues else ORIGINAL_ARMS
             count = db.execute(
                 """SELECT count(*) FROM public_evidence_retry
-                   WHERE generation=? AND initial=? AND arm IN (?,?)""",
-                (generation, initial, *arms),
+                   WHERE generation=? AND initial=? AND serving_sample=? AND arm IN (?,?)""",
+                (generation, initial, sample, *arms),
             ).fetchone()[0]
             trial = TRIAL + "/reader_query" if clues else TRIAL
+            if sample == "unpaired":
+                trial += "/unpaired"
             seed = f"{trial}/{model}/{generation}/{initial}/{count // 2}"
             first = sha256(seed.encode()).digest()[0] % 2
             arm = arms[(first + count) % 2]
             db.execute(
-                """INSERT OR IGNORE INTO public_evidence_retry(post,generation,initial,arm,enrolled,frozen_clues)
-                   VALUES(?,?,?,?,?,?)""",
+                """INSERT OR IGNORE INTO public_evidence_retry(post,generation,initial,arm,enrolled,frozen_clues,serving_sample)
+                   VALUES(?,?,?,?,?,?,?)""",
                 (
                     post,
                     generation,
@@ -89,6 +112,7 @@ def enroll(db, model, now, reader_contexts=None):
                     arm,
                     now,
                     json.dumps(clues) if clues else None,
+                    sample,
                 ),
             )
 
@@ -137,6 +161,7 @@ def run(db, model, posts, limit, log, assess, flush, start, end, *, reader_query
             JOIN public_feed_impressions i ON i.post=c.post AND i.created>?
             WHERE (c.outcome IS NULL OR c.outcome='error') AND c.retry_at<=?
             AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=c.post)
+            AND NOT EXISTS(SELECT 1 FROM quality_assignments a WHERE a.mode='public' AND a.post=c.post)
             ORDER BY i.created,c.enrolled,c.post""",
         (model, now - 8 * 3600, now),
     ):
@@ -252,10 +277,51 @@ def observe_rating(db, post, digest, age, rating):
     )
 
 
+def coverage(db, start, end, now):
+    groups = defaultdict(Counter)
+    for (
+        sample,
+        seen,
+        created,
+        enrolled,
+        outcome,
+        other_submission,
+        reserved,
+    ) in db.execute(
+        """SELECT g.serving_sample,i.seen_at,i.created,c.enrolled,c.outcome,
+                  EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=g.post),
+                  EXISTS(SELECT 1 FROM quality_assignments a WHERE a.mode='public' AND a.post=g.post)
+           FROM public_serving_gaps g JOIN public_feed_impressions i ON i.post=g.post
+           LEFT JOIN public_evidence_retry c ON c.generation=g.generation AND c.post=g.post
+           WHERE i.seen_at<? AND i.seen_at<=?
+             AND EXISTS(SELECT 1 FROM public_attempts a WHERE a.post=g.post)""",
+        (end, now),
+    ):
+        period = "before_scoring" if seen < start else "scoring_window"
+        group = groups[period, sample]
+        if enrolled is not None:
+            category = "enrolled"
+        elif reserved or other_submission:
+            category = "otherwise_assigned_or_submitted"
+        elif now >= end or now >= created + 8 * 3600:
+            category = "expired_before_enrollment"
+        else:
+            category = "still_young_unassigned"
+        group.update([category, "observed_gaps"])
+        group["completed_research"] += int(
+            outcome is not None and outcome not in ("error", "expired")
+        )
+    return [
+        {"first_seen_period": period, "serving_sample": sample, **counts}
+        for (period, sample), counts in sorted(groups.items())
+    ]
+
+
 def results(db, start, end, now):
     groups = defaultdict(lambda: (Counter(), [], Counter()))
     for (
         initial,
+        sample,
         arm,
         enrolled,
         created,
@@ -269,7 +335,7 @@ def results(db, start, end, now):
         cited,
     ) in db.execute(
         """
-        SELECT c.initial,c.arm,c.enrolled,i.created,c.outcome,c.generated,s.stage,
+        SELECT c.initial,c.serving_sample,c.arm,c.enrolled,i.created,c.outcome,c.generated,s.stage,
                c.exact_rating_72h,s.rating,s.at,c.returned_source,c.verified_citing_source
         FROM public_evidence_retry c JOIN public_feed_impressions i USING(post)
         LEFT JOIN submissions s ON s.mode='public' AND c.post=s.post AND s.generation=c.generation
@@ -278,7 +344,7 @@ def results(db, start, end, now):
         (TRIAL,),
     ):
         period = "before_scoring" if enrolled < start else "scoring_window"
-        counts, grades, reasons = groups[period, initial, arm]
+        counts, grades, reasons = groups[period, initial, sample, arm]
         counts.update(
             assigned=1,
             attempted=int(outcome is not None),
@@ -313,6 +379,7 @@ def results(db, start, end, now):
         {
             "enrollment_period": period,
             "initial_serving_outcome": initial,
+            "serving_sample": sample,
             "research_arm": arm,
             "comparison": "reader_query" if arm in QUERY_ARMS else "evidence_search",
             **counts,
@@ -327,5 +394,7 @@ def results(db, start, end, now):
                 "mature_unobserved": counts["mature_unobserved"],
             },
         }
-        for (period, initial, arm), (counts, grades, reasons) in sorted(groups.items())
+        for (period, initial, sample, arm), (counts, grades, reasons) in sorted(
+            groups.items()
+        )
     ]

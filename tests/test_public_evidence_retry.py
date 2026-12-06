@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import compete
 import public_evidence_retry as retry
@@ -215,8 +215,8 @@ class PublicEvidenceRetryTests(TestCase):
         run(db, query_posts, 2, self.now + 901)
         run(db, query_posts, 2, self.now + 902)
         self.assertEqual(assess.call_count, 4)
-        for call in assess.call_args_list:
-            post, _, policy = call.args
+        for attempt in assess.call_args_list:
+            post, _, policy = attempt.args
             self.assertEqual(
                 retry.reader_suggestions(post), ["private clue", "x" * 400, "date"]
             )
@@ -233,6 +233,126 @@ class PublicEvidenceRetryTests(TestCase):
             self.assertEqual(group["known_72h_crh_yield"]["drafted"], 1)
         self.assertNotIn("private clue", json.dumps(report) + self.args.log.read_text())
         send.assert_not_called()
+
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_public_page")
+    @patch("compete.submit_note")
+    @patch("compete.assess")
+    def test_unpaired_gap_can_be_recovered_off_head_and_published_once(
+        self, assess, send, feed, notes
+    ):
+        self.args.posts = self.args.workers = 1
+        self.args.public_reader_query_retry = True
+        media_policy = rsi.ResearchStrategy("", use_attached_media=True).encode()
+        self.db.execute(
+            "UPDATE experiments SET challenger=? WHERE generation=?",
+            (media_policy, self.trial.generation),
+        )
+        post = self.post("217")
+        post.note_request_suggestions = [{"suggestion": "archival date"}]
+        unobserved = self.post("unknown")
+        feed.side_effect = [
+            ([], None),
+            ([post], None),
+            ([], "next"),
+            ([unobserved, post], None),
+            ([post], None),
+        ]
+        note = self.note("217")
+        assess.side_effect = [
+            compete.Draft(retry.OUTCOMES[1]),
+            compete.Draft("positive", note, 0.2, True),
+        ]
+        send.return_value = {
+            "data": {"id": str((int(self.now * 1000) - 1288834974657) << 22)}
+        }
+        compete.batch(self.db, self.args)
+        compete.batch(self.db, self.args)
+        self.assertEqual(assess.call_count, 1)
+        self.assertFalse(self.db.execute("SELECT 1 FROM pairs").fetchone())
+        row = self.db.execute(
+            "SELECT serving_sample,outcome FROM public_evidence_retry"
+        ).fetchone()
+        self.assertEqual(tuple(row), ("unpaired", None))
+        compete.batch(self.db, self.args)
+        compete.batch(self.db, self.args)
+        self.assertIn(call(1, "next"), feed.call_args_list)
+        self.assertEqual(assess.call_count, 2)
+        self.assertEqual(assess.call_args.args[0].post.post_id, "217")
+        send.assert_called_once_with(note, test_mode=False)
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM public_feed_impressions").fetchone()[
+                0
+            ],
+            1,
+        )
+        self.assertFalse(
+            self.db.execute("SELECT 1 FROM quality_assignments").fetchone()
+        )
+        result = retry.results(self.db, compete.START, compete.END, self.now + 1)[0]
+        self.assertEqual(
+            (result["serving_sample"], result["comparison"], result["confirmed"]),
+            ("unpaired", "reader_query", 1),
+        )
+        cohort = retry.coverage(self.db, compete.START, compete.END, self.now + 1)[0]
+        self.assertEqual(
+            (cohort["observed_gaps"], cohort["enrolled"], cohort["completed_research"]),
+            (1, 1, 1),
+        )
+
+    def test_coverage_keeps_unassigned_gaps_and_isolates_quality_trials(self):
+        for pid in ("ready", "off_page", "assigned", "old"):
+            self.seed(pid, age=9 * 3600 if pid == "old" else 3600)
+            self.db.execute("DELETE FROM pairs WHERE post=?", (pid,))
+            self.db.execute(
+                "INSERT INTO public_unpaired_gaps VALUES(?,?,?)",
+                (self.trial.generation, pid, retry.OUTCOMES[0]),
+            )
+        self.seed("paired")
+        self.db.execute(
+            "INSERT INTO quality_assignments(generation,mode,post,arm) VALUES(?,'public','assigned','challenger')",
+            (self.trial.generation,),
+        )
+        retry.enroll(
+            self.db,
+            "fixture",
+            self.now,
+            {pid: self.post(pid) for pid in ("ready", "assigned", "old", "paired")},
+        )
+        self.assertCountEqual(
+            [r[0] for r in self.db.execute("SELECT post FROM public_evidence_retry")],
+            ["ready", "paired"],
+        )
+        rows = {
+            g["serving_sample"]: g
+            for g in retry.coverage(self.db, compete.START, compete.END, self.now)
+        }
+        self.assertEqual(rows["paired"]["enrolled"], 1)
+        self.assertEqual(
+            rows["unpaired"],
+            {
+                "first_seen_period": "before_scoring",
+                "serving_sample": "unpaired",
+                "observed_gaps": 4,
+                "enrolled": 1,
+                "still_young_unassigned": 1,
+                "expired_before_enrollment": 1,
+                "otherwise_assigned_or_submitted": 1,
+                "completed_research": 0,
+            },
+        )
+        self.db.execute(
+            "UPDATE public_evidence_retry SET outcome='error',retry_at=? WHERE post='ready'",
+            (self.now + 900,),
+        )
+        self.assertEqual(
+            [
+                r[0]
+                for r in retry.pending(self.db, "fixture", self.now)
+                if r[3] == "unpaired"
+            ],
+            ["off_page"],
+        )
 
     def test_old_assignments_keep_unmeasured_source_and_grade(self):
         with sqlite3.connect(":memory:") as db:

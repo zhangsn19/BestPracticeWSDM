@@ -276,6 +276,7 @@ def sync(db, log, mode):
         if query_replays := rsi_feedback.reader_query_replays(log.parent):
             metrics["reader_query_replays"] = query_replays
         metrics["public_evidence_retry"] = public_evidence_retry.results(db, START, END, time.time())
+        metrics["public_evidence_retry_coverage"] = public_evidence_retry.coverage(db, START, END, time.time())
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
         metrics["weekly_prize_activity"] = quality.weekly_prize_activity(db, START, END, time.time())
         metrics["crh_by_initial_impressions"] = {
@@ -652,6 +653,12 @@ def remember(
                    ON CONFLICT(window_start,post) DO UPDATE SET drafted=max(drafted,excluded.drafted)""",
                 (public_window, post_id, int(drafted)),
             )
+            if (trial.phase in {"screen", "confirm"} and not assignment and not shadow_pending
+                    and alternate is None and decision.outcome == "skipped" and initial.outcome in public_evidence_retry.OUTCOMES):
+                db.execute(
+                    "INSERT OR IGNORE INTO public_unpaired_gaps(generation,post,initial) VALUES(?,?,?)",
+                    (trial.generation, post_id, initial.outcome),
+                )
         if learn:
             rsi_feedback.remember_examples(db, mode, post, trial, result)
         if assignment:
@@ -820,14 +827,20 @@ def flush(db, log, mode):
 
 def recover_deferred_public_posts(db, args, head, cursor, page_size):
     now = time.time()
+    if not cursor or now < setting(db, "next_public_backlog_scan", 0):
+        return head
     missing = {post for (post,) in db.execute(
         """SELECT i.post FROM public_feed_impressions i WHERE i.created>?
            AND NOT EXISTS(SELECT 1 FROM public_attempts a WHERE a.post=i.post)
            AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=i.post)
            AND NOT EXISTS(SELECT 1 FROM work w WHERE w.mode='public' AND w.post=i.post AND w.retry_at IS NULL)""",
         (now - 8 * 3600,),
-    )} - {p.post.post_id for p in head}
-    if not missing or not cursor or now < setting(db, "next_public_backlog_scan", 0):
+    )}
+    if ((getattr(args, "public_reader_query_retry", False) or getattr(args, "public_evidence_retry", False))
+            and not args.public_corpus and now < END):
+        missing.update(row[0] for row in public_evidence_retry.pending(db, args.model, now))
+    missing.difference_update(p.post.post_id for p in head)
+    if not missing:
         return head
     recovered = []
     total = len(missing)

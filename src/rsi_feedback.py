@@ -792,11 +792,17 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                         f"The group had {counts['confirmed_submissions']} confirmed submissions and "
                         f"{grade['successful']}/{grade['resolved']} observed CRH at 72–84 hours."
                     )
+        for cohort in receipts.get("public_evidence_retry_coverage", []):
+            lines.append(
+                f"Of {cohort['observed_gaps']} {cohort['serving_sample']} serving evidence gaps "
+                f"first seen {cohort['first_seen_period']}, {cohort.get('enrolled', 0)} entered a retry "
+                f"and {cohort['completed_research']} completed fresh research."
+            )
         for group in receipts.get("public_evidence_retry", []):
             grade = group["exact_crh_at_72h"]
             lines.append(
                 f"Public evidence retries ({group['enrollment_period']}, {group['initial_serving_outcome']}, "
-                f"{group['research_arm']}) attempted {group['attempted']}/{group['assigned']} posts, "
+                f"{group.get('serving_sample', 'paired')}, {group['research_arm']}) attempted {group['attempted']}/{group['assigned']} posts, "
                 f"drafted on {group['drafted']} and confirmed {group['confirmed']} submissions. "
                 f"Exact-text 72-hour CRH was {grade['successful']}/{grade['resolved']} with "
                 f"{grade['pending_or_unknown']} pending or unlinked."
