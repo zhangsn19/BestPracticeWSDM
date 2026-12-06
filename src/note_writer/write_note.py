@@ -168,13 +168,16 @@ def research_post_and_write_note(
 
         draft = response["note_text"].strip()
         tags = response["misleading_tags"]
+        if rejected is not None:
+            old_urls = list(dict.fromkeys(URL_PATTERN.findall(rejected.note_text)))
+            revised_urls = set(URL_PATTERN.findall(draft))
+            if not revised_urls.issubset(old_urls):
+                return NoteResult(**context, draft=draft, refusal="REVISION ADDED UNVERIFIED URL")
+            if draft and not revised_urls and len(old_urls) == 1:
+                draft += "\n" + old_urls[0]
         prose = URL_PATTERN.sub("", draft).strip()
         if not tags or not prose or not URL_PATTERN.search(draft) or len(prose) > 280:
             return NoteResult(**context, draft=draft, refusal="DRAFT FAILED FORMAT CHECK")
-        if rejected is not None:
-            old_urls = set(URL_PATTERN.findall(rejected.note_text))
-            if not set(URL_PATTERN.findall(draft)).issubset(old_urls):
-                return NoteResult(**context, draft=draft, refusal="REVISION ADDED UNVERIFIED URL")
         if not _verify_note(description, draft):
             return NoteResult(**context, draft=draft, refusal="DRAFT FAILED EVIDENCE CHECK")
 
