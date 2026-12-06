@@ -21,13 +21,13 @@ TEST_MODE=true uv run --locked python src/main.py --num-posts 3
 uv run --locked python src/check_scores.py
 ```
 
-下一轮在同一批样本上对比官方 starter 和双阶段版本，记录证据核验通过率、跳过率、每条草稿耗时和服务端评分。正式赛目标是提高 CRH 条数，同时观察提交量和每条获评 CRH 的成本。Grok 版用于总榜，开放权重专项需更换研究和验证后端。
+下一轮在同一批样本上对比官方 starter 和双阶段版本，记录证据核验通过率、跳过率、每条草稿耗时和服务端评分。正式赛目标是提高 CRH 条数，同时观察提交量和每条获评 CRH 的成本。总榜允许任意模型。开放权重专项要求在整个正式计分期满足所报档位的模型规模限制。
 
 已有 OAuth 1.0a 的旧应用可在本地 .env 设置 X_AUTH_MODE=oauth1 和四个 X 凭据字段，运行同样的命令。资格赛 feed 已用旧应用做只读验证。官方公告给出的旧应用迁移截止日为 2027 年 1 月 31 日。
 
 ## 第三方模型网关
 
-将 `NOTE_MODEL_BASE_URL`、`NOTE_MODEL_API_KEY` 和 `NOTE_MODEL_NAME` 配置在本地 .env。非默认网关只使用自己的密钥。模型必须能通过 Responses API 检索并返回可解析的 JSON。模型列表中出现的名称不代表账户有可用渠道。接入新的网关时，先用公开的合成样本验证，再用资格赛 feed 做 dry run。使用 Grok 走总榜。
+将 `NOTE_MODEL_BASE_URL`、`NOTE_MODEL_API_KEY` 和 `NOTE_MODEL_NAME` 配置在本地 .env。非默认网关只使用自己的密钥。模型必须能通过 Responses API 检索并返回可解析的 JSON。模型列表中出现的名称不代表账户有可用渠道。接入新的网关时，先用公开的合成样本验证，再用资格赛 feed 做 dry run。Grok 额度可用于 xAI 后端，其他符合赛事规则的模型也可参加总榜。[主办方赛事说明](https://wsdmcup2027.github.io/)
 
 ## 持续质量试跑
 
@@ -42,6 +42,8 @@ uv run --locked python src/check_scores.py
 ## 运行 RSI writer
 
 X 一旦开放正式 feed，writer 就持续写正式 Note，包括计分前。正式初筛和独立确认时，每个帖子的现用策略先完成研究、独立核验和 X 预评，符合条件就排入提交队列并尝试提交，再为同帖运行实验策略。正式 Note ID 与后台对照结果分别记录。重启时没有取得实验结果的对照单列。
+
+领奖活跃度要求是八个正式计分周中至少六周各提交 100 条。公开回执里的 `weekly_prize_activity` 用正式 Note ID 的创建时间归周，给出各周已确认条数、距 100 条的差额和已达标周数。总榜按计分期 CRH 总数排序，同分时先比较投稿总数，较少者优先。[赛事排名与领奖规则](https://wsdmcup2027.github.io/)
 
 当前参赛使用 `.venv/bin/python src/compete.py --model MODEL --publish-when-admitted` 启动单个 writer。X 正式 feed 首次成功响应后，它记录当时已存在的帖子。每个正式批次结束后等待 30 秒，再检查新到的候选。按原帖在正式提交时的年龄分组，比较提交后 72–84 小时的 CRH 率。首条提交成功后继续处理下一条，计分前也运行。正式 Note ID 确认提交，计分期以 X 的 CRH 和主办方榜单检验成绩。它沿用已有模型、X 授权及核验配置。去掉公开发布参数可以只跑资格赛。另一种入口 `.venv/bin/python src/compete.py --public-corpus --publish-when-admitted` 只用本机文本匹配，独立读取 Full Fact 的公开订阅和 ClaimReview。这个入口要求原帖完整陈述与被核查主张匹配，保留原文的纠正说明，经 X 正分评估后才提交，因而覆盖范围有限。
 
