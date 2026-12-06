@@ -175,6 +175,19 @@ class GateTests(TestCase):
         self.assertEqual(score.call_count, 2)
         self.assertEqual(gate.outcomes(self.db), [])
 
+    @patch("qualification_gate._verify_note", return_value=False)
+    def test_exhausted_cohort_has_no_official_label(self, verify):
+        self.seed("11", -0.2)
+        gate.freeze(self.db, self.model, [])
+        self.assertFalse(gate.step(self.db, self.model, self.posts, self.log))
+        report = gate.results(self.db)
+        self.assertEqual(report["state"], "frozen_cohort_exhausted")
+        self.assertEqual(report["cases"], {"evidence_rejected": 1})
+        self.assertEqual(
+            report["by_rechecked_band"]["nonpositive"]["exact_three_high"]["resolved"],
+            0,
+        )
+
     def test_freeze_and_window_are_stable(self):
         for i, score in enumerate((-0.251, -0.25, 0, 0.1)):
             self.seed(str(i), score)

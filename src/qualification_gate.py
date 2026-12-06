@@ -153,7 +153,10 @@ def trial_state(db):
         >= 50
     ):
         return "admission_window_full"
-    return "collecting"
+    remaining = db.execute("""SELECT 1 FROM qualification_gate_cases g WHERE g.draft IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='test' AND s.post=g.post)
+        LIMIT 1""").fetchone()
+    return "collecting" if remaining else "frozen_cohort_exhausted"
 
 
 def results(db):
