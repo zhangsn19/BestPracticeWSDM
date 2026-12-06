@@ -127,6 +127,34 @@ class ReaderQueryTests(TestCase):
             )
             self.assertTrue(all(v["selected"] == 0 for v in other.values()))
             self.assertEqual(assess.call_count, 6)
+            complete = list(replay.read_events(log))
+            broken = root / "incomplete-pair.jsonl"
+            for row in complete:
+                if (
+                    row.get("event") == "reader_query_replay_pair"
+                    and row["post_id"] == "unresolved"
+                ):
+                    row["arms"]["reader_clues"]["outcome"] = "error"
+            broken.write_text("".join(json.dumps(row) + "\n" for row in complete))
+            repeated = replay.run(
+                ro, "fixture", root / "repeated", workers=1, retry_incomplete=[broken]
+            )
+            self.assertEqual(repeated["baseline"]["selected"], 0)
+            self.assertEqual(repeated["after_evidence_retry"]["comparable"], 1)
+            self.assertEqual(assess.call_count, 8)
+            complete[0]["policy_ids"] = {
+                "post_only": "different",
+                "reader_clues": "changed",
+            }
+            broken.write_text("".join(json.dumps(row) + "\n" for row in complete))
+            with self.assertRaisesRegex(ValueError, "same query policies"):
+                replay.run(
+                    ro,
+                    "fixture",
+                    root / "invalid",
+                    workers=1,
+                    retry_incomplete=[broken],
+                )
             legacy = rsi.ResearchStrategy("old").encode()
             self.assertNotIn("reader_query", legacy)
             self.assertTrue(

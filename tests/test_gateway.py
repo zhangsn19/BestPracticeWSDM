@@ -1,10 +1,29 @@
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import requests
 
 from note_writer.llm_util import get_grok_search_json_response
 
 
 class GatewayTest(TestCase):
+    @patch("note_writer.llm_util.time.sleep")
+    @patch("note_writer.llm_util.requests.post")
+    def test_transport_retry_keeps_payload_and_stops_on_definitive_responses(self, post, sleep):
+        good=Mock(status_code=200)
+        good.json.return_value={"output_text":"{}"}
+        post.side_effect=[requests.ConnectionError(),good]
+        self.assertEqual(get_grok_search_json_response("verify",{}),{})
+        self.assertEqual(post.call_args_list[0],post.call_args_list[1])
+        sleep.assert_called_once()
+        for errors,expected in (([requests.Timeout(),requests.ConnectionError()],requests.ConnectionError),
+                                ([requests.exceptions.SSLError()],requests.exceptions.SSLError),
+                                ([Mock(status_code=429)],RuntimeError)):
+            post.reset_mock()
+            post.side_effect=errors
+            with self.assertRaises(expected):
+                get_grok_search_json_response("verify",{})
+            self.assertEqual(post.call_count,len(errors))
     @patch.dict("os.environ", {
         "NOTE_MODEL_BASE_URL": "https://example.org/v1",
         "NOTE_MODEL_NAME": "default-verifier",

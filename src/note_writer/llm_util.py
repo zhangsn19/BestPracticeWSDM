@@ -1,6 +1,8 @@
 import json
+import logging
 import os
 import re
+import time
 from urllib.parse import urlsplit
 
 import requests
@@ -23,16 +25,23 @@ def model_api_key() -> str | None:
 
 
 def _make_request(payload: dict, *, page_actions: list[str] | None = None) -> str:
-    """
-    Call the xAI Responses API and return the output text.
-    Currently extremely simple and includes no retry logic.
-    """
+    """Request model output, retrying one interrupted transport before failing the research step."""
     responses_url = _base_url() + "/responses"
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {model_api_key()}",
     }
-    response = requests.post(responses_url, headers=headers, json=payload, timeout=90, allow_redirects=False)
+    for attempt in range(2):
+        try:
+            response = requests.post(responses_url, headers=headers, json=payload, timeout=90, allow_redirects=False)
+            break
+        except requests.exceptions.SSLError:
+            raise
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if attempt:
+                raise
+            logging.getLogger(__name__).warning("Retrying interrupted model request (%s)", type(exc).__name__)
+            time.sleep(1)
     if response.status_code != 200:
         raise RuntimeError(f"Model API returned HTTP {response.status_code}")
     data = response.json()

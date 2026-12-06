@@ -236,7 +236,8 @@ def reader_query_replays(directory):
         directory,
         "reader-query-*.jsonl",
         "reader_query_replay_result",
-        ("at", "model", "parent_generation", "groups", "prior_selections_excluded"),
+        ("at", "model", "parent_generation", "groups", "prior_selections_excluded",
+         "incomplete_pair_recheck", "prior_incomplete_by_group"),
     )
 
 
@@ -763,8 +764,9 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             for group, data in comparison["groups"].items():
                 if data["selected"]:
                     text, clues = (data["arms"][k] for k in ("post_only", "reader_clues"))
+                    trial_kind = "Recheck after an interrupted pair" if comparison.get("incomplete_pair_recheck") else "Query planning"
                     lines.append(
-                        f"Query planning on {data['selected']} {group} posts returned a source on "
+                        f"{trial_kind} on {data['selected']} {group} posts returned a source on "
                         f"{text['returned_source']} with the post and {clues['returned_source']} with reader clues. "
                         f"In {data['comparable']} complete pairs, verified positive prechecks were "
                         f"{data['incumbent_positive']} and {data['challenger_positive']}, respectively."

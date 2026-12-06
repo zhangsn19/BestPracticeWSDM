@@ -65,7 +65,45 @@ def compare(item, policies, order, log):
     return results
 
 
-def run(db, model, log, *, per_group=8, workers=3, exclude=()):
+def incomplete_pairs(paths, model, generation, policies):
+    fingerprints = {
+        arm: sha256(policy.encode()).hexdigest()[:12]
+        for arm, policy in policies.items()
+    }
+    failed = {}
+    for path in paths:
+        events = list(read_events(path))
+        if (
+            not events
+            or events[0].get("event") != "reader_query_replay_start"
+            or events[-1].get("event") != "reader_query_replay_result"
+            or events[-1].get("model") != model
+            or events[-1].get("parent_generation") != generation
+        ):
+            raise ValueError(
+                "Recovery requires a completed reader-query comparison of the same model and generation"
+            )
+        groups = {
+            p: group
+            for group, posts in events[0]["selected_posts"].items()
+            for p in posts
+        }
+        recorded = events[0].get("policy_ids")
+        if recorded is not None and recorded != fingerprints:
+            raise ValueError("Recovery requires the same query policies")
+        for e in events:
+            if e.get("event") == "draft_attempt":
+                arm = e["stage"].removeprefix("reader_query_replay/")
+                if arm not in policies or e.get("policy_id") != fingerprints[arm]:
+                    raise ValueError("Recovery requires the same query policies")
+            if e.get("event") == "reader_query_replay_pair" and any(
+                a["outcome"] == "error" for a in e["arms"].values()
+            ):
+                failed[e["post_id"]] = groups[e["post_id"]]
+    return failed
+
+
+def run(db, model, log, *, per_group=8, workers=3, exclude=(), retry_incomplete=()):
     trial = rsi.latest_trial(db, model, "public")
     if not trial:
         raise ValueError("A formal serving policy is required")
@@ -79,6 +117,7 @@ def run(db, model, log, *, per_group=8, workers=3, exclude=()):
         k: replace(base, reader_query=v).encode()
         for k, v in (("post_only", False), ("reader_clues", True))
     }
+    incomplete = incomplete_pairs(retry_incomplete, model, trial.generation, policies)
     prior = {
         pid
         for path in exclude
@@ -107,6 +146,7 @@ def run(db, model, log, *, per_group=8, workers=3, exclude=()):
         pid = item.post.post_id
         if (
             pid in origins
+            and (not retry_incomplete or incomplete.get(pid) == origins[pid])
             and pid not in submitted
             and pid not in prior
             and 0 <= now - item.post.created_at.timestamp() < 8 * 3600
@@ -127,7 +167,12 @@ def run(db, model, log, *, per_group=8, workers=3, exclude=()):
         model=model,
         generation=trial.generation,
         selected_posts=chosen,
+        policy_ids={
+            arm: sha256(policy.encode()).hexdigest()[:12]
+            for arm, policy in policies.items()
+        },
         prior_selections_excluded=len(prior),
+        incomplete_pair_recheck=bool(retry_incomplete),
     )
     report = {}
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -170,6 +215,8 @@ def run(db, model, log, *, per_group=8, workers=3, exclude=()):
         model=model,
         parent_generation=trial.generation,
         prior_selections_excluded=len(prior),
+        incomplete_pair_recheck=bool(retry_incomplete),
+        prior_incomplete_by_group=dict(Counter(incomplete.values())),
         groups=report,
     )
     return report
@@ -183,6 +230,7 @@ if __name__ == "__main__":
     cli.add_argument("--per-group", type=int, choices=range(1, 101), default=8)
     cli.add_argument("--workers", type=int, choices=range(1, 17), default=3)
     cli.add_argument("--exclude", type=Path, action="append", default=[])
+    cli.add_argument("--retry-incomplete", type=Path, action="append", default=[])
     args = cli.parse_args()
     dotenv.load_dotenv()
     os.environ["NOTE_MODEL_NAME"] = args.model
@@ -196,6 +244,7 @@ if __name__ == "__main__":
                     per_group=args.per_group,
                     workers=args.workers,
                     exclude=args.exclude,
+                    retry_incomplete=args.retry_incomplete,
                 )
             )
         )
