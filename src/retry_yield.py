@@ -14,7 +14,7 @@ from check_scores import get_all_test_notes_written
 from quality import triple_high
 
 
-def first_versions(events):
+def scored_versions(events):
     versions = defaultdict(dict)
     for e in events:
         if (
@@ -36,16 +36,15 @@ def first_versions(events):
         existing = versions[post].get(digest)
         if existing is None or at < existing[0]:
             versions[post][digest] = at, score, digest
-    first_two = {}
-    for post, records in versions.items():
-        ordered = sorted(records.values())
-        if ordered[0][1] <= 0:
-            first_two[post] = ordered[:2]
-    return first_two
+    return {post: sorted(records.values()) for post, records in versions.items()}
 
 
 def summarize(events, receipts, cutoff):
-    first_two = first_versions(events)
+    first_two = {
+        post: versions[:2]
+        for post, versions in scored_versions(events).items()
+        if versions[0][1] <= 0
+    }
     labels = {}
     for note in receipts:
         info = note.get("info") or {}

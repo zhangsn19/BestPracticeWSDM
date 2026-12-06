@@ -24,6 +24,7 @@ import quality
 import revision_pilot
 import rsi
 import rsi_feedback
+import score_retry
 from check_scores import _evaluation_outcomes, get_notes_written
 from cnapi.get_api_eligible_posts import get_eligible_page, get_posts_eligible_for_notes
 from cnapi.submit_note import submit_note
@@ -46,6 +47,7 @@ RATINGS_END = END + 7 * 86400
 
 
 def initialize(db):
+    score_retry.initialize(db)
     author_context.initialize(db)
     quality.initialize(db)
     evidence_retry.initialize(db)
@@ -198,6 +200,9 @@ def sync(db, log, mode):
     if mode == "test":
         models = db.execute("SELECT DISTINCT model FROM author_context_trials").fetchall()
         metrics["author_context_trial"] = {m: author_context.results(db, m) for (m,) in models}
+        metrics["score_stratified_research"] = {
+            m: score_retry.results(db, m) for (m,) in db.execute("SELECT model FROM score_retry_setup")
+        }
         metrics["historical_post_recovery"] = recovery_results(db)
         metrics["failed_evidence_research"] = evidence_retry.results(db)
         metrics["revision_pilot"] = revision_pilot.results(db)
@@ -296,6 +301,7 @@ def assess(
     research_model=None,
     revision_hint="",
     require_changed_text=False,
+    previously_scored_hashes=(),
 ):
     strategy = rsi.ResearchStrategy.decode(hint)
     if image_inputs is None:
@@ -326,6 +332,8 @@ def assess(
     score = None
     if result.note is None:
         outcome = "error" if result.error else result.refusal or "error"
+    elif previously_scored_hashes and sha256(text.encode()).hexdigest() in previously_scored_hashes:
+        outcome = "PREVIOUSLY SCORED DRAFT"
     elif (
         require_changed_text
         and rejected is not None
@@ -378,6 +386,11 @@ def research_failed_evidence(post, log, draft):
         post, log, evidence_retry.INSTRUCTION, mode="test", failed_evidence=draft
     )
     return result, None, evidence_retry.PHASE, result
+
+
+def research_score_stratum(post, log, band, prior_hashes):
+    result = assess(post, log, score_retry.INSTRUCTION, mode="test", previously_scored_hashes=prior_hashes)
+    return result, None, f"{score_retry.PHASE}/{band}", result
 
 
 def pilot_revision(post, log, trait, arm, previous):
@@ -462,7 +475,10 @@ def remember(
     post_id = post.post.post_id
     with db:
         if mode == "test":
-            if trial.phase == author_context.PHASE:
+            if trial.phase == score_retry.PHASE:
+                db.execute("UPDATE score_retry_cases SET outcome=?,drafted=max(drafted,?) WHERE model=? AND post=?",
+                           (decision.outcome, int(decision.generated), trial.model, post_id))
+            elif trial.phase == author_context.PHASE:
                 author_context.finish(db, trial.model, post_id, initial, alternate, decision)
             elif trial.phase == evidence_retry.PHASE:
                 evidence_retry.finish(db, post_id, decision)
@@ -725,7 +741,7 @@ def recovery_batch(db, args, posts, mode):
             """
             WITH runs AS (
                 SELECT generation,phase FROM qualification_history WHERE post=:post AND outcome<>'error'
-                    AND phase NOT IN ('evidence_research','revision_pilot','author_context_v1')
+                    AND phase NOT IN ('evidence_research','revision_pilot','author_context_v1','score_retry_v1')
                 UNION ALL SELECT generation,'paired' FROM pairs WHERE model=:model AND post=:post
             ), exposures AS (
                 SELECT e.generation,e.incumbent,e.challenger,r.phase
@@ -829,17 +845,27 @@ def batch(db, args):
         ):
             continue
         candidates[post.post.post_id] = post
-    recovery = None if candidates else recovery_batch(db, args, posts, mode)
+    retry_pilot = getattr(args, "score_retry", None) if mode == "test" else None
+    other_posts = posts
+    if retry_pilot and not candidates:
+        reserved = {p for (p,) in db.execute("SELECT post FROM score_retry_cases WHERE model=?", (args.model,))}
+        other_posts = [p for p in posts if p.post.post_id not in reserved]
+    recovery = None if candidates else recovery_batch(db, args, other_posts, mode)
     if (not candidates and not recovery and mode == "test" and not args.public_corpus
-            and getattr(args, "test_author_context", False)):
+            and (retry_pilot or getattr(args, "test_author_context", False))):
         generation = db.execute(
             "SELECT max(generation) FROM experiments WHERE model=?", (args.model,)
         ).fetchone()[0]
         if generation is not None:
-            targets = author_context.targets(db, args.model, generation, posts, min(args.posts, args.workers))
-            if targets:
-                recovery = (targets, f"test/{args.model}/{author_context.PHASE}",
-                            rsi.Trial(generation, args.model, "", "", author_context.PHASE))
+            limit = min(args.posts, args.workers)
+            if retry_pilot and (targets := score_retry.targets(db, retry_pilot, args.model, generation, posts, limit)):
+                recovery = (targets, f"test/{args.model}/{score_retry.PHASE}",
+                            rsi.Trial(generation, args.model, score_retry.INSTRUCTION, "", score_retry.PHASE))
+            elif getattr(args, "test_author_context", False):
+                targets = author_context.targets(db, args.model, generation, other_posts, limit)
+                if targets:
+                    recovery = (targets, f"test/{args.model}/{author_context.PHASE}",
+                                rsi.Trial(generation, args.model, "", "", author_context.PHASE))
     if recovery:
         candidates, work_key, recovery_trial = recovery
     available = len(candidates)
@@ -960,6 +986,10 @@ def batch(db, args):
                         assigned_process, post, args.log, trial, mode, arm, corpus
                     )
                     assigned_jobs[job] = arm
+                elif trial.phase == score_retry.PHASE:
+                    band, hashes = db.execute("SELECT band,prior_hashes FROM score_retry_cases WHERE model=? AND post=?",
+                                              (args.model, post_id)).fetchone()
+                    job = pool.submit(research_score_stratum, post, args.log, band, json.loads(hashes))
                 elif trial.phase == author_context.PHASE:
                     served, accounts, retry = db.execute(
                         "SELECT served,labels,served_outcome='error' FROM author_context_trials WHERE model=? AND post=?",
@@ -1073,6 +1103,8 @@ def run(args):
             args.revision_pilot = revision_pilot.from_replays(
                 paths, args.model, getattr(args, "evidence_history", [])
             )
+        if audit := getattr(args, "test_score_retry", None):
+            args.score_retry = score_retry.load(db, args.model, audit, args.log)
         os.environ["NOTE_MODEL_NAME"] = args.model
         if not args.public_corpus and not model_api_key():
             raise SystemExit("Model credential missing")
@@ -1084,6 +1116,7 @@ def run(args):
             model=args.model,
             live_enabled=args.publish_when_admitted,
             test_author_context=getattr(args, "test_author_context", False),
+            test_score_retry=getattr(getattr(args, "score_retry", None), "threshold", None),
             test_revision_pilot=getattr(
                 getattr(args, "revision_pilot", None), "trait", None
             ),
@@ -1154,6 +1187,8 @@ if __name__ == "__main__":
         help="Trial a verified source record before composition",
     )
     parser.add_argument("--publish-when-admitted", action="store_true")
+    parser.add_argument("--test-score-retry", type=Path, metavar="AUDIT",
+                        help="Compare fresh research on historical first-score strata using a retry_yield audit.")
     parser.add_argument("--test-author-context", action="store_true",
                         help="Compare research with and without account attribution on idle test pages.")
     parser.add_argument(

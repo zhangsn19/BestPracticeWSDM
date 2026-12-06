@@ -270,6 +270,15 @@ def operational(directory, mode):
                 pass  # A missing or incomplete optional benchmark leaves writer observations usable.
     if mode == "test":
         feedback["instrumented_test_cohort"] = funnel.get("instrumented_test", {})
+        control_file = directory / "citation-control-audit.json"
+        if control_file.is_file():
+            try:
+                controls = json.loads(control_file.read_text())
+                feedback["citation_controls"] = {k: controls[k] for k in (
+                    "selected", "distinct_original_hosts", "outcomes", "controls", "limits"
+                )}
+            except (ValueError, KeyError, TypeError):
+                pass
         retry_audit = directory / "second-draft-yield.json"
         if retry_audit.is_file():
             try:
@@ -351,6 +360,8 @@ def operational(directory, mode):
                                 "verifier",
                                 "by_stratum",
                                 "arm_outcomes",
+                                "distinct_donor_posts",
+                                "verified_drafts_citing_a_retrieved_url",
                             )
                             if k in row
                         }
@@ -478,6 +489,14 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
     ]
     if mode == "test":
         quality = receipts.get("recent_triple_high", {})
+        for band, result in receipts.get("score_stratified_research", {}).get(model, {}).items():
+            grades = result["official_three_high"]
+            lines += [
+                f"Fresh research in the {band} first-score group covered {result['attempted']}/{result['assigned']} "
+                f"assigned posts and drafted on {result['drafted']}. Official three High reached "
+                f"{grades['successful']}/{grades['resolved']} evaluated submissions, with {grades['pending_or_unknown']} pending.",
+                "",
+            ]
         if attribution := receipts.get("author_context_trial", {}).get(model):
             pairs = attribution["paired"]
             lines += [
