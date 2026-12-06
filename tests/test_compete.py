@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import compete
 import public_corpus
+import quality
 import rsi
 from data_models import Post, PostWithContext
 
@@ -68,7 +69,30 @@ class CompetitionTests(TestCase):
                 "nonpositive",
                 "positive" if i < 20 else "nonpositive",
             )
-        self.assertEqual(rsi.advance(self.db, trial)["decision"], "promoted")
+        self.assertEqual(rsi.advance(self.db, trial)["decision"], "quality")
+        for arm in ("incumbent", "challenger"):
+            for i in range(quality.TARGET):
+                post = arm + str(i)
+                self.db.execute(
+                    "INSERT INTO quality_assignments VALUES(?,?,?,?,?,?,?)",
+                    (trial.generation, "test", post, arm, "positive", time.time(), 1),
+                )
+                self.db.execute(
+                    "INSERT INTO submissions(mode,post,generation,stage) VALUES('test',?,?,'confirmed')",
+                    (post, trial.generation),
+                )
+                if arm == "challenger" and i == 0:
+                    continue
+                self.db.execute(
+                    "INSERT INTO official_quality VALUES('test',?,1,NULL,0)", (post,)
+                )
+        compete.advance_quality(self.db, "fixture", "test", self.log)
+        self.assertEqual(rsi.policy(self.db, "fixture").phase, "quality")
+        self.db.execute("UPDATE quality_assignments SET at=?", (time.time(),))
+        self.db.execute(
+            "INSERT INTO official_quality VALUES('test','challenger0',1,NULL,0)"
+        )
+        compete.advance_quality(self.db, "fixture", "test", self.log)
         child = rsi.policy(
             self.db, "fixture", propose=lambda *args: "New research guidance"
         )
@@ -95,7 +119,7 @@ class CompetitionTests(TestCase):
     def test_tied_strategy_retains_incumbent_on_resume(self):
         trial = rsi.policy(self.db, "fixture")
         for i in range(12):
-            rsi.observe(self.db, trial, str(i), "positive", "positive")
+            rsi.observe(self.db, trial, str(i), "nonpositive", "nonpositive")
         self.assertEqual(rsi.advance(self.db, trial)["decision"], "retained")
         second = rsi.connect(self.root / "test.db")
         self.addCleanup(second.close)

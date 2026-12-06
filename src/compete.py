@@ -9,7 +9,7 @@ import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -17,6 +17,7 @@ from pathlib import Path
 import dotenv
 
 import public_corpus
+import quality
 import rsi
 from check_scores import _evaluation_outcomes, get_notes_written
 from cnapi.get_api_eligible_posts import get_eligible_page, get_posts_eligible_for_notes
@@ -32,6 +33,7 @@ END = datetime(2027, 2, 6, tzinfo=UTC).timestamp()
 
 
 def initialize(db):
+    quality.initialize(db)
     db.executescript("""
         CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE IF NOT EXISTS work (
@@ -84,6 +86,9 @@ def sync(db, log, mode):
             if not post:
                 continue
             rating = info.get("rating_status") or "unknown"
+            quality.observe_receipt(
+                db, note, mode, str(post), time.time() - receipt_time(note)
+            )
             db.execute(
                 """INSERT INTO submissions(mode,post,stage,at,note_id,rating)
                           VALUES(?,?,'confirmed',?,?,?) ON CONFLICT(mode,post) DO UPDATE SET
@@ -99,7 +104,22 @@ def sync(db, log, mode):
         "evaluated": sum(bool(_evaluation_outcomes(n)) for n in notes),
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
+    if mode == "test":
+        metrics["recent_triple_high"] = quality.rate(
+            [quality.triple_high(n) for n in recent]
+        )
     if mode == "public":
+        metrics["crh_at_72h"] = quality.rate(
+            [
+                row[0]
+                for row in db.execute(
+                    """SELECT q.value FROM submissions s LEFT JOIN official_quality q
+               ON s.post=q.post AND s.mode=q.mode WHERE s.mode='public' AND s.stage='confirmed'
+               AND s.at>=? AND s.at<? AND s.at<=?""",
+                    (START, END, time.time() - quality.PUBLIC_AGE),
+                )
+            ]
+        )
         metrics["scoring_window_ratings"] = dict(
             Counter(
                 (n.get("info") or {}).get("rating_status") or "unknown"
@@ -142,9 +162,10 @@ class Draft:
     outcome: str
     note: ProposedMisleadingNote | None = None
     score: float | None = None
+    generated: bool = False
 
 
-def assess(post, log, hint="", rejected=None):
+def assess(post, log, hint="", rejected=None, mode="test"):
     instruction, use_leads = rsi.research_settings(hint)
     result = research_post_and_write_note(
         post,
@@ -153,12 +174,28 @@ def assess(post, log, hint="", rejected=None):
         rejected=rejected,
         claim_first=True,
     )
+    text = result.note.note_text if result.note else result.draft
+    score = None
     if result.note is None:
-        return Draft("error" if result.error else result.refusal or "error")
-    score = evaluate(log, result.note)
-    if score is None or not math.isfinite(score):
-        return Draft("error")
-    return Draft("positive" if score > 0 else "nonpositive", result.note, score)
+        outcome = "error" if result.error else result.refusal or "error"
+    else:
+        score = evaluate(log, result.note)
+        if score is None or not math.isfinite(score):
+            score, outcome = None, "error"
+        else:
+            outcome = "positive" if score > 0 else "nonpositive"
+    record(
+        log,
+        event="draft_attempt",
+        mode=mode,
+        post_id=post.post.post_id,
+        stage="rewrite" if rejected is not None else "initial",
+        outcome=outcome,
+        draft_hash=sha256(text.encode()).hexdigest() if text else None,
+        verified=result.note is not None,
+        score=score,
+    )
+    return Draft(outcome, result.note, score, bool(text))
 
 
 def process_local(post, log, trial, paired, mode, corpus):
@@ -185,8 +222,8 @@ def process_local(post, log, trial, paired, mode, corpus):
 
 
 def process(post, log, trial, paired, mode):
-    incumbent = assess(post, log, trial.incumbent)
-    challenger = assess(post, log, trial.challenger) if paired else None
+    incumbent = assess(post, log, trial.incumbent, mode=mode)
+    challenger = assess(post, log, trial.challenger, mode=mode) if paired else None
     options = [("incumbent", incumbent)]
     if mode == "test" and challenger:
         options.append(("challenger", challenger))
@@ -196,7 +233,7 @@ def process(post, log, trial, paired, mode):
     # Preserve the previous writer's one evidence-checked revision.
     for arm, draft in options:
         if draft.outcome == "nonpositive":
-            revision = assess(post, log, rejected=draft.note)
+            revision = assess(post, log, rejected=draft.note, mode=mode)
             if revision.outcome == "positive" or revision.outcome == "error":
                 return incumbent, challenger, arm + "_revision", revision
             break
@@ -208,10 +245,40 @@ def process(post, log, trial, paired, mode):
     )
 
 
-def remember(db, mode, post, trial, result, work_key=None):
+def assigned_process(post, log, trial, mode, arm, corpus):
+    instruction = trial.incumbent if arm == "incumbent" else trial.challenger
+    selected = replace(trial, incumbent=instruction)
+    if corpus is None:
+        initial, _, chosen, draft = process(post, log, selected, False, mode)
+    else:
+        initial, _, chosen, draft = process_local(
+            post, log, selected, False, mode, corpus
+        )
+    return initial, None, chosen.replace("incumbent", arm) if chosen else None, draft
+
+
+def remember(db, mode, post, trial, result, work_key=None, assignment=None):
     initial, alternate, arm, decision = result
     post_id = post.post.post_id
     with db:
+        if assignment:
+            db.execute(
+                """INSERT INTO quality_assignments(generation,mode,post,arm,outcome,at,generated) VALUES(?,?,?,?,?,?,?)
+                        ON CONFLICT(generation,mode,post) DO UPDATE SET outcome=excluded.outcome,generated=max(generated,excluded.generated)""",
+                (
+                    trial.generation,
+                    mode,
+                    post_id,
+                    assignment,
+                    decision.outcome,
+                    time.time(),
+                    int(
+                        initial.generated
+                        or decision.generated
+                        or initial.note is not None
+                    ),
+                ),
+            )
         if alternate:
             rsi.observe(db, trial, post_id, initial.outcome, alternate.outcome)
         db.execute(
@@ -362,11 +429,52 @@ def fetch(db, args):
     return "test", posts, following
 
 
+def advance_quality(db, model, mode, log):
+    row = db.execute(
+        "SELECT generation FROM experiments WHERE model=? AND phase='quality' ORDER BY generation DESC LIMIT 1",
+        (model,),
+    ).fetchone()
+    if not row:
+        return
+    g = row[0]
+    cohorts = quality.summary(db, g, mode)
+    coverage = rsi.tally(rsi.observations(db, g, "confirm"))
+    decision = quality.decision(cohorts, coverage)
+    first = db.execute(
+        "SELECT min(at) FROM quality_assignments WHERE generation=? AND mode=?",
+        (g, mode),
+    ).fetchone()[0]
+    expired = first is not None and time.time() - first > 7 * 86400
+    if not decision and expired:
+        decision = "retained"
+    if decision:
+        with db:
+            db.execute(
+                "UPDATE experiments SET phase=? WHERE generation=? AND phase='quality'",
+                (decision, g),
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO quality_reports VALUES(?,?,?)",
+                (g, mode, json.dumps(cohorts)),
+            )
+        record(
+            log,
+            event="quality_decision",
+            incomplete=any(c["resolved"] < quality.TARGET for c in cohorts.values()),
+            generation=g,
+            mode=mode,
+            decision=decision,
+            cohorts=cohorts,
+            coverage=coverage,
+        )
+
+
 def batch(db, args):
     mode, posts, cursor = fetch(db, args)
     if time.time() >= setting(db, "sync_after_" + mode, 0):
         sync(db, args.log, mode)
         save(db, "sync_after_" + mode, time.time() + 180)
+    advance_quality(db, args.model, mode, args.log)
     flush(db, args.log, mode)
     corpus = None
     work_key = mode + "/" + args.model
@@ -446,16 +554,36 @@ def batch(db, args):
             model=args.model,
         )
         with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            cohorts = (
+                quality.summary(db, trial.generation, mode)
+                if trial.phase == "quality"
+                else {}
+            )
+            assigned_jobs = {}
             jobs = {}
             for post_id, post in candidates.items():
                 tested = db.execute(
                     "SELECT 1 FROM pairs WHERE model=? AND post=?",
                     (args.model, post_id),
                 ).fetchone()
-                paired = trial.phase != "serving" and slots > 0 and not tested
+                paired = (
+                    trial.phase in {"screen", "confirm"} and slots > 0 and not tested
+                )
                 if paired:
                     slots -= 1
-                if corpus is None:
+                arm = (
+                    quality.choose_arm(trial.generation, mode, post_id)
+                    if cohorts
+                    else None
+                )
+                if arm and cohorts[arm]["reserved"] < quality.TARGET:
+                    # Reserve one potential submission per job. Refill unused slots next page.
+                    cohorts[arm]["reserved"] += 1
+                    job = pool.submit(
+                        assigned_process, post, args.log, trial, mode, arm, corpus
+                    )
+                    assigned_jobs[job] = arm
+                elif corpus is None:
                     job = pool.submit(process, post, args.log, trial, paired, mode)
                 else:
                     job = pool.submit(
@@ -465,7 +593,9 @@ def batch(db, args):
             for job in as_completed(jobs):
                 post = jobs[job]
                 result = job.result()
-                remember(db, mode, post, trial, result, work_key)
+                remember(
+                    db, mode, post, trial, result, work_key, assigned_jobs.get(job)
+                )
                 record(
                     args.log,
                     event="decision",
@@ -477,7 +607,9 @@ def batch(db, args):
                     generation=trial.generation,
                 )
                 flush(db, args.log, mode)
-        decision = rsi.advance(db, trial) if trial.phase != "serving" else None
+        decision = (
+            rsi.advance(db, trial) if trial.phase in {"screen", "confirm"} else None
+        )
         if decision:
             record(args.log, event="rsi_decision", **decision)
     if mode == "test":

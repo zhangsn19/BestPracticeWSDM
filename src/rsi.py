@@ -37,6 +37,9 @@ def connect(path):
             generation INTEGER PRIMARY KEY, model TEXT NOT NULL, parent INTEGER,
             incumbent TEXT NOT NULL, challenger TEXT NOT NULL, phase TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS quality_reports (
+            generation INTEGER, mode TEXT, report TEXT, PRIMARY KEY(generation, mode)
+        );
         CREATE TABLE IF NOT EXISTS pairs (
             model TEXT, post TEXT, generation INTEGER, phase TEXT,
             incumbent TEXT NOT NULL, challenger TEXT NOT NULL,
@@ -106,6 +109,9 @@ def reflect(parent, history, feedback):
         "The optional use_request_suggestions field makes untrusted leads from people "
         "requesting a note available only to the first research pass. You may change that "
         "setting alone, or keep it and change the instruction. Change one factor at a time. "
+        "Optimize the probability that each submitted note gets all three High grades in test mode "
+        "or CRH when public, alongside total helpful coverage. Use resolved outcomes and their "
+        "denominators. Favor genuinely necessary context with direct citations and neutral phrasing. "
         "Keep abstention, independent source verification and all scoring gates intact. "
         "Do not name particular posts, accounts, URLs or individuals. "
         + json.dumps(
@@ -164,6 +170,13 @@ def policy(db, model, feedback=None, propose=reflect, first=FIRST):
                     "challenger": row["challenger"],
                     "decision": row["phase"],
                     "outcomes": failures,
+                    "official_quality_trials": {
+                        m: json.loads(report)
+                        for m, report in db.execute(
+                            "SELECT mode,report FROM quality_reports WHERE generation=?",
+                            (row["generation"],),
+                        )
+                    },
                     "confirmation": tally(
                         observations(db, row["generation"], "confirm")
                     ),
@@ -203,13 +216,13 @@ def advance(db, trial):
     target = SCREEN if trial.phase == "screen" else CONFIRM
     if stats["comparable"] < target:
         return None
-    favored = stats["wins"] > stats["losses"]
-    if trial.phase == "screen":
-        decision = "confirm" if favored else "retained"
-    else:
-        decision = (
-            "promoted" if favored and stats["one_sided_sign_p"] <= 0.05 else "retained"
-        )
+    # Tied yield with real passing drafts can still improve quality per note.
+    promising = stats["challenger_positive"] > 0 and stats["wins"] >= stats["losses"]
+    decision = (
+        ("confirm" if trial.phase == "screen" else "quality")
+        if promising
+        else "retained"
+    )
     with db:
         db.execute(
             "UPDATE experiments SET phase=? WHERE generation=? AND phase=?",
