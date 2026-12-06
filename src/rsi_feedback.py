@@ -221,6 +221,19 @@ def operational(directory, mode):
     funnel = summarize(directory)
     if actions := funnel.get("citation_page_actions_by_mode", {}).get(mode):
         feedback["reported_citation_page_actions"] = actions
+    opportunities = directory / f"public-opportunities-{mode}.json"
+    if opportunities.is_file():
+        try:
+            observed = json.loads(opportunities.read_text())
+            if observed["mode"] == mode:
+                feedback["public_helpful_opportunities"] = {
+                    key: observed[key] for key in (
+                        "snapshot_date", "endpoint", "followup", "limits", "by_post_age",
+                        "mature_attempts", "mature_by_highest_logged_stage",
+                    )
+                }
+        except (ValueError, KeyError, TypeError):
+            pass
     citation_benchmark = directory / "public-citation-host-validation.json"
     if citation_benchmark.is_file():
         try:
