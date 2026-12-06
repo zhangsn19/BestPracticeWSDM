@@ -222,6 +222,7 @@ def sync(db, log, mode):
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
     if mode == "test":
+        metrics["qualification_query_routes"] = research_plan.query_results(db, log)
         models = db.execute("SELECT DISTINCT model FROM author_context_trials").fetchall()
         metrics["author_context_trial"] = {m: author_context.results(db, m) for (m,) in models}
         metrics["score_stratified_research"] = {
@@ -322,6 +323,34 @@ def sync(db, log, mode):
     return metrics
 
 
+def reconcile_last_test_receipts(db, log):
+    if setting(db, "test_closeout_complete", False) or time.time() < setting(db, "next_test_closeout", 0):
+        return
+    if not db.execute("SELECT 1 FROM submissions WHERE mode='test' AND stage IN ('sending','confirmed') LIMIT 1").fetchone():
+        save(db, "test_closeout_complete", True)
+        return
+    try:
+        metrics = sync(db, log, "test")
+    except Exception as exc:  # noqa: BLE001 -- reconcile test receipts independently of public service
+        save(db, "next_test_closeout", time.time() + 3600)
+        record(log, event="test_closeout_deferred", error=type(exc).__name__, http_status=http_status(exc))
+        return
+    unsettled = db.execute(
+        """SELECT count(*) FROM submissions s LEFT JOIN official_quality q ON q.mode=s.mode AND q.post=s.post
+           WHERE s.mode='test' AND (s.stage='sending' OR (s.stage='confirmed' AND q.value IS NULL))"""
+    ).fetchone()[0]
+    confirmed = metrics["receipt_text_attribution"]["confirmed"]
+    complete = (
+        not unsettled and not metrics["admission_window"]["pending_or_unknown"]
+        and metrics["submitted"] >= confirmed > 0
+    )
+    save(db, "test_closeout_complete", complete)
+    if not complete:
+        save(db, "next_test_closeout", time.time() + 900)
+    record(log, event="test_closeout", complete=complete, unresolved=unsettled,
+           confirmed=confirmed, official_window=metrics["admission_window"])
+
+
 @dataclass
 class Draft:
     outcome: str
@@ -351,6 +380,7 @@ def assess(
         image_inputs = attached_images(post) if strategy.use_attached_media else ()
     page_actions = []
     research_urls = []
+    query_counts = {}
     result = research_post_and_write_note(
         post,
         research_hint=strategy.instruction
@@ -369,6 +399,7 @@ def assess(
         image_inputs=image_inputs,
         verification_actions=page_actions,
         research_urls=research_urls,
+        query_counts=query_counts,
         open_citations=strategy.open_citations,
         research_model=research_model,
         revision_hint=revision_hint,
@@ -416,6 +447,7 @@ def assess(
         verified=result.note is not None,
         **({"preliminary_source_urls": len(set(research_urls))}
            if strategy.search_recipe and rejected is None else {}),
+        **({"preliminary_queries": query_counts} if query_counts else {}),
         score=score,
         **verification,
     )
@@ -1009,6 +1041,10 @@ def batch(db, args):
                     feedback["submitted_precheck_outcomes"] = score_outcomes.audit(
                         db, args.log, START, END, time.time()
                     )
+                    if mode == "public":
+                        feedback["qualification_query_routes"] = setting(db, "feedback_test", {}).get(
+                            "qualification_query_routes", {}
+                        )
                 trial = rsi.policy(
                     db,
                     args.model,
@@ -1218,6 +1254,7 @@ def batch(db, args):
         except OSError as exc:
             record(args.log, event="skill_memory_error", error=type(exc).__name__)
     if mode == "public":
+        reconcile_last_test_receipts(db, args.log)
         return 30
     if repeat_page:
         return 5

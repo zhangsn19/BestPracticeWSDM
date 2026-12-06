@@ -461,6 +461,22 @@ class CompetitionTests(TestCase):
         fetch.return_value = {"meta": {"result_count": 0}}
         self.assertEqual(compete.get_posts_eligible_for_notes(12, test_mode=False), [])
 
+    @patch("compete.get_notes_written")
+    def test_public_mode_reconciles_last_test_grade_after_a_temporary_failure(self, notes):
+        self.db.execute("INSERT INTO submissions(mode,post,stage,note_id) VALUES('test','1','confirmed','123')")
+        row = {"id": "123", "info": {"post_id": "1"}}
+        graded = dict(row, test_result={"evaluation_outcome": [
+            {"evaluator_type": k, "evaluator_score_bucket": "High"} for k in quality.REQUIRED
+        ]})
+        notes.side_effect = [RuntimeError("HTTP 403"), [row], [graded]]
+        for at in [10000, 10001, 13600, 14500, 15500]:
+            with patch("compete.time.time", return_value=at):
+                compete.reconcile_last_test_receipts(self.db, self.log)
+        self.assertTrue(compete.setting(self.db, "test_closeout_complete"))
+        self.assertEqual(notes.call_count, 3)
+        self.assertTrue(all(call.kwargs["test_mode"] for call in notes.call_args_list))
+        self.assertEqual(self.db.execute("SELECT value FROM official_quality").fetchone()[0], 1)
+
     @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_eligible_page", return_value=([], None))
     @patch("compete.get_posts_eligible_for_notes")

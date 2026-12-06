@@ -539,6 +539,14 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
     ]
     if mode == "test":
         quality = receipts.get("recent_triple_high", {})
+        for plan, arms in receipts.get("qualification_query_routes", {}).get(model, {}).items():
+            for arm, group in arms.items():
+                for route, counts in group["routes"].items():
+                    lines.append(
+                        f"Qualification {plan} ({arm}, {route}) had {counts['posts']} posts, "
+                        f"{counts['verified']} verified drafts and {counts['exact_three_high']} "
+                        f"three-High receipts matching the traced draft."
+                    )
         for name, plan in (
             receipts.get("qualification_research_plans", {}).get(model, {}).items()
         ):

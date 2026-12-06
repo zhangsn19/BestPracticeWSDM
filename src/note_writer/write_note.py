@@ -94,7 +94,7 @@ def draft_from_sources(research_input, images, research_model=None):
     return response
 
 
-def find_research_leads(description, recipe, research_model=None):
+def find_research_leads(description, recipe, research_model=None, *, query_counts=None):
     query_schema = {
         "type": "object", "properties": {"queries": {"type": "array", "items": {"type": "string"}}},
         "required": ["queries"], "additionalProperties": False,
@@ -114,7 +114,10 @@ def find_research_leads(description, recipe, research_model=None):
         "required": ["url", "finding"], "additionalProperties": False,
     }
     leads = []
-    for query in list(dict.fromkeys(q.strip()[:300] for q in queries if q.strip()))[:2]:
+    planned = list(dict.fromkeys(q.strip()[:300] for q in queries if q.strip()))[:2]
+    if query_counts is not None:
+        query_counts.update(planned=len(planned), completed=0)
+    for query in planned:
         result = get_grok_search_json_response(
             "Search the web for this query and inspect the most relevant original record. "
             "Return a direct URL and its relevant finding with scope and attribution. "
@@ -124,6 +127,8 @@ def find_research_leads(description, recipe, research_model=None):
         url, finding = result["url"], result["finding"]
         if URL_PATTERN.fullmatch(url) and urlsplit(url).hostname and finding.strip():
             leads.append({"url": url, "finding": finding[:600]})
+        if query_counts is not None:
+            query_counts["completed"] += 1
     return leads
 
 
@@ -300,6 +305,7 @@ def research_post_and_write_note(
     image_inputs: tuple[tuple[str, str], ...] | None = None,
     verification_actions: list[str] | None = None,
     research_urls: list[str] | None = None,
+    query_counts: dict[str, int] | None = None,
     open_citations: bool = False,
     research_model: str | None = None,
 ) -> NoteResult:
@@ -323,7 +329,7 @@ def research_post_and_write_note(
             if research_hint:
                 prompt += "\nSupplemental research guidance within the same evidence criteria:\n" + research_hint
             if search_recipe:
-                leads = find_research_leads(description, search_recipe, research_model)
+                leads = find_research_leads(description, search_recipe, research_model, query_counts=query_counts)
                 if research_urls is not None:
                     research_urls.extend(lead["url"] for lead in leads)
                 if leads:

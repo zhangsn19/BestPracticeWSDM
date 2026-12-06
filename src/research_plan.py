@@ -245,6 +245,69 @@ def finish(db, model, pid, draft):
         )
 
 
+def query_results(db, log):
+    """Link each completed assignment's own retrieval trace to the exact submitted text."""
+    cases = {}
+    for model, name, gen, post, arm, control, candidate, outcome, digest, grade in db.execute(
+        """SELECT i.model,i.name,p.generation,i.post,c.arm,p.control,p.candidate,c.outcome,
+                  s.receipt_digest,q.value
+           FROM qualification_plan_inputs i JOIN qualification_plan_setup p USING(model,name)
+           JOIN research_trait_cases c USING(model,post)
+           LEFT JOIN submissions s ON s.post=i.post AND s.mode='test' AND s.stage='confirmed'
+                AND s.arm=('research_trait/'||i.name||'/'||c.arm)
+                AND s.generation=p.generation AND s.draft_digest=s.receipt_digest
+           LEFT JOIN official_quality q ON q.post=s.post AND q.mode=s.mode
+           WHERE EXISTS (SELECT 1 FROM qualification_plan_inputs j JOIN research_trait_cases a
+               USING(model,post) WHERE j.model=i.model AND j.name=i.name AND a.arm='record_terms')"""
+    ):
+        policy = control if arm == "control" else candidate
+        policy_id = sha256(policy.encode()).hexdigest()[:12]
+        cases[model, gen, post, policy_id] = (model, name, arm, outcome, digest, grade)
+    traces = {}
+    batch = None
+    for row in read_events(log) if cases and log.is_file() else ():
+        event = row.get("event")
+        if event == "started":
+            batch = None
+        elif event == "batch":
+            batch = (row.get("model"), row.get("generation")) if (
+                row.get("mode") == "test" and row.get("phase") == "research_trait"
+            ) else None
+        elif batch and event == "draft_attempt" and row.get("mode") == "test" and row.get("stage") == "initial":
+            key = (*batch, row.get("post_id"), row.get("policy_id"))
+            if key in cases and row.get("outcome") == cases[key][3] and row.get("research_model") == batch[0]:
+                traces[key] = row
+    result = {}
+    for key, (model, name, arm, outcome, receipt, grade) in cases.items():
+        group = result.setdefault(model, {}).setdefault(name, {}).setdefault(arm, {"assigned": 0, "routes": {}})
+        group["assigned"] += 1
+        if outcome is None:
+            continue
+        row = traces.get(key, {})
+        counts = row.get("preliminary_queries", {})
+        urls = row.get("preliminary_source_urls")
+        if not row or urls is None:
+            route = "missing_trace"
+        elif counts and counts["planned"] != counts["completed"]:
+            route = "incomplete_search"
+        elif urls > 0:
+            route = "returned_source"
+        elif counts:
+            route = "queries_without_source" if counts["planned"] else "no_queries_planned"
+        elif outcome == "error":
+            route = "unknown_after_error"
+        else:
+            route = "no_source_query_count_unknown"
+        stages = group["routes"].setdefault(route, Counter())
+        stages.update(
+            posts=1, drafted=int(bool(row.get("draft_hash"))), verified=int(row.get("verified") is True),
+            x_positive=int(outcome == "positive"), errors=int(outcome == "error"),
+            exact_receipt=int(bool(receipt and receipt == row.get("draft_hash"))),
+            exact_three_high=int(bool(receipt and receipt == row.get("draft_hash") and grade == 1)),
+        )
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Freeze a qualification comparison of post wording vs primary-record search terms."

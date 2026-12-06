@@ -1,6 +1,7 @@
 import json
 from argparse import Namespace
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -110,6 +111,31 @@ class ResearchPlanTests(TestCase):
         self.assertEqual(
             db.execute("SELECT count(*) FROM submissions").fetchone()[0], 1
         )
+        arm = reserved["0"][0]
+        policy_id = sha256(research_plan.policy_for(trial, arm, []).encode()).hexdigest()[:12]
+        db.execute("UPDATE research_trait_cases SET outcome='positive' WHERE post='0'")
+        db.execute(
+            """INSERT INTO submissions(mode,post,generation,arm,stage,note_id,draft_digest,receipt_digest)
+               VALUES('test','0',?,?,'confirmed','123','abc','abc')""",
+            (trial.generation, f"research_trait/{name}/{arm}"),
+        )
+        db.execute("INSERT INTO official_quality VALUES('test','0',1,NULL,0)")
+        event = attempt("0", "positive", research_model="fixture", policy_id=policy_id,
+                        verified=True, draft_hash="abc", preliminary_source_urls=0,
+                        preliminary_queries={"planned": 1, "completed": 1})
+        with log.open("a") as f:
+            for entry in [
+                {"event": "batch", "mode": "test", "generation": trial.generation, "phase": "research_trait", "model": "fixture"},
+                event, dict(event, policy_id="different", preliminary_source_urls=2),
+                {"event": "started", "model": "fixture"}, dict(event, preliminary_source_urls=2),
+            ]:
+                f.write(json.dumps(entry) + "\n")
+        routes = research_plan.query_results(db, log)["fixture"][name][arm]["routes"]
+        self.assertEqual(set(routes), {"queries_without_source"})
+        self.assertEqual(routes["queries_without_source"]["exact_three_high"], 1)
+        db.execute("UPDATE submissions SET receipt_digest='changed' WHERE post='0'")
+        changed = research_plan.query_results(db, log)["fixture"][name][arm]["routes"]
+        self.assertEqual(changed["queries_without_source"]["exact_three_high"], 0)
 
     @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_eligible_page")
