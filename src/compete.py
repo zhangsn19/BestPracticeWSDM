@@ -1350,9 +1350,15 @@ def batch(db, args):
         if band_enabled and getattr(args, "test_fresh_score_band", False) and spare_jobs > 0:
             remainder = [post for post in posts if post.post.post_id not in candidates]
             qualification_gate.research_fresh(db, args.model, remainder, args.log, assess, spare_jobs)
-        if band_enabled and qualification_gate.step(db, args.model, posts, args.log):
-            flush(db, args.log, "test")
-            save(db, "sync_after_test", 0)
+        if band_enabled:
+            for _ in range(min(args.workers, args.posts)):
+                queued = qualification_gate.step(db, args.model, posts, args.log)
+                if queued:
+                    flush(db, args.log, "test")
+                    save(db, "sync_after_test", 0)
+                    break
+                if not qualification_gate.select(db, args.model, posts):
+                    break
         if not repeat_page:
             save(db, "cursor", cursor)
         if getattr(args, "test_page_size", None):

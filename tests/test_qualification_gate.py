@@ -141,6 +141,33 @@ class GateTests(TestCase):
             [(-0.05, -0.12), (-0.12, 0.2)],
         )
 
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_eligible_page")
+    @patch("compete.submit_note", return_value={"data": {"id": "105"}})
+    @patch("qualification_gate.evaluate", return_value=-0.1)
+    @patch(
+        "qualification_gate.get_grok_search_json_response",
+        return_value={"misleading_tags": ["factual_error"]},
+    )
+    @patch("qualification_gate._verify_note", side_effect=[ConnectionError, True])
+    def test_transient_case_does_not_defer_other_ready_drafts_on_page(
+        self, verify, tags, score, send, feed, receipts
+    ):
+        for pid, score_value in (("11", 0), ("22", -0.1), ("33", -0.2)):
+            self.seed(pid, score_value)
+        gate.freeze(self.db, self.model, [])
+        self.args.workers = 3
+        feed.return_value = self.posts, None
+        compete.batch(self.db, self.args)
+        self.assertEqual(verify.call_count, 2)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0].post_id, "22")
+        self.assertEqual(gate.trial_state(self.db), "awaiting_exact_official_grade")
+        self.assertEqual(
+            gate.results(self.db)["cases"],
+            {"error": 1, "within_frozen_band": 1, "untried": 1},
+        )
+
     @patch("qualification_gate.evaluate", return_value=-0.251)
     @patch("qualification_gate.get_grok_search_json_response")
     @patch("qualification_gate._verify_note")
