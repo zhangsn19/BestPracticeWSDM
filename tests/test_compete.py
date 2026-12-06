@@ -128,6 +128,48 @@ class CompetitionTests(TestCase):
             rsi.policy(second, "fixture", propose=lambda *args: "variant").incumbent, ""
         )
 
+    @patch("compete.get_notes_written")
+    def test_public_receipts_keep_first_observed_crh_across_rating_changes(self, fetch):
+        def official_id(at):
+            return str((int(at * 1000) - 1288834974657) << 22)
+
+        at = compete.START + 10
+        before = {
+            "id": official_id(compete.START - 1),
+            "info": {"post_id": "old", "rating_status": "CRH"},
+        }
+        scored = {
+            "id": official_id(at),
+            "info": {"post_id": "new", "rating_status": "NMR"},
+        }
+        fetch.return_value = [before, scored]
+        with patch("compete.time.time", return_value=at + 60):
+            self.assertEqual(
+                compete.sync(self.db, self.log, "public")["scoring_progress"][
+                    "ever_observed_crh"
+                ],
+                0,
+            )
+        with patch("compete.time.time", return_value=at + 2 * 3600):
+            scored["info"]["rating_status"] = "CURRENTLY_RATED_HELPFUL"
+            compete.sync(self.db, self.log, "public")
+        with patch("compete.time.time", return_value=at + 4 * 3600):
+            scored["info"]["rating_status"] = "CRNH"
+            final = compete.sync(self.db, self.log, "public")
+        self.assertEqual(
+            final["reader_feedback"]["scoring_window"]["notes_with_access"], 0
+        )
+        self.assertEqual(
+            final["scoring_progress"],
+            {
+                "submitted": 1,
+                "latest_known_crh": 0,
+                "ever_observed_crh": 1,
+                "median_hours_to_first_observed_crh": 2.0,
+                "submissions_per_competition_week": {1: 1},
+            },
+        )
+
     def test_research_trial_resumes_and_preserves_prior_policy(self):
         media_id = '{"instruction": "", "use_request_suggestions": false, "use_attached_media": true}'
         first = rsi.policy(self.db, "fixture", compare_media=True)
@@ -228,6 +270,62 @@ class CompetitionTests(TestCase):
         self.post.quoted_post = self.post.post
         self.assertIsNone(
             public_corpus.match(self.post, corpus, public_corpus.NEWS_PREFIX)
+        )
+
+    @patch("cnapi.get_api_eligible_posts._fetch_posts_eligible_for_notes")
+    def test_admission_probe_accepts_empty_public_feed_but_rejects_error(self, fetch):
+        for response in ({}, {"errors": [{"title": "Forbidden"}], "data": []}):
+            fetch.return_value = response
+            with self.assertRaises(ValueError):
+                compete.get_posts_eligible_for_notes(12, test_mode=False)
+        fetch.return_value = {"meta": {"result_count": 0}}
+        self.assertEqual(compete.get_posts_eligible_for_notes(12, test_mode=False), [])
+
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_eligible_page", return_value=([], None))
+    @patch("compete.get_posts_eligible_for_notes")
+    @patch("compete.assess")
+    @patch("compete.submit_note", return_value={"data": {"id": "12345"}})
+    def test_admission_automatically_publishes_before_scoring_and_survives_restart(
+        self, submit, assess, public, test_page, notes
+    ):
+        self.args.public_corpus = False
+        self.args.model = "fixture"
+        before = compete.START - 86400
+        self.post.post.created_at = datetime.fromtimestamp(before, UTC)
+        newer = self.post.model_copy(deep=True)
+        newer.post.post_id = "new"
+        note = public_corpus.match(
+            self.post,
+            [dict(self.entry, published=self.post.post.created_at.date().isoformat())],
+        )
+        assess.return_value = compete.Draft(
+            "positive", note.model_copy(update={"post_id": "new"}), 0.5, True
+        )
+        public.side_effect = [
+            RuntimeError("HTTP 403"),
+            [self.post],
+            [newer, self.post],
+            [newer],
+        ]
+        with patch("compete.time.time", return_value=before):
+            compete.batch(self.db, self.args)
+            self.assertFalse(compete.setting(self.db, "admitted"))
+        with patch("compete.time.time", return_value=before + 301):
+            compete.batch(self.db, self.args)
+            self.assertTrue(compete.setting(self.db, "admitted"))
+            submit.assert_not_called()
+            reopened = rsi.connect(self.root / "test.db")
+            self.addCleanup(reopened.close)
+            compete.batch(reopened, self.args)
+            compete.batch(reopened, self.args)
+        submit.assert_called_once()
+        self.assertFalse(submit.call_args.kwargs["test_mode"])
+        self.assertEqual(submit.call_args.args[0].post_id, "new")
+        self.assertEqual(test_page.call_count, 1)
+        self.assertEqual(
+            tuple(reopened.execute("SELECT mode,stage FROM submissions").fetchone()),
+            ("public", "confirmed"),
         )
 
     def test_test_feed_recovery_uses_only_untried_confirmed_policy(self):

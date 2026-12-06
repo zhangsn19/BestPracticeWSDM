@@ -35,6 +35,7 @@ from note_writer.write_note import (
 
 START = datetime(2026, 12, 12, tzinfo=UTC).timestamp()
 END = datetime(2027, 2, 6, tzinfo=UTC).timestamp()
+RATINGS_END = END + 7 * 86400
 
 
 def initialize(db):
@@ -97,7 +98,7 @@ def sync(db, log, mode):
             db.execute(
                 """INSERT INTO submissions(mode,post,stage,at,note_id,rating)
                           VALUES(?,?,'confirmed',?,?,?) ON CONFLICT(mode,post) DO UPDATE SET
-                          stage='confirmed',note_id=excluded.note_id,rating=excluded.rating,body=NULL""",
+                          stage='confirmed',at=excluded.at,note_id=excluded.note_id,rating=excluded.rating,body=NULL""",
                 (mode, str(post), receipt_time(note), str(note["id"]), rating),
             )
     recent = sorted(notes, key=lambda n: int(n["id"]), reverse=True)[:50]
@@ -110,10 +111,16 @@ def sync(db, log, mode):
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
     if mode == "test":
+        metrics["admission_window"] = quality.admission_window(notes)
         metrics["recent_triple_high"] = quality.rate(
             [quality.triple_high(n) for n in recent]
         )
     if mode == "public":
+        metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
+        metrics["reader_feedback"] = {
+            "before_scoring": quality.rating_reasons([n for n in notes if receipt_time(n) < START]),
+            "scoring_window": quality.rating_reasons([n for n in notes if START <= receipt_time(n) < END]),
+        }
         metrics["crh_at_72h"] = quality.rate(
             [
                 row[0]
@@ -428,7 +435,7 @@ def fetch(db, args):
                         "INSERT OR IGNORE INTO work VALUES('public',?,NULL)",
                         [(p.post.post_id,) for p in posts],
                     )
-                save(db, "admitted", True)
+                    db.execute("INSERT OR REPLACE INTO state VALUES('admitted','true')")
                 record(
                     args.log,
                     event="public_access",
@@ -781,9 +788,16 @@ def run(args):
             learn_from_feedback=args.learn_from_feedback,
         )
         delay = 15
-        while time.time() < END:
+        finish = RATINGS_END if args.publish_when_admitted else END
+        while time.time() < finish:
             try:
-                wait = batch(db, args)
+                if time.time() >= END:
+                    if not setting(db, "admitted", False):
+                        break
+                    sync(db, args.log, "public")
+                    wait = 3600
+                else:
+                    wait = batch(db, args)
                 delay = 15
             except Exception as exc:  # noqa: BLE001 -- preserve durable state and retry a failed batch
                 record(
@@ -796,7 +810,7 @@ def run(args):
                 wait = delay
             if args.once:
                 break
-            time.sleep(min(wait, max(0, END - time.time())))
+            time.sleep(min(wait, max(0, finish - time.time())))
         db.close()
 
 

@@ -38,6 +38,34 @@ class QualityTests(TestCase):
         self.assertIsNone(compare(resolved=7))
         self.assertEqual(compare(successful=8), "promoted")
 
+    def test_admission_uses_latest_50_and_independent_evaluator_thresholds(self):
+        notes = []
+        for i in range(50):
+            grades = {
+                "ClaimOpinion": "high" if i < 15 else ("low" if i < 30 else "medium"),
+                "UrlValidity": "high" if i >= 2 else "low",
+                "HarassmentAbuse": "high" if i >= 1 else "low",
+            }
+            notes.append(
+                {
+                    "id": str(i + 1),
+                    "test_result": {
+                        "evaluation_outcome": [
+                            {"evaluator_type": n, "evaluator_score_bucket": g}
+                            for n, g in grades.items()
+                        ]
+                    },
+                }
+            )
+        self.assertTrue(quality.admission_window(notes + notes[:1])["criteria_met"])
+        self.assertIsNone(quality.admission_window(notes[1:])["criteria_met"])
+        latest = {"id": "51"}
+        self.assertIsNone(quality.admission_window([latest, *notes])["criteria_met"])
+        latest["test_result"] = notes[-1]["test_result"]
+        window = quality.admission_window([latest, *notes])
+        self.assertFalse(window["criteria_met"])
+        self.assertEqual(window["claim_high"], 14)
+
     def test_freeze_public_quality_at_observation_age(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
@@ -53,6 +81,34 @@ class QualityTests(TestCase):
         self.assertEqual(
             db.execute("SELECT value FROM official_quality").fetchone()[0], 0
         )
+
+    def test_factor_buckets_do_not_pool_distinct_models_or_missing_detail(self):
+        counts = {
+            "helpful_count": 0,
+            "not_helpful_count": 2,
+            "not_helpful_tag_counts": [{"tag_name": "argumentative", "tag_count": 1}],
+        }
+        models = [
+            {"model_name": name, "value": {"negative_factor_bucket_counts": counts}}
+            for name in ("one", "two")
+        ]
+        notes = [
+            {"scoring_status": {"has_access": True, "rating_counts_per_model": models}},
+            {
+                "scoring_status": {
+                    "has_access": False,
+                    "rating_counts_per_model": models,
+                }
+            },
+            {},
+        ]
+        report = quality.rating_reasons(notes)
+        self.assertEqual((report["notes"], report["notes_with_access"]), (3, 1))
+        self.assertEqual([g["rating_model"] for g in report["groups"]], ["one", "two"])
+        for g in report["groups"]:
+            self.assertEqual(g["votes"], {"helpful_count": 0, "not_helpful_count": 2})
+            self.assertEqual(g["not_helpful_tag_counts"], {"argumentative": 1})
+            self.assertEqual(g["notes_reporting_bucket"], 1)
 
     def test_rewrites_and_local_overlaps_have_distinct_denominators(self):
         with TemporaryDirectory() as tmp:

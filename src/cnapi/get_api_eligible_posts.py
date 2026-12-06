@@ -134,9 +134,13 @@ def get_posts_eligible_for_notes(
     Returns:
         A list of `Post` objects.
     """
-    return _parse_posts_eligible_response(
-        _fetch_posts_eligible_for_notes(max_results, test_mode)
-    )
+    response = _fetch_posts_eligible_for_notes(max_results, test_mode)
+    if not test_mode and not response.get("data"):
+        empty_page = response.get("data") == [] or (response.get("meta") or {}).get("result_count") == 0
+        if empty_page and not response.get("errors"):
+            return []
+        raise ValueError("Public feed returned no identifiable result")
+    return _parse_posts_eligible_response(response)
 
 
 def get_eligible_page(

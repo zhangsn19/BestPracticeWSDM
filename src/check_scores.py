@@ -26,12 +26,13 @@ def get_all_test_notes_written() -> List[Dict]:
 def get_notes_written(test_mode: bool) -> List[Dict]:
     notes: List[Dict] = []
     pagination_token = None
+    fields = "id,info,status,test_result" if test_mode else "id,info,status,scoring_status"
     while True:
         path = (
             "/2/notes/search/notes_written"
             f"?test_mode={str(test_mode).lower()}"
             "&max_results=100"
-            "&note.fields=id,info,status,test_result"
+            f"&note.fields={fields}"
         )
         if pagination_token:
             path += f"&pagination_token={pagination_token}"

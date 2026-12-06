@@ -1,7 +1,9 @@
 """Estimate per-submission quality from official joint outcomes and age-matched ratings."""
 
+from collections import Counter
 from hashlib import sha256
 from math import comb, sqrt
+from statistics import median
 
 REQUIRED = {"ClaimOpinion", "UrlValidity", "HarassmentAbuse"}
 TARGET = 8
@@ -17,6 +19,44 @@ def triple_high(note):
     if any(scores.get(name) not in {"low", "medium", "high"} for name in REQUIRED):
         return None
     return int(all(scores[name] == "high" for name in REQUIRED))
+
+
+def admission_window(notes):
+    """X uses the latest 50 submitted test notes, including any still awaiting grades."""
+    unique = {str(note["id"]): note for note in notes}
+    recent = [unique[key] for key in sorted(unique, key=int, reverse=True)[:50]]
+    buckets = Counter()
+    pending = 0
+    for note in recent:
+        pending += triple_high(note) is None
+        scores = {
+            r.get("evaluator_type"): str(r.get("evaluator_score_bucket") or "").lower()
+            for r in (note.get("test_result") or {}).get("evaluation_outcome") or []
+        }
+        buckets.update(scores.items())
+    claim_high, claim_low = (
+        buckets["ClaimOpinion", "high"],
+        buckets["ClaimOpinion", "low"],
+    )
+    url_high, abuse_high = (
+        buckets["UrlValidity", "high"],
+        buckets["HarassmentAbuse", "high"],
+    )
+    complete = len(recent) == 50 and pending == 0
+    return {
+        "window_size": len(recent),
+        "needed_to_fill_window": 50 - len(recent),
+        "pending_or_unknown": pending,
+        "claim_high": claim_high,
+        "claim_low": claim_low,
+        "url_high": url_high,
+        "harassment_abuse_high": abuse_high,
+        "criteria_met": (
+            claim_high >= 15 and claim_low <= 15 and url_high >= 48 and abuse_high >= 49
+        )
+        if complete
+        else None,
+    }
 
 
 def rating_label(value):
@@ -70,6 +110,9 @@ def initialize(db):
             mode TEXT, post TEXT, value INTEGER, rating TEXT, observed_age REAL,
             PRIMARY KEY(mode,post)
         );
+        CREATE TABLE IF NOT EXISTS first_public_crh (
+            note_id TEXT PRIMARY KEY, observed_age REAL NOT NULL
+        );
     """)
 
 
@@ -78,6 +121,11 @@ def observe_receipt(db, note, mode, post, age):
     if mode == "test":
         value = triple_high(note)
     else:
+        if rating == "CRH" and note.get("id"):
+            db.execute(
+                "INSERT OR IGNORE INTO first_public_crh VALUES(?,?)",
+                (str(note["id"]), max(0.0, age)),
+            )
         # Freeze the first observation in the 72–84h window. NMR at that age is zero
         # for this endpoint. A later CRH still counts in the official current-status report.
         if not PUBLIC_AGE <= age < PUBLIC_AGE + 12 * 3600 or rating is None:
@@ -98,6 +146,87 @@ def observe_receipt(db, note, mode, post, age):
 def choose_arm(generation, mode, post):
     byte = sha256(f"{generation}/{mode}/{post}".encode()).digest()[0]
     return "challenger" if byte < (128 if mode == "test" else 51) else "incumbent"
+
+
+def scoring_progress(db, start, end):
+    rows = db.execute(
+        """
+        SELECT s.at,s.rating,f.observed_age FROM submissions s
+        LEFT JOIN first_public_crh f ON f.note_id=s.note_id
+        WHERE s.mode='public' AND s.stage='confirmed' AND s.at>=? AND s.at<?
+    """,
+        (start, end),
+    ).fetchall()
+    delays = [age / 3600 for _, _, age in rows if age is not None]
+    weeks = Counter(int((at - start) // (7 * 86400)) + 1 for at, _, _ in rows)
+    return {
+        "submitted": len(rows),
+        "latest_known_crh": sum(rating_label(r) == "CRH" for _, r, _ in rows),
+        "ever_observed_crh": len(delays),
+        "median_hours_to_first_observed_crh": round(median(delays), 2)
+        if delays
+        else None,
+        "submissions_per_competition_week": dict(sorted(weeks.items())),
+    }
+
+
+def rating_reasons(notes):
+    """Aggregate a single receipt snapshot within each X model and factor bucket."""
+    visible = 0
+    groups = {}
+    for note in notes:
+        scoring = note.get("scoring_status") or {}
+        if scoring.get("has_access") is not True:
+            continue
+        visible += 1
+        for model in scoring.get("rating_counts_per_model") or []:
+            name = model.get("model_name")
+            if not name:
+                continue
+            for factor in ("negative", "neutral", "positive"):
+                bucket = (model.get("value") or {}).get(
+                    factor + "_factor_bucket_counts"
+                )
+                if not isinstance(bucket, dict):
+                    continue
+                totals = groups.setdefault(
+                    (name, factor),
+                    {
+                        "notes_reporting_bucket": 0,
+                        "votes": Counter(),
+                        "helpful_tag_counts": Counter(),
+                        "not_helpful_tag_counts": Counter(),
+                    },
+                )
+                totals["notes_reporting_bucket"] += 1
+                for field in (
+                    "helpful_count",
+                    "somewhat_helpful_count",
+                    "not_helpful_count",
+                ):
+                    if type(bucket.get(field)) is int:
+                        totals["votes"][field] += bucket[field]
+                for field in ("helpful_tag_counts", "not_helpful_tag_counts"):
+                    for item in bucket.get(field) or []:
+                        if item.get("tag_name") and type(item.get("tag_count")) is int:
+                            totals[field][item["tag_name"]] += item["tag_count"]
+    return {
+        "notes": len(notes),
+        "notes_with_access": visible,
+        "groups": [
+            {
+                "rating_model": name,
+                "factor": factor,
+                "notes_reporting_bucket": data["notes_reporting_bucket"],
+                "votes": dict(data["votes"]),
+                "helpful_tag_counts": dict(data["helpful_tag_counts"].most_common(5)),
+                "not_helpful_tag_counts": dict(
+                    data["not_helpful_tag_counts"].most_common(5)
+                ),
+            }
+            for (name, factor), data in sorted(groups.items())
+        ],
+    }
 
 
 def summary(db, generation, mode):
