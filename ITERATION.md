@@ -1,0 +1,24 @@
+# Community Notes 迭代记录
+
+第一版沿用官方赛题 feed 和提交接口。先研究并起草，经本地格式检查后，再起一次独立搜索核对引文、事实和相关性。第二轮只处理初筛通过的草稿，请求失败时跳过该帖。当前默认使用官方 starter 的 Grok 后端。
+
+## 离线回归
+
+```sh
+uv sync --locked
+PYTHONPATH=src uv run --locked python -m unittest discover -s tests -v
+```
+
+本地模拟覆盖通过、证据不足、格式异常、无需注释和核验超时。测试中的搜索结果预先设定，用于验证决策分支。
+
+## 真实测试
+
+按 README 为 AI Note Writer 账号配置 xurl 的 OAuth 2.0 用户授权，在本地 .env 填入 XAI_API_KEY 并保留 TEST_MODE=true。先运行 dry-run 验证 feed、检索与草稿，再在测试模式交注释和读取评估结果。
+
+```sh
+TEST_MODE=true uv run --locked python src/main.py --num-posts 3 --dry-run
+TEST_MODE=true uv run --locked python src/main.py --num-posts 3
+uv run --locked python src/check_scores.py
+```
+
+下一轮在同一批样本上对比官方 starter 和双阶段版本，记录证据核验通过率、跳过率、每条草稿耗时和服务端评分。正式赛目标是提高 CRH 条数，同时观察提交量和每条获评 CRH 的成本。Grok 版用于总榜，开放权重专项需更换研究和验证后端。
