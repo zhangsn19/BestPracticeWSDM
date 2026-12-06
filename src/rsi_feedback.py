@@ -194,6 +194,24 @@ def diagnose(db, model, mode):
 
 def operational(directory, mode):
     feedback = {}
+    if mode == "public":
+        benchmark = directory / "public-rating-lag.json"
+        if benchmark.is_file():
+            try:
+                lag = json.loads(benchmark.read_text())
+                feedback["public_rating_lag_benchmark"] = {
+                    k: lag[k]
+                    for k in (
+                        "snapshot_date",
+                        "cohort_start_utc",
+                        "cohort_end_exclusive_utc",
+                        "endpoint",
+                        "population",
+                        "overall",
+                    )
+                }
+            except (ValueError, KeyError, TypeError):
+                pass  # A missing or incomplete optional benchmark leaves writer observations usable.
     if mode == "test":
         feedback["instrumented_test_cohort"] = summarize(directory).get(
             "instrumented_test", {}

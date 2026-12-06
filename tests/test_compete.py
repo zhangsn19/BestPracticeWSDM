@@ -169,6 +169,25 @@ class CompetitionTests(TestCase):
                 "submissions_per_competition_week": {1: 1},
             },
         )
+        with patch("compete.time.time", return_value=at + quality.PUBLIC_AGE + 1):
+            scored["info"]["rating_status"] = "NMR"
+            young = compete.sync(self.db, self.log, "public")
+            self.assertEqual(
+                young["week_followup"]["scoring_window"]["seven_day_crh"]["submitted"],
+                0,
+            )
+        with patch("compete.time.time", return_value=at + quality.PUBLIC_WEEK + 1):
+            scored["info"]["rating_status"] = "CRH"
+            final = compete.sync(self.db, self.log, "public")
+            scored["info"]["rating_status"] = "CRNH"
+            replay = compete.sync(self.db, self.log, "public")
+        followup = final["week_followup"]["scoring_window"]
+        self.assertEqual(followup, replay["week_followup"]["scoring_window"])
+        self.assertEqual(followup["matched_72h_and_7d"], 1)
+        self.assertEqual(
+            followup["transitions"], [{"at_72h": "NMR", "at_7d": "CRH", "notes": 1}]
+        )
+        self.assertEqual(followup["seven_day_crh"]["rate"], 1)
 
     def test_research_trial_resumes_and_preserves_prior_policy(self):
         media_id = '{"instruction": "", "use_request_suggestions": false, "use_attached_media": true}'

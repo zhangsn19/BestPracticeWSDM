@@ -8,6 +8,7 @@ from statistics import median
 REQUIRED = {"ClaimOpinion", "UrlValidity", "HarassmentAbuse"}
 TARGET = 8
 PUBLIC_AGE = 72 * 3600
+PUBLIC_WEEK = 7 * 86400
 
 
 def triple_high(note):
@@ -113,6 +114,9 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS first_public_crh (
             note_id TEXT PRIMARY KEY, observed_age REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS public_week_quality (
+            post TEXT PRIMARY KEY, rating TEXT NOT NULL, observed_age REAL NOT NULL
+        );
     """)
 
 
@@ -125,6 +129,11 @@ def observe_receipt(db, note, mode, post, age):
             db.execute(
                 "INSERT OR IGNORE INTO first_public_crh VALUES(?,?)",
                 (str(note["id"]), max(0.0, age)),
+            )
+        if rating and PUBLIC_WEEK <= age < PUBLIC_WEEK + 12 * 3600:
+            db.execute(
+                "INSERT OR IGNORE INTO public_week_quality VALUES(?,?,?)",
+                (post, rating, age),
             )
         # Freeze the first observation in the 72–84h window. NMR at that age is zero
         # for this endpoint. A later CRH still counts in the official current-status report.
@@ -167,6 +176,38 @@ def scoring_progress(db, start, end):
         if delays
         else None,
         "submissions_per_competition_week": dict(sorted(weeks.items())),
+    }
+
+
+def week_followup(db, start, end, now):
+    rows = db.execute(
+        """
+        SELECT s.policy_id,q.rating,w.rating FROM submissions s
+        LEFT JOIN official_quality q ON s.post=q.post AND q.mode='public'
+        LEFT JOIN public_week_quality w ON s.post=w.post
+        WHERE s.stage='confirmed' AND s.mode='public' AND s.at>=? AND s.at<? AND s.at<=?
+        ORDER BY s.policy_id
+    """,
+        (start, end, now - PUBLIC_WEEK),
+    ).fetchall()
+    transitions = Counter((early, late) for _, early, late in rows if early and late)
+    by_policy = {}
+    for policy, _, late in rows:
+        by_policy.setdefault(policy or "unknown", []).append(
+            None if late is None else int(late == "CRH")
+        )
+    return {
+        "seven_day_crh": rate(
+            [None if late is None else int(late == "CRH") for _, _, late in rows]
+        ),
+        "matched_72h_and_7d": sum(transitions.values()),
+        "transitions": [
+            {"at_72h": a, "at_7d": b, "notes": n}
+            for (a, b), n in sorted(transitions.items())
+        ],
+        "seven_day_crh_by_policy": {
+            policy: rate(values) for policy, values in by_policy.items()
+        },
     }
 
 

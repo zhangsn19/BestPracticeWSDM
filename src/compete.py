@@ -189,6 +189,10 @@ def sync(db, log, mode):
         )
     if mode == "public":
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
+        metrics["week_followup"] = {
+            "before_scoring": quality.week_followup(db, 0, START, time.time()),
+            "scoring_window": quality.week_followup(db, START, END, time.time()),
+        }
         metrics["reader_feedback"] = {
             "before_scoring": quality.rating_reasons(
                 [n for n in notes if receipt_time(n) < START]
