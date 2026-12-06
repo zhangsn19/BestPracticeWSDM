@@ -189,6 +189,59 @@ class CompetitionTests(TestCase):
         )
         self.assertEqual(followup["seven_day_crh"]["rate"], 1)
 
+    @patch("compete.get_notes_written")
+    def test_public_yield_deduplicates_drafts_and_keeps_period_and_ratings(self, fetch):
+        start = compete.START
+        trial = rsi.policy(self.db, "fixture")
+        skipped = compete.Draft("skipped")
+        drafted = compete.Draft("DRAFT FAILED EVIDENCE CHECK", generated=True)
+
+        def finish(at, post, draft):
+            self.post.post.post_id = post
+            with patch("compete.time.time", return_value=at):
+                compete.remember(
+                    self.db, "public", self.post, trial, (draft, None, None, skipped)
+                )
+
+        finish(start - 1, "early", drafted)
+        finish(start, "helpful", skipped)
+        finish(start + 1, "helpful", drafted)
+        finish(start + 2, "helpful", skipped)
+        finish(start + 2, "unrated", drafted)
+        finish(start + 2, "no_note", skipped)
+        for_rating = [
+            ("early", "CRH"),
+            ("helpful", "CURRENTLY_RATED_HELPFUL"),
+            ("unrated", "NMR"),
+        ]
+        fetch.return_value = [
+            {
+                "id": str((int(start * 1000) + i - 1288834974657) << 22),
+                "info": {"post_id": post, "rating_status": rating},
+            }
+            for i, (post, rating) in enumerate(for_rating, 1)
+        ]
+        with patch("compete.time.time", return_value=start + 4):
+            report = compete.sync(self.db, self.log, "public")
+            fetch.return_value[1]["info"]["rating_status"] = "CRNH"
+            later = compete.sync(self.db, self.log, "public")
+        periods = report["public_yield"]
+        self.assertEqual(
+            periods["before_scoring"]["crh_per_attempted_post"]["fraction_to_date"], 0
+        )
+        scoring = periods["scoring_window"]
+        self.assertEqual(scoring["crh_per_attempted_post"]["fraction_to_date"], 1 / 3)
+        self.assertEqual(scoring["crh_per_drafted_post"]["fraction_to_date"], 1 / 2)
+        self.assertEqual(
+            scoring["crh_per_confirmed_submission"]["fraction_to_date"], 1 / 2
+        )
+        self.assertEqual(scoring["latest_rating_counts"], {"CRH": 1, "NMR": 1})
+        self.assertEqual(report["scoring_progress"]["latest_known_crh"], 2)
+        self.assertEqual(
+            later["public_yield"]["scoring_window"]["latest_rating_counts"],
+            {"CRNH": 1, "NMR": 1},
+        )
+
     def test_research_trial_resumes_and_preserves_prior_policy(self):
         media_id = '{"instruction": "", "use_request_suggestions": false, "use_attached_media": true}'
         first = rsi.policy(self.db, "fixture", compare_media=True)

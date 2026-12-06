@@ -7,7 +7,7 @@ from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
-from quality import rate
+from quality import rate, rating_label
 
 
 def reach(successes, posts):
@@ -16,6 +16,31 @@ def reach(successes, posts):
         "successful_posts": good,
         "observed_posts": count,
         "fraction_to_date": good / count if count else None,
+    }
+
+
+def public_yield(db, start, end):
+    """Count distinct completed public posts and contemporaneous official submissions."""
+    rows = db.execute(
+        """SELECT a.post,a.drafted,s.post,s.rating FROM public_attempts a
+           LEFT JOIN submissions s ON s.mode='public' AND s.stage='confirmed' AND s.post=a.post
+               AND s.at>=? AND s.at<?
+           WHERE a.window_start=?""",
+        (start, end, start),
+    ).fetchall()
+    attempted = {post for post, _, _, _ in rows}
+    drafted = {post for post, has_draft, _, _ in rows if has_draft}
+    ratings = {
+        post: rating_label(rating) or "unknown"
+        for _, _, post, rating in rows
+        if post is not None
+    }
+    helpful = {post for post, rating in ratings.items() if rating == "CRH"}
+    return {
+        "crh_per_attempted_post": reach(helpful, attempted),
+        "crh_per_drafted_post": reach(helpful, drafted),
+        "crh_per_confirmed_submission": reach(helpful, set(ratings)),
+        "latest_rating_counts": dict(Counter(ratings.values())),
     }
 
 

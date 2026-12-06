@@ -25,6 +25,7 @@ from cnapi.get_api_eligible_posts import get_eligible_page, get_posts_eligible_f
 from cnapi.submit_note import submit_note
 from cnapi.xurl_util import check_xurl_ready
 from data_models import ProposedMisleadingNote
+from funnel import public_yield
 from iterate import evaluate, record
 from note_writer.llm_util import model_api_key
 from note_writer.write_note import (
@@ -48,6 +49,10 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS qualification_history (
             post TEXT, generation INTEGER, phase TEXT, outcome TEXT NOT NULL,
             PRIMARY KEY(post,generation,phase)
+        );
+        CREATE TABLE IF NOT EXISTS public_attempts (
+            window_start REAL, post TEXT, drafted INTEGER NOT NULL,
+            PRIMARY KEY(window_start,post)
         );
         CREATE TABLE IF NOT EXISTS submissions (
             mode TEXT, post TEXT, generation INTEGER, arm TEXT, body TEXT,
@@ -189,6 +194,10 @@ def sync(db, log, mode):
         )
     if mode == "public":
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
+        metrics["public_yield"] = {
+            "before_scoring": public_yield(db, 0, START),
+            "scoring_window": public_yield(db, START, END),
+        }
         metrics["week_followup"] = {
             "before_scoring": quality.week_followup(db, 0, START, time.time()),
             "scoring_window": quality.week_followup(db, START, END, time.time()),
@@ -308,7 +317,7 @@ def process_local(post, log, trial, paired, mode, corpus):
             evaluated[note.note_text] = evaluate(log, note)
         score = evaluated[note.note_text]
         if score is None or not math.isfinite(score):
-            return Draft("error")
+            return Draft("error", note, generated=True)
         return Draft("positive" if score > 0 else "nonpositive", note, score)
 
     initial = one(trial.incumbent)
@@ -367,6 +376,16 @@ def remember(
             db.execute(
                 "INSERT OR REPLACE INTO qualification_history VALUES(?,?,?,?)",
                 (post_id, trial.generation, trial.phase, decision.outcome),
+            )
+        elif mode == "public" and (now := time.time()) < END:
+            drafted = any(
+                d and (d.generated or d.note is not None)
+                for d in (initial, alternate, decision)
+            )
+            db.execute(
+                """INSERT INTO public_attempts(window_start,post,drafted) VALUES(?,?,?)
+                   ON CONFLICT(window_start,post) DO UPDATE SET drafted=max(drafted,excluded.drafted)""",
+                (START if now >= START else 0, post_id, int(drafted)),
             )
         if learn:
             rsi_feedback.remember_examples(db, mode, post, trial, result)

@@ -2,6 +2,8 @@
 
 ## Team writer
 
+Qualification is the first milestone. As soon as X opens the account's public contest feed, the running writer switches to publishing eligible, verified notes and continues through the scoring period. An official public Note ID confirms the first submission. The team tracks scoring-period CRH volume and the share of attempted posts, drafted posts and submitted notes that reach CRH. The organizers' leaderboard determines the final result.
+
 The competition process runs `src/compete.py`. It checks candidate posts against cited sources, evaluates drafts with X, and reconciles submitted notes with official receipts. Its RSI experiments compare two research strategies on the same posts and track official quality per submission, per drafted post and per candidate. The skill and operating notes describe the promotion criteria. [RSI skill](.agents/skills/note-writer-rsi/SKILL.md) · [Operating notes](ITERATION.md) · [Contest rules](https://wsdmcup2027.github.io/)
 
 To try the team's xAI credits, choose a model enabled for that team and set `XAI_API_KEY` in your local environment. The official xAI endpoint is `https://api.x.ai/v1`. The command below runs up to three test-feed posts without submitting. It requires the X writer credentials described below and consumes API usage.
