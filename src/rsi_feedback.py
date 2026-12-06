@@ -270,6 +270,16 @@ def operational(directory, mode):
                 pass  # A missing or incomplete optional benchmark leaves writer observations usable.
     if mode == "test":
         feedback["instrumented_test_cohort"] = funnel.get("instrumented_test", {})
+        retry_audit = directory / "second-draft-yield.json"
+        if retry_audit.is_file():
+            try:
+                audit = json.loads(retry_audit.read_text())
+                feedback["second_scored_draft_yield"] = {
+                    key: audit[key] for key in ("cutoff_utc", "first_score_threshold", "population",
+                                                "endpoint", "threshold_rule", "discovery", "later")
+                }
+            except (ValueError, KeyError, TypeError):
+                pass
         replays = []
         design_replays = []
         verification_replays = []
