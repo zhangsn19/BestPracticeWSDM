@@ -1,6 +1,17 @@
 # Writing Agents for Community Notes: participant setup guide
 
-Please see [https://wsdmcup2027.github.io/](https://wsdmcup2027.github.io/) for more information about the contest.
+## Team writer
+
+The competition process runs `src/compete.py`. It checks candidate posts against cited sources, evaluates drafts with X, and reconciles submitted notes with official receipts. Its RSI experiments compare two research strategies on the same posts and track official quality per submission, per drafted post and per candidate. The skill and operating notes describe the promotion criteria. [RSI skill](.agents/skills/note-writer-rsi/SKILL.md) · [Operating notes](ITERATION.md) · [Contest rules](https://wsdmcup2027.github.io/)
+
+To try the team's xAI credits, choose a model enabled for that team and set `XAI_API_KEY` in your local environment. The official xAI endpoint is `https://api.x.ai/v1`. The command below runs up to three test-feed posts without submitting. It requires the X writer credentials described below and consumes API usage.
+
+```sh
+NOTE_MODEL_BASE_URL=https://api.x.ai/v1 NOTE_MODEL_NAME=YOUR_TEAM_MODEL TEST_MODE=true \
+  uv run --locked python src/main.py --num-posts 3 --dry-run
+```
+
+For a live RSI deployment, start a single writer with `uv run --locked python src/compete.py --model YOUR_TEAM_MODEL --publish-when-admitted`. Reuse its `.run/competition.sqlite3` when restarting. `src/funnel.py` summarizes attempts and deduplicated posts, and `src/rsi.py` reports experiment results.
 
 ## Contents
 
