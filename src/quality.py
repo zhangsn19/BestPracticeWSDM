@@ -1,6 +1,7 @@
 """Estimate per-submission quality from official joint outcomes and age-matched ratings."""
 
 from collections import Counter
+from datetime import UTC, datetime
 from hashlib import sha256
 from math import comb, sqrt
 from statistics import median
@@ -160,6 +161,42 @@ def choose_arm(generation, mode, post):
     return "challenger" if byte < (128 if mode == "test" else 51) else "incumbent"
 
 
+def snowflake_timestamp(identifier):
+    return ((int(identifier) >> 22) + 1288834974657) / 1000
+
+
+def weekly_prize_activity(db, start, end, now):
+    """Count distinct confirmed formal Note IDs in the organizers' scoring weeks."""
+    week_seconds = 7 * 86400
+    counts = Counter()
+    for (note_id,) in db.execute("""SELECT DISTINCT note_id FROM submissions WHERE mode='public'
+                    AND stage='confirmed' AND note_id IS NOT NULL"""):
+        if str(note_id).isascii() and str(note_id).isdecimal():
+            at = snowflake_timestamp(note_id)
+            if start <= at < end and at <= now:
+                counts[int((at - start) // week_seconds) + 1] += 1
+    weeks = []
+    for offset in range(0, int(end - start), week_seconds):
+        begin = start + offset
+        finish = min(begin + week_seconds, end)
+        week = offset // week_seconds + 1
+        remaining = max(0, 100 - counts[week])
+        period = "upcoming" if now < begin else ("closed" if now >= finish else "current")
+        weeks.append({
+            "week": week, "starts_utc": datetime.fromtimestamp(begin, UTC).date().isoformat(),
+            "period": period, "confirmed_public_notes": counts[week], "notes_short_of_100": remaining,
+        })
+    met = sum(w["notes_short_of_100"] == 0 for w in weeks)
+    open_weeks = sum(w["period"] != "closed" and w["notes_short_of_100"] > 0 for w in weeks)
+    return {
+        "required_notes_per_week": 100, "required_weeks": 6, "weeks_met": met,
+        "additional_qualifying_weeks_needed": max(0, 6 - met),
+        "unmet_weeks_still_open_or_upcoming": open_weeks,
+        "requirement_met": met >= 6, "weeks": weeks,
+        "rule": "https://wsdmcup2027.github.io/",
+    }
+
+
 def scoring_progress(db, start, end):
     rows = db.execute(
         """
@@ -193,7 +230,7 @@ def test_submission_age(db):
         if created is not None:
             sources["post_created_at"] += 1
         elif post.isdecimal() and int(post) >= 1 << 22:
-            created = ((int(post) >> 22) + 1288834974657) / 1000
+            created = snowflake_timestamp(post)
             sources["post_snowflake"] += 1
         else:
             sources["unavailable"] += 1

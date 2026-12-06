@@ -216,6 +216,39 @@ class CompetitionTests(TestCase):
         )
         self.assertEqual(followup["seven_day_crh"]["rate"], 1)
 
+    def test_weekly_prize_activity_uses_six_separate_weeks_of_confirmed_formal_ids(self):
+        start, end = compete.START, compete.END
+        week = 7 * 86400
+        def note_id(at, sequence=0):
+            return str(((int(at * 1000) - 1288834974657) << 22) + sequence)
+        def add(pid, official, mode="public", stage="confirmed"):
+            self.db.execute("INSERT INTO submissions(mode,post,stage,note_id,at) VALUES(?,?,?,?,?)",
+                            (mode,str(pid),stage,official,end))
+        # Five full weeks plus excess notes in week one cannot meet six weekly targets.
+        for i in range(6):
+            for j in range(101 if i == 0 else (99 if i == 5 else 100)):
+                add(f"{i}-{j}",note_id(start+i*week,j))
+        for pid,t in (("early",start-.001),("late",end)):
+            add(pid,note_id(t))
+        add("dup",note_id(start+5*week))
+        add("unconfirmed",note_id(start+5*week,101),stage="sending")
+        add("qual",note_id(start+5*week,102),mode="test")
+        add("missing",None)
+        add("invalid","no-id")
+        before=quality.weekly_prize_activity(self.db,start,end,start-1)
+        self.assertTrue(all(w["period"]=="upcoming" and w["confirmed_public_notes"]==0 for w in before["weeks"]))
+        current=quality.weekly_prize_activity(self.db,start,end,start+5*week+1)
+        self.assertEqual(current["weeks_met"],5)
+        self.assertEqual(current["weeks"][5]["notes_short_of_100"],1)
+        self.assertEqual(current["weeks"][5]["period"],"current")
+        self.assertFalse(current["requirement_met"])
+        add("hundredth",note_id(start+6*week-.001))
+        closed=quality.weekly_prize_activity(self.db,start,end,end)
+        self.assertEqual(closed["weeks_met"],6)
+        self.assertTrue(closed["requirement_met"])
+        self.assertTrue(all(w["period"]=="closed" for w in closed["weeks"]))
+        self.assertEqual([w["confirmed_public_notes"] for w in closed["weeks"]],[101,100,100,100,100,100,0,0])
+
     @patch("compete.get_notes_written")
     def test_post_age_at_writing_compares_mature_public_receipts(self, fetch):
         now = compete.START + 10 * 86400

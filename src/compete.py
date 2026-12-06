@@ -177,7 +177,7 @@ def http_status(exc):
 
 def receipt_time(note):
     # X note IDs are Snowflakes. Use the request timestamp for local submissions.
-    return ((int(note["id"]) >> 22) + 1288834974657) / 1000
+    return quality.snowflake_timestamp(note["id"])
 
 
 def sync(db, log, mode):
@@ -266,6 +266,7 @@ def sync(db, log, mode):
         )
     if mode == "public":
         metrics["scoring_progress"] = quality.scoring_progress(db, START, END)
+        metrics["weekly_prize_activity"] = quality.weekly_prize_activity(db, START, END, time.time())
         metrics["crh_by_initial_impressions"] = {
             "before_scoring": quality.crh_by_initial_impressions(db, 0, START, time.time()),
             "scoring_window": quality.crh_by_initial_impressions(db, START, END, time.time()),

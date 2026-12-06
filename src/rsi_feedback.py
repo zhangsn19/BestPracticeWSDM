@@ -681,6 +681,15 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             ]
     else:
         quality = receipts.get("crh_at_72h", {})
+        if activity := receipts.get("weekly_prize_activity"):
+            lines.append(
+                f"Weekly prize activity has {activity['weeks_met']} of {activity['required_weeks']} "
+                f"required weeks at {activity['required_notes_per_week']} confirmed notes."
+            )
+            for week in activity["weeks"]:
+                if week["period"] == "current":
+                    lines.append(f"Week {week['week']} has {week['confirmed_public_notes']} confirmed notes "
+                                 f"and needs {week['notes_short_of_100']} more to reach 100.")
     if quality:
         label = "three High" if mode == "test" else "CRH at 72–84 hours"
         lines += [
