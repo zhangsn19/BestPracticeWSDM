@@ -48,6 +48,28 @@ def _make_request(payload: dict) -> str:
     )
 
 
+
+def _parse_object(text: str, schema: dict, accept_gateway_format: bool) -> dict:
+    text = text.strip()
+    if accept_gateway_format:
+        fenced = re.findall(r"```json\s*(\{.*?\})\s*```", text, re.DOTALL | re.IGNORECASE)
+        if len(fenced) == 1:
+            text = fenced[0]
+        else:
+            plain_fence = re.fullmatch(r"```\s*(.*?)\s*```", text, re.DOTALL)
+            if plain_fence:
+                text = plain_fence.group(1)
+        marker = text.upper().rstrip(".")
+        properties = schema.get("properties", {})
+        if set(properties) == {"supported"} and marker in {"SUPPORTED", "REJECTED"}:
+            return {"supported": marker == "SUPPORTED"}
+        if "decision" in properties and marker in {"NO NOTE NEEDED", "NOT ENOUGH EVIDENCE"}:
+            return {"decision": marker, "note_text": "", "misleading_tags": []}
+    parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("Model response must be a JSON object")
+    return parsed
+
 def get_grok_search_json_response(
     prompt: str,
     schema: dict,
@@ -62,6 +84,8 @@ def get_grok_search_json_response(
     custom_gateway = _base_url() != DEFAULT_BASE_URL
     if custom_gateway:
         prompt += "\nReturn only a JSON object matching this schema: " + json.dumps(schema)
+        if set(schema.get("properties", {})) == {"supported"}:
+            prompt += " If JSON formatting is unavailable, finish with exactly SUPPORTED or REJECTED."
 
     payload = {
         "model": os.getenv("NOTE_MODEL_NAME", model),
@@ -82,12 +106,8 @@ def get_grok_search_json_response(
     if not search:
         del payload["tools"]
     result = _make_request(payload).strip()
-    if custom_gateway:
-        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", result, re.DOTALL)
-        if fenced:
-            result = fenced.group(1)
     try:
-        parsed = json.loads(result)
+        return _parse_object(result, schema, custom_gateway)
     except json.JSONDecodeError:
         if not search or not custom_gateway or not result or "只完成了搜索" in result:
             raise
@@ -107,9 +127,4 @@ def get_grok_search_json_response(
             "text": payload["text"],
             "store": False,
         }
-        formatted = _make_request(format_payload).strip()
-        fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", formatted, re.DOTALL)
-        parsed = json.loads(fenced.group(1) if fenced else formatted)
-    if not isinstance(parsed, dict):
-        raise ValueError("Model response must be a JSON object")
-    return parsed
+        return _parse_object(_make_request(format_payload), schema, True)
