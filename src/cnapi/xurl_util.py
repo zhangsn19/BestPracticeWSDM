@@ -3,9 +3,9 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Optional
 
-# Every X API call in this repo goes through xurl with OAuth 2.0 user context.
-# X is retiring OAuth 1.0a (signed requests stop working on January 31, 2027), so we
-# pass --auth oauth2 explicitly instead of letting xurl fall back to an OAuth 1.0a login.
+from . import legacy_auth
+
+# Use OAuth 2.0 by default.
 XURL_AUTH_ARGS = ["--auth", "oauth2"]
 
 
@@ -17,6 +17,8 @@ def run_xurl(cmd: List[str], verbose_if_failed: bool = False) -> Dict[str, Any]:
     """
     if not cmd or cmd[0] != "xurl":
         raise ValueError(f"run_xurl expects a command starting with 'xurl', got: {cmd}")
+    if legacy_auth.enabled():
+        return legacy_auth.request(cmd[1:])
     full_cmd = [cmd[0], *XURL_AUTH_ARGS, *cmd[1:]]
     try:
         # stdin=DEVNULL so xurl can never sit waiting for interactive input.
@@ -50,6 +52,8 @@ def check_xurl_ready() -> Optional[str]:
         `xurl token` refreshes an expiring token up front, so parallel workers started right
         after it all reuse the same fresh access token instead of racing to refresh it.
     """
+    if legacy_auth.enabled():
+        return legacy_auth.check_ready()
     if shutil.which("xurl") is None:
         return "xurl is not installed, or its folder is not on your PATH. See step A.1 of the README."
 

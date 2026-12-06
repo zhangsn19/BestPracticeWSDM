@@ -1,0 +1,70 @@
+"""Temporary OAuth 1.0a transport for existing X apps."""
+
+import base64
+import hashlib
+import hmac
+import os
+import time
+import uuid
+from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
+
+import requests
+
+ENV_KEYS = ("X_API_KEY", "X_API_KEY_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_TOKEN_SECRET")
+
+
+def enabled() -> bool:
+    return os.getenv("X_AUTH_MODE") == "oauth1"
+
+
+def check_ready() -> str | None:
+    missing = [key for key in ENV_KEYS if not os.getenv(key)]
+    return f"Missing OAuth 1.0a variables: {', '.join(missing)}" if missing else None
+
+
+def _escape(value: str) -> str:
+    return quote(value, safe="")
+
+
+def _header(method: str, url: str, credentials: tuple[str, str, str, str]) -> str:
+    key, secret, token, token_secret = credentials
+    auth = {
+        "oauth_consumer_key": key,
+        "oauth_token": token,
+        "oauth_nonce": uuid.uuid4().hex,
+        "oauth_timestamp": str(int(time.time())),
+        "oauth_version": "1.0",
+        "oauth_signature_method": "HMAC-SHA1",
+    }
+    parsed = urlsplit(url)
+    base_url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    pairs = list(auth.items()) + parse_qsl(parsed.query, keep_blank_values=True)
+    encoded = sorted((_escape(k), _escape(v)) for k, v in pairs)
+    parameters = "&".join(f"{k}={v}" for k, v in encoded)
+    message = "&".join(map(_escape, (method, base_url, parameters)))
+    signing_key = f"{_escape(secret)}&{_escape(token_secret)}"
+    signature = hmac.new(signing_key.encode(), message.encode(), hashlib.sha1).digest()
+    auth["oauth_signature"] = base64.b64encode(signature).decode()
+    return "OAuth " + ", ".join(f'{key}="{_escape(value)}"' for key, value in auth.items())
+
+
+def request(args: list[str]) -> dict:
+    # Support the two command shapes used by the starter's feed, scores and submit clients.
+    if len(args) == 1:
+        method, path, body = "GET", args[0], None
+    elif len(args) == 5 and args[:2] == ["-X", "POST"] and args[3] == "-d":
+        method, path, body = "POST", args[2], args[4]
+    else:
+        raise ValueError("Unsupported X API command")
+    if path != "/2/notes" and not path.startswith(("/2/notes/", "/2/notes?")):
+        raise ValueError("Expected an X Community Notes API path")
+
+    credentials = tuple(os.environ[key] for key in ENV_KEYS)
+    url = "https://api.x.com" + path
+    response = requests.request(
+        method, url, data=body, timeout=30, allow_redirects=False,
+        headers={"Authorization": _header(method, url, credentials), "Content-Type": "application/json"},
+    )
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(f"X Community Notes API returned HTTP {response.status_code}")
+    return response.json()
