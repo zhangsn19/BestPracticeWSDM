@@ -960,6 +960,33 @@ class CompetitionTests(TestCase):
         self.assertEqual(self.db.execute("SELECT count(*) FROM revision_pilot_inputs").fetchone()[0],0)
         self.assertEqual(self.db.execute("SELECT draft FROM revision_pilot_released_inputs").fetchone()[0],"original")
 
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_eligible_page")
+    @patch("compete.research_post_and_write_note")
+    def test_frozen_qualification_batch_uses_post_budget_across_workers(self, research, feed, notes):
+        import revision_sources
+        from data_models import NoteResult
+
+        self.args.public_corpus = self.args.publish_when_admitted = False
+        self.args.model, self.args.test_revision_sources = "fixture", True
+        self.args.posts, self.args.workers = 3, 1
+        trial = rsi.policy(self.db, "fixture")
+        self.db.execute("INSERT INTO revision_source_runs VALUES('fixture',?,'frozen')", (trial.generation,))
+        posts = []
+        for i in range(4):
+            post = self.post.model_copy(deep=True)
+            post.post.post_id = str(i)
+            posts.append(post)
+            self.db.execute("INSERT INTO work VALUES('test/fixture',?,NULL)",(str(i),))
+            self.db.execute("INSERT INTO revision_pilot(model,trait,post,arm,draft) VALUES('fixture',?,?,'expand','old')",
+                            (revision_sources.PHASE,str(i)))
+            self.db.execute("INSERT INTO revision_source_inputs VALUES('fixture',?,-1,'[]',0,NULL)",(str(i),))
+        feed.return_value = posts, "next"
+        research.return_value = NoteResult(refusal="NO NOTE NEEDED")
+        compete.batch(self.db,self.args)
+        self.assertEqual(research.call_count,3)
+        self.assertEqual(len(revision_sources.pending(self.db,"fixture")),1)
+
     def test_seed_only_failed_test_drafts_and_retry_transient_errors(self):
         sample = {
             "event": "decision",

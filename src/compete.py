@@ -1030,14 +1030,14 @@ def batch(db, args):
             cases = research_trait.pending(db, args.model, name)
             if not recovery:
                 recovery = research_trait.select(
-                    db, args.model, posts, cases, min(args.workers, args.posts), name
+                    db, args.model, posts, cases, args.posts, name
                 )
                 if recovery:
                     research_cases, research_name = cases, name
             unreserved = [p for p in unreserved if p.post.post_id not in cases]
     if mode == "test" and not candidates and getattr(args, "test_revision_sources", False):
         if not recovery:
-            recovery = revision_sources.select(db, args.model, unreserved, min(args.workers, args.posts))
+            recovery = revision_sources.select(db, args.model, unreserved, args.posts)
         source_pending = revision_sources.pending(db, args.model)
         unreserved = [p for p in unreserved if p.post.post_id not in source_pending]
     other_posts = unreserved
