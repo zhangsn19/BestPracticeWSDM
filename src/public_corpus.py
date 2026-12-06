@@ -4,7 +4,7 @@ import html
 import json
 import re
 import unicodedata
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
@@ -14,6 +14,7 @@ import requests
 from data_models import MisleadingTag, ProposedMisleadingNote
 
 FEED = "https://fullfact.org/feed/"
+SITEMAP = "https://fullfact.org/sitemap.xml"
 PREFIX_PATTERN = r"^(?:(?:breaking(?: news)?|just in|news alert|update)\s*:\s*)"
 CITATION = re.compile(r"https?://\S+", re.IGNORECASE)
 # These forms require visual identity, context beyond the text, or attribution of a quotation.
@@ -109,11 +110,7 @@ def entries(raw, source):
         ):
             continue
         try:
-            published = (
-                datetime.fromisoformat(row["datePublished"])
-                .date()
-                .isoformat()
-            )
+            published = datetime.fromisoformat(row["datePublished"]).date().isoformat()
         except (KeyError, ValueError):
             continue
         yield {
@@ -124,13 +121,43 @@ def entries(raw, source):
         }
 
 
-def refresh(db):
+def archive_links(raw, since):
+    root = ElementTree.fromstring(raw)
+    recent = []
+    for item in root.findall("{*}url"):
+        url = item.findtext("{*}loc") or ""
+        modified = (item.findtext("{*}lastmod") or "")[:10]
+        if (
+            modified >= since
+            and article_url(url)
+            and len(urlsplit(url).path.strip("/").split("/")) >= 2
+        ):
+            recent.append((modified, url))
+    return sorted(recent, reverse=True)
+
+
+def refresh(db, *, include_archive=False):
     db.execute("""CREATE TABLE IF NOT EXISTS evidence (
         url TEXT, claim TEXT, correction TEXT, published TEXT, PRIMARY KEY(url,claim))""")
     tree = ElementTree.fromstring(read_public(FEED))
+    urls = {(elem.text or "").strip(): None for elem in tree.findall(".//item/link")}
+    if include_archive:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS fetched (url TEXT PRIMARY KEY, modified TEXT)"
+        )
+        seen = dict(db.execute("SELECT url, modified FROM fetched"))
+        since = (datetime.now(UTC).date() - timedelta(days=35)).isoformat()
+        try:
+            recent = archive_links(read_public(SITEMAP), since)
+        except (requests.RequestException, ValueError, ElementTree.ParseError):
+            recent = []
+        for modified, url in recent:
+            if seen.get(url) != modified:
+                urls[url] = modified
+            if len(urls) >= 45:
+                break
     processed = failed = 0
-    for elem in tree.findall(".//item/link"):
-        url = (elem.text or "").strip()
+    for url, modified in urls.items():
         if not article_url(url):
             continue
         try:
@@ -144,6 +171,10 @@ def refresh(db):
                 "INSERT OR REPLACE INTO evidence VALUES(:url,:claim,:correction,:published)",
                 articles,
             )
+            if modified:
+                db.execute(
+                    "INSERT OR REPLACE INTO fetched VALUES(?,?)", (url, modified)
+                )
         processed += 1
     if not processed:
         raise RuntimeError("Public corpus refresh unavailable")

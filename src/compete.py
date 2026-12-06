@@ -11,6 +11,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 
 import dotenv
@@ -172,7 +173,7 @@ def process(post, log, trial, paired, mode):
     )
 
 
-def remember(db, mode, post, trial, result):
+def remember(db, mode, post, trial, result, work_key=None):
     initial, alternate, arm, decision = result
     post_id = post.post.post_id
     with db:
@@ -181,7 +182,7 @@ def remember(db, mode, post, trial, result):
         db.execute(
             "INSERT OR REPLACE INTO work VALUES(?,?,?)",
             (
-                mode + "/" + trial.model,
+                work_key or mode + "/" + trial.model,
                 post_id,
                 time.time() + 900 if decision.outcome == "error" else None,
             ),
@@ -328,9 +329,10 @@ def batch(db, args):
         save(db, "sync_after_" + mode, time.time() + 180)
     flush(db, args.log, mode)
     corpus = None
+    work_key = mode + "/" + args.model
     if args.public_corpus:
         if time.time() >= setting(db, "next_refresh", 0):
-            processed, failed = public_corpus.refresh(db)
+            processed, failed = public_corpus.refresh(db, include_archive=True)
             save(db, "next_refresh", time.time() + (900 if failed else 3600))
             record(
                 args.log,
@@ -339,14 +341,20 @@ def batch(db, args):
                 errors=failed,
             )
         corpus = list(
-            db.execute("SELECT * FROM evidence WHERE published>=date('now','-35 day')")
+            db.execute(
+                "SELECT * FROM evidence WHERE published>=date('now','-35 day') ORDER BY url, claim"
+            )
         )
+        version = sha256(
+            json.dumps([tuple(r) for r in corpus], ensure_ascii=False).encode()
+        ).hexdigest()[:16]
+        work_key += "/" + version
     candidates = {}
     for post in posts:
         key = (mode, post.post.post_id)
         work = db.execute(
             "SELECT retry_at FROM work WHERE mode IN (?,?) AND post=? ORDER BY retry_at LIMIT 1",
-            (mode, mode + "/" + args.model, key[1]),
+            (mode, work_key, key[1]),
         ).fetchone()
         exists = db.execute(
             "SELECT 1 FROM submissions WHERE mode=? AND post=?", key
@@ -417,7 +425,7 @@ def batch(db, args):
             for job in as_completed(jobs):
                 post = jobs[job]
                 result = job.result()
-                remember(db, mode, post, trial, result)
+                remember(db, mode, post, trial, result, work_key)
                 record(
                     args.log,
                     event="decision",

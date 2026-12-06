@@ -146,6 +146,7 @@ class CompetitionTests(TestCase):
         }
         download.side_effect = [
             f"<rss><channel><item><link>{URL}</link></item></channel></rss>".encode(),
+            b"<urlset/>",
             f'<script type="application/ld+json">{json.dumps(data)}</script>'.encode(),
         ]
         with patch(
@@ -155,11 +156,23 @@ class CompetitionTests(TestCase):
             compete.batch(self.db, self.args)
             compete.batch(self.db, self.args)
         self.assertEqual(
-            [c.args[0] for c in download.call_args_list], [public_corpus.FEED, URL]
+            [c.args[0] for c in download.call_args_list],
+            [public_corpus.FEED, public_corpus.SITEMAP, URL],
         )
         self.assertTrue(submit.call_args.kwargs["test_mode"])
         self.assertEqual(submit.call_count, 1)
         self.assertEqual(score.call_count, 1)
+
+    def test_public_sitemap_keeps_recent_publisher_articles(self):
+        data = b"""<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        <url><loc>https://fullfact.org/test/a/</loc><lastmod>2026-12-02</lastmod></url>
+        <url><loc>https://fullfact.org/test/b/</loc><lastmod>2025-12-02</lastmod></url>
+        <url><loc>https://external.test/a/b/</loc><lastmod>2026-12-02</lastmod></url>
+        <url><loc>https://fullfact.org/latest/</loc><lastmod>2026-12-02</lastmod></url></urlset>"""
+        self.assertEqual(
+            public_corpus.archive_links(data, "2026-11-01"),
+            [("2026-12-02", "https://fullfact.org/test/a/")],
+        )
 
     @patch("compete.submit_note")
     def test_public_quota_includes_unreconciled_writes(self, submit):
