@@ -235,6 +235,17 @@ def operational(directory, mode):
         except (ValueError, KeyError, TypeError):
             pass
     wording = directory / "public-length-pairs.json"
+    reasons = directory / "public-early-rating-reasons.json"
+    if reasons.is_file():
+        try:
+            observed = json.loads(reasons.read_text())
+            feedback["external_early_reader_feedback"] = {
+                key: observed[key] for key in (
+                    "snapshot_date", "split_at_utc", "eligible_api_writer_notes", "population", "endpoint", "limits", "cohorts"
+                )
+            }
+        except (ValueError, KeyError, TypeError):
+            pass
     if wording.is_file():
         try:
             public = json.loads(wording.read_text())
