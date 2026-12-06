@@ -33,7 +33,7 @@ uv run --locked python src/check_scores.py
 
 `uv run --locked python src/iterate.py --evaluate` 读取资格赛 feed，交替测试配置的模型，并把帖子 ID、草稿和每项判断追加到 .run/quality.jsonl。至少一条草稿通过格式与证据核验后结束本轮。使用 --evaluate 时，还要求该草稿的 X claim-opinion 分数大于零。这个入口不发布注释。每轮从当前 feed 取样，日志保留在本地。
 
-## X 准入提交
+## 早期资格赛入口
 
 `uv run --locked python src/iterate.py --submit-test --models gpt-5.4,gpt-6.2-astra --posts 24 --workers 8 --rounds 24 --log .run/qualification.jsonl` 向 X 测试模式提交通过来源核验且 X 草稿评分为正的 Note。提交成功后记录 Note ID，每轮读取已有测试注释及评估进度。支持用 --seed-log 恢复此前有正分记录的草稿。本入口始终显式提交 test_mode=true。X 发放公开写入权限后，公开提交流程走官方 starter 的非测试路径。
 
@@ -41,7 +41,7 @@ uv run --locked python src/check_scores.py
 
 ## 运行 RSI writer
 
-用 `.venv/bin/python src/compete.py --model MODEL --publish-when-admitted` 启动单个 writer。它沿用已有模型、X 授权及核验配置。去掉公开发布参数可以只跑资格赛。另一种入口 `.venv/bin/python src/compete.py --public-corpus --publish-when-admitted` 只用本机文本匹配，独立读取 Full Fact 的公开订阅和 ClaimReview。这个入口要求原帖完整陈述与被核查主张匹配，保留原文的纠正说明，经 X 正分评估后才提交，因而覆盖范围有限。
+当前参赛使用 `.venv/bin/python src/compete.py --model MODEL --publish-when-admitted` 启动单个 writer。X 正式 feed 首次成功响应后，它保存起始快照，从后续新到的帖子开始写正式 Note。首条提交成功后继续处理下一条，计分前也运行。正式 Note ID 确认提交，计分期以 X 的 CRH 和主办方榜单检验成绩。它沿用已有模型、X 授权及核验配置。去掉公开发布参数可以只跑资格赛。另一种入口 `.venv/bin/python src/compete.py --public-corpus --publish-when-admitted` 只用本机文本匹配，独立读取 Full Fact 的公开订阅和 ClaimReview。这个入口要求原帖完整陈述与被核查主张匹配，保留原文的纠正说明，经 X 正分评估后才提交，因而覆盖范围有限。
 
 模型版用同一批帖子的两个版本进行初筛（12 帖）和独立确认（另外 24 帖）。两组经过相同格式、证据核验和 X 草稿评分。候选版能产生合格草稿且覆盖量持平或增加，才进入官方质量对照。对照开始前按帖子分配策略，测试期约一半分给候选，公开期约五分之一，每组最多预留 8 次提交。资格赛逐条核对三项是否全部 High；公开期在每条发出 72–84 小时时固定一次 CRH 观测。官方榜单随后的评级另行跟踪。
 

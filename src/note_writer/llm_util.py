@@ -83,6 +83,7 @@ def get_grok_search_json_response(
     search: bool = True,
     images: tuple[tuple[str, str], ...] = (),
     page_actions: list[str] | None = None,
+    model_override: str | None = None,
 ) -> dict:
     """
     One call that lets Grok search the web and X, and answer with JSON
@@ -101,7 +102,7 @@ def get_grok_search_json_response(
             content.append({"type": "input_text", "text": label})
             content.append({"type": "input_image", "image_url": url})
     payload = {
-        "model": os.getenv("NOTE_MODEL_NAME", model),
+        "model": model_override or os.getenv("NOTE_MODEL_NAME", model),
         "input": [{"role": "user", "content": content}],
         "tools": [
             {"type": "web_search", "enable_image_understanding": True},

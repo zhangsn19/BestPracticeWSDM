@@ -5,6 +5,20 @@ from note_writer.llm_util import get_grok_search_json_response
 
 
 class GatewayTest(TestCase):
+    @patch.dict("os.environ", {
+        "NOTE_MODEL_BASE_URL": "https://example.org/v1",
+        "NOTE_MODEL_NAME": "default-verifier",
+    })
+    @patch("note_writer.llm_util._make_request")
+    def test_model_override_is_local_to_call_including_json_reformat(self, request):
+        request.side_effect = ["Unformatted research", "{}", "{}"]
+        get_grok_search_json_response("Research", {}, model_override="research-model")
+        get_grok_search_json_response("Verify", {})
+        self.assertEqual(
+            [call.args[0]["model"] for call in request.call_args_list],
+            ["research-model", "research-model", "default-verifier"],
+        )
+
     @patch.dict(
         "os.environ",
         {

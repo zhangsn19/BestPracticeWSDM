@@ -281,6 +281,7 @@ def assess(
     *,
     image_inputs=None,
     failed_evidence=None,
+    research_model=None,
 ):
     strategy = rsi.ResearchStrategy.decode(hint)
     if image_inputs is None:
@@ -304,6 +305,7 @@ def assess(
         image_inputs=image_inputs,
         verification_actions=page_actions,
         open_citations=strategy.open_citations,
+        research_model=research_model,
     )
     text = result.note.note_text if result.note else result.draft
     score = None
@@ -331,6 +333,8 @@ def assess(
         post_id=post.post.post_id,
         stage="rewrite" if rejected is not None else "initial",
         attached_images=len(image_inputs),
+        research_model=research_model or os.getenv("NOTE_MODEL_NAME", "grok-4.3"),
+        **({"error_stage": result.error} if result.error else {}),
         policy_id=sha256(hint.encode()).hexdigest()[:12],
         outcome=outcome,
         draft_hash=sha256(text.encode()).hexdigest() if text else None,

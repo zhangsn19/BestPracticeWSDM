@@ -368,18 +368,25 @@ class CompetitionTests(TestCase):
         self.post.post.created_at = datetime.fromtimestamp(before, UTC)
         newer = self.post.model_copy(deep=True)
         newer.post.post_id = "new"
+        newest = self.post.model_copy(deep=True)
+        newest.post.post_id = "next"
         note = public_corpus.match(
             self.post,
             [dict(self.entry, published=self.post.post.created_at.date().isoformat())],
         )
-        assess.return_value = compete.Draft(
-            "positive", note.model_copy(update={"post_id": "new"}), 0.5, True
-        )
+        def passing_draft(post, *args, **kwargs):
+            return compete.Draft(
+                "positive", note.model_copy(update={"post_id": post.post.post_id}), 0.5, True
+            )
+
+        assess.side_effect = passing_draft
+        submit.side_effect = [{"data": {"id": "12345"}}, {"data": {"id": "12346"}}]
         public.side_effect = [
             RuntimeError("HTTP 403"),
             [self.post],
             [newer, self.post],
-            [newer],
+            [newest, newer],
+            [newest, newer],
         ]
         with patch("compete.time.time", return_value=before):
             compete.batch(self.db, self.args)
@@ -392,13 +399,17 @@ class CompetitionTests(TestCase):
             self.addCleanup(reopened.close)
             compete.batch(reopened, self.args)
             compete.batch(reopened, self.args)
-        submit.assert_called_once()
-        self.assertFalse(submit.call_args.kwargs["test_mode"])
-        self.assertEqual(submit.call_args.args[0].post_id, "new")
+            compete.batch(reopened, self.args)
+        self.assertEqual(
+            [(call.args[0].post_id, call.kwargs["test_mode"]) for call in submit.call_args_list],
+            [("new", False), ("next", False)],
+        )
         self.assertEqual(test_page.call_count, 1)
         self.assertEqual(
-            tuple(reopened.execute("SELECT mode,stage FROM submissions").fetchone()),
-            ("public", "confirmed"),
+            [tuple(row) for row in reopened.execute(
+                "SELECT mode,stage,note_id FROM submissions ORDER BY note_id"
+            )],
+            [("public", "confirmed", "12345"), ("public", "confirmed", "12346")],
         )
 
     def test_test_feed_recovery_uses_only_untried_confirmed_policy(self):

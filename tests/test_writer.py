@@ -31,6 +31,14 @@ class WriterSmokeTest(TestCase):
         self.assertEqual(result.note.note_text, self.draft["note_text"])
         self.assertEqual(self.search.call_count, 2)
 
+    def test_challenger_model_does_not_change_independent_verifier(self):
+        self.search.side_effect = [self.draft, {"supported": True}]
+        result = research_post_and_write_note(self.post, research_model="challenger")
+        self.assertIsNotNone(result.note)
+        write, verify = self.search.call_args_list
+        self.assertEqual(write.kwargs["model_override"], "challenger")
+        self.assertIsNone(verify.kwargs.get("model_override"))
+
     def test_open_citations_changes_only_verification(self):
         from rsi import ResearchStrategy
 

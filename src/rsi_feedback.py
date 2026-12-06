@@ -288,6 +288,11 @@ def operational(directory, mode):
                                 "incumbent_positive",
                                 "challenger_positive",
                                 "posts_with_reader_suggestions",
+                                "incumbent_model",
+                                "challenger_model",
+                                "verifier",
+                                "by_stratum",
+                                "arm_outcomes",
                             )
                             if k in row
                         }
