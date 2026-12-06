@@ -624,13 +624,7 @@ def fetch(db, args):
             record(args.log, event="public_access", http_status=403)
         else:
             if not setting(db, "admitted", False):
-                # Seed the live cursor from the first snapshot to favor newly arriving posts.
-                with db:
-                    db.executemany(
-                        "INSERT OR IGNORE INTO work VALUES('public',?,NULL)",
-                        [(p.post.post_id,) for p in posts],
-                    )
-                    db.execute("INSERT OR REPLACE INTO state VALUES('admitted','true')")
+                save(db, "admitted", True)
                 record(
                     args.log,
                     event="public_access",

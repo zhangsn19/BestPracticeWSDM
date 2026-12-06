@@ -411,6 +411,9 @@ class CompetitionTests(TestCase):
         newer.post.post_id = "new"
         newest = self.post.model_copy(deep=True)
         newest.post.post_id = "next"
+        stale = self.post.model_copy(deep=True)
+        stale.post.post_id = "stale"
+        stale.post.created_at = datetime.fromtimestamp(before - 9 * 3600, UTC)
         note = public_corpus.match(
             self.post,
             [dict(self.entry, published=self.post.post.created_at.date().isoformat())],
@@ -421,10 +424,10 @@ class CompetitionTests(TestCase):
             )
 
         assess.side_effect = passing_draft
-        submit.side_effect = [{"data": {"id": "12345"}}, {"data": {"id": "12346"}}]
+        submit.side_effect = [{"data": {"id": str(n)}} for n in (12345, 12346, 12347)]
         public.side_effect = [
             RuntimeError("HTTP 403"),
-            [self.post],
+            [stale, self.post],
             [newer, self.post],
             [newest, newer],
             [newest, newer],
@@ -432,10 +435,12 @@ class CompetitionTests(TestCase):
         with patch("compete.time.time", return_value=before):
             compete.batch(self.db, self.args)
             self.assertFalse(compete.setting(self.db, "admitted"))
+            submit.assert_not_called()
         with patch("compete.time.time", return_value=before + 301):
             compete.batch(self.db, self.args)
             self.assertTrue(compete.setting(self.db, "admitted"))
-            submit.assert_not_called()
+            self.assertEqual(submit.call_count, 1)
+            self.assertFalse(submit.call_args.kwargs["test_mode"])
             reopened = rsi.connect(self.root / "test.db")
             self.addCleanup(reopened.close)
             compete.batch(reopened, self.args)
@@ -443,14 +448,14 @@ class CompetitionTests(TestCase):
             compete.batch(reopened, self.args)
         self.assertEqual(
             [(call.args[0].post_id, call.kwargs["test_mode"]) for call in submit.call_args_list],
-            [("new", False), ("next", False)],
+            [(self.post.post.post_id, False), ("new", False), ("next", False)],
         )
         self.assertEqual(test_page.call_count, 1)
         self.assertEqual(
             [tuple(row) for row in reopened.execute(
                 "SELECT mode,stage,note_id FROM submissions ORDER BY note_id"
             )],
-            [("public", "confirmed", "12345"), ("public", "confirmed", "12346")],
+            [("public", "confirmed", str(n)) for n in (12345, 12346, 12347)],
         )
 
     def test_test_feed_recovery_uses_only_untried_confirmed_policy(self):
