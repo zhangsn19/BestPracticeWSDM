@@ -3,12 +3,58 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
+from zipfile import ZipFile
 
-from rating_lag import observations
+from rating_lag import enrolled_writers, observations
 from rsi_feedback import operational
 
 
 class RatingLagTests(TestCase):
+    def test_api_writer_cohort_joins_snapshot_authors_and_keeps_empty_cohorts(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            archive = folder / "enrollment.zip"
+            with ZipFile(archive, "w") as z:
+                z.writestr(
+                    "users.tsv",
+                    "participantId\tenrollmentState\na\tapiEarnedIn\nb\tearnedIn\nc\tapiEarnedIn\n",
+                )
+            writers = enrolled_writers([archive])
+            created = int(datetime(2026, 11, 3, tzinfo=UTC).timestamp()) * 1000
+            row = {
+                "createdAtMillis": created,
+                "currentStatus": "CRH",
+                "firstNonNMRStatus": "CRH",
+                "timestampMillisOfFirstNonNMRStatus": created + 3600000,
+            }
+            rows = [
+                dict(row, noteId=p, noteAuthorParticipantId=p)
+                for p in ("a", "b", "other", "a")
+            ]
+            snapshot = date(2026, 12, 6)
+            result = observations(rows, snapshot, writers)
+            self.assertEqual(
+                (
+                    result["enrolled_accounts"],
+                    result["cohort_authors"],
+                    result["overall"]["notes"],
+                ),
+                (2, 1, 1),
+            )
+            self.assertEqual(observations(rows, snapshot, set())["overall"]["notes"], 0)
+            (folder / "public-api-writer-rating-lag.json").write_text(
+                json.dumps(result)
+            )
+            self.assertEqual(
+                operational(folder, "public")["api_writer_rating_lag_benchmark"][
+                    "cohort_authors"
+                ],
+                1,
+            )
+            self.assertNotIn(
+                "api_writer_rating_lag_benchmark", operational(folder, "test")
+            )
+
     def test_complete_weeks_deduplicate_notes_and_separate_status_changes(self):
         def row(note, day, first, hours, current):
             created = int(datetime(2026, 11, day, tzinfo=UTC).timestamp()) * 1000
