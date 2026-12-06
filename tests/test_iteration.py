@@ -1,0 +1,39 @@
+from argparse import Namespace
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from iterate import run
+
+
+class IterationTest(TestCase):
+    @patch.dict("os.environ")
+    @patch("iterate.run_xurl")
+    @patch("iterate.research_post_and_write_note")
+    @patch("iterate.get_posts_eligible_for_notes")
+    def test_continues_until_x_returns_positive_score(self, feed, research, request):
+        feed.return_value = [
+            SimpleNamespace(post=SimpleNamespace(post_id=post_id)) for post_id in ("1", "2")
+        ]
+        research.side_effect = lambda candidate: SimpleNamespace(
+            note=SimpleNamespace(post_id=candidate.post.post_id, note_text="Example draft")
+        )
+
+        def score(command):
+            post_id = json.loads(command[-1])["post_id"]
+            return {"data": {"claim_opinion_score": 0.7 if post_id == "2" else -0.2}}
+
+        request.side_effect = score
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.jsonl"
+            settings = Namespace(
+                log=log, evaluate=True, models="fixture", rounds=1, posts=2, workers=1, pause=0
+            )
+            self.assertEqual(run(settings), 0)
+            events = [json.loads(line) for line in log.read_text().splitlines()]
+        reached = [event["post_id"] for event in events if event["event"] == "target_reached"]
+        self.assertEqual(reached, ["2"])
+        self.assertEqual(request.call_count, 2)
