@@ -3,6 +3,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 from itertools import count
 import json
 import os
@@ -198,9 +199,11 @@ def evaluate_candidate(args, model, post):
     if score > 0:
         return original
 
-    revised = research_post_and_write_note(post, rejected=original)
+    claim_first = sha256(original.post_id.encode()).digest()[0] < 128
+    revised = research_post_and_write_note(post, rejected=original, claim_first=claim_first)
     record(
         args.log, event="revision", model=model, post_id=original.post_id,
+        strategy="claim_first" if claim_first else "control", initial_score=score,
         draft=revised.note.note_text if revised.note else revised.draft,
         outcome="model_pass" if revised.note else revised.refusal or revised.error,
     )
@@ -227,7 +230,9 @@ def run(args):
     if qualification and any(event["event"] == "public_submitted" for event in previous):
         return 0
     models = args.models.split(",")
-    pagination_token = None
+    checkpoint = next((item for item in reversed(previous) if item["event"] == "page_complete"), {})
+    pagination_token = checkpoint.get("next_token") if qualification else None
+    model_offset = checkpoint.get("next_model_offset", 0) if qualification else 0
     if qualification:
         os.environ["NOTE_MODEL_NAME"] = models[0]
         try:
@@ -237,7 +242,8 @@ def run(args):
             record(args.log, event="seed_error", reason=str(exc))
     rounds = count() if args.rounds == 0 else range(args.rounds)
     for round_index in rounds:
-        model = models[round_index % len(models)]
+        model_index = (round_index + model_offset) % len(models)
+        model = models[model_index]
         os.environ["NOTE_MODEL_NAME"] = model
         record(args.log, event="round", model=model, round=round_index + 1)
         if qualification and args.publish_when_admitted and (round_index == 0 or total >= 50):
@@ -247,6 +253,8 @@ def run(args):
             posts, pagination_token = get_eligible_page(args.posts, pagination_token)
         except Exception as exc:
             record(args.log, event="feed_error", reason=str(exc))
+            if pagination_token and "HTTP 400" in str(exc):
+                pagination_token = None
             time.sleep(args.pause)
             continue
         candidates = [post for post in posts if (model, post.post.post_id) not in seen and post.post.post_id not in submitted]
@@ -271,13 +279,15 @@ def run(args):
         if passed and not qualification:
             return 0
         if qualification:
+            record(args.log, event="page_complete", next_token=pagination_token,
+                   next_model_offset=(model_index + 1) % len(models))
             try:
                 total, known_posts = qualification_status(args.log)
                 submitted.update(known_posts)
             except Exception as exc:
                 record(args.log, event="qualification_status_error", reason=str(exc))
         if args.rounds == 0 or round_index + 1 < args.rounds:
-            time.sleep(args.pause if candidates else max(60, args.pause))
+            time.sleep(args.pause if candidates or pagination_token else max(60, args.pause))
     record(args.log, event="round_budget_exhausted")
     return 1
 
