@@ -30,7 +30,7 @@ class Observation:
     at: int
     length: int
     sources: tuple
-    helpful: bool
+    helpful: bool | None
     summary: str
 
 
@@ -47,7 +47,13 @@ def extract(summary):
     return len(" ".join(LINK.sub(" ", summary).split())), tuple(sorted(urls))
 
 
-def read_notes(notes, history, start, stop):
+def post_age_ms(post_id, note_created_ms):
+    return note_created_ms - ((int(post_id) >> 22) + 1288834974657)
+
+
+def read_notes(
+    notes, history, start, stop, *, max_post_age_ms=8 * HOUR, include_missing=False
+):
     labels = {}
     malformed = 0
     for r in history:
@@ -74,8 +80,8 @@ def read_notes(notes, history, start, stop):
             or nid in seen
         ):
             continue
-        age = at - ((int(pid) >> 22) + 1288834974657)
-        if not 0 <= age < 8 * HOUR:
+        age = post_age_ms(pid, at)
+        if not 0 <= age < max_post_age_ms:
             continue
         length, urls = extract(r["summary"])
         if not length or not urls:
@@ -83,9 +89,12 @@ def read_notes(notes, history, start, stop):
         seen.add(nid)
         if nid not in labels:
             eligible_without_status += 1
-            continue
+            if not include_missing:
+                continue
         rows.append(
-            Observation(nid, pid, writer, at, length, urls, labels[nid], r["summary"])
+            Observation(
+                nid, pid, writer, at, length, urls, labels.get(nid), r["summary"]
+            )
         )
     return rows, eligible_without_status, malformed
 
