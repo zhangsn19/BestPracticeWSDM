@@ -58,6 +58,18 @@ def citation_links(text):
     return [citation_url(m.group()) for m in URL.finditer(text)]
 
 
+def pdf_urls(text):
+    urls = []
+    for url in dict.fromkeys(citation_links(text)):
+        try:
+            path = urlsplit(url).path
+        except ValueError:
+            continue
+        if path.casefold().endswith(".pdf"):
+            urls.append(url)
+    return urls
+
+
 class PageText(HTMLParser):
     def __init__(self):
         super().__init__()

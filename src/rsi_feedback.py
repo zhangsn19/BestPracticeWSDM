@@ -419,6 +419,14 @@ def operational(directory, mode):
         )
         if source_records:
             feedback["reader_rated_source_records"] = source_records
+        pdf_replays = completed_replays(
+            directory, "cited-pdf-*.jsonl", "cited_pdf_result",
+            ("at", "model", "cohort", "page_selection", "control", "inputs_screened", "saved_public_drafts",
+             "pdf_drafts", "distinct_pdf_drafts", "pdf_posts", "document_status", "exact_receipts",
+             "exact_current_status", "prospective_exact_72h_status", "groups", "method", "limits"),
+        )
+        if pdf_replays:
+            feedback["formal_cited_pdf_replays"] = pdf_replays
         repeats = completed_replays(
             directory, "source-record-repeat-*.jsonl", "source_record_repeat_result", ("at", "parent", "model", "groups", "limits"),
         )

@@ -11,7 +11,12 @@ from hashlib import sha256
 from iterate import claim_opinion_score, record
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.reader_sources import cited_statuses
-from note_writer.source_records import citation_links, official_x_records, record_prompt
+from note_writer.source_records import (
+    citation_links,
+    official_x_records,
+    pdf_urls,
+    record_prompt,
+)
 from note_writer.write_note import VERIFICATION_SCHEMA
 from quality import PUBLIC_AGE, rating_label
 
@@ -24,11 +29,17 @@ def initialize(db):
             original INTEGER NOT NULL, score REAL, state TEXT NOT NULL, inputs TEXT, records TEXT,
             requested INTEGER, returned INTEGER, repeat_ok INTEGER, records_ok INTEGER,
             failures INTEGER DEFAULT 0, retry_at REAL DEFAULT 0,
-            rated_note TEXT, rating_72h TEXT
+            rated_note TEXT, rating_72h TEXT, pdf_count INTEGER
         );
         CREATE INDEX IF NOT EXISTS public_record_shadow_queue ON public_record_shadow(state,retry_at,enrolled);
         CREATE INDEX IF NOT EXISTS public_record_shadow_text ON public_record_shadow(post,digest);
     """)
+
+    if "pdf_count" not in {
+        row[1] for row in db.execute("PRAGMA table_info(public_record_shadow)")
+    }:
+        with db:
+            db.execute("ALTER TABLE public_record_shadow ADD COLUMN pdf_count INTEGER")
 
 
 def enroll(path, post, draft, policy, stage, model, inputs, original, score):
@@ -36,6 +47,7 @@ def enroll(path, post, draft, policy, stage, model, inputs, original, score):
     digest = sha256(draft.encode()).hexdigest()
     links = citation_links(draft)
     eligible = len(cited_statuses(post, links))
+    pdf_count = len(pdf_urls(draft))
     payload = json.dumps(
         [draft, links, inputs["prompt"], inputs["images"]], ensure_ascii=False
     )
@@ -44,9 +56,12 @@ def enroll(path, post, draft, policy, stage, model, inputs, original, score):
     with closing(sqlite3.connect(path, timeout=10)) as db, db:
         db.execute(
             """
-            INSERT OR IGNORE INTO public_record_shadow
-                (id,post,digest,policy,stage,model,enrolled,eligible,original,score,state,inputs)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO public_record_shadow
+                (id,post,digest,policy,stage,model,enrolled,eligible,original,score,state,inputs,pdf_count)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET pdf_count=excluded.pdf_count,
+                inputs=coalesce(public_record_shadow.inputs,excluded.inputs)
+            WHERE public_record_shadow.pdf_count IS NULL
         """,
             (
                 key,
@@ -60,7 +75,8 @@ def enroll(path, post, draft, policy, stage, model, inputs, original, score):
                 original,
                 score,
                 "pending" if eligible else "no_external_x",
-                payload if eligible else None,
+                payload if eligible or pdf_count else None,
+                pdf_count,
             ),
         )
 
@@ -182,10 +198,12 @@ def summary(db, now):
     states, pairs, scored, positives = Counter(), Counter(), Counter(), Counter()
     drafts, eligible, notes = set(), set(), {}
     paired_notes = defaultdict(set)
+    pdf_inputs = Counter()
+    pdf_drafts = set()
     rows = db.cursor()
     rows.row_factory = sqlite3.Row
     rows.execute("""
-        SELECT v.post,v.digest,v.state,v.original,v.repeat_ok,v.records_ok,v.score,
+        SELECT v.post,v.digest,v.state,v.original,v.pdf_count,v.repeat_ok,v.records_ok,v.score,
                v.rated_note,v.rating_72h,s.note_id,s.receipt_digest,s.draft_digest,s.at,s.rating
         FROM public_record_shadow v LEFT JOIN submissions s
           ON s.mode='public' AND s.post=v.post AND s.stage='confirmed'
@@ -194,6 +212,11 @@ def summary(db, now):
         draft = (row["post"], row["digest"])
         drafts.add(draft)
         states[row["state"]] += 1
+        if row["pdf_count"] is not None:
+            pdf_inputs["screened"] += 1
+            if row["pdf_count"]:
+                pdf_drafts.add(draft)
+                pdf_inputs["passed" if row["original"] else "rejected"] += 1
         if row["state"] == "no_external_x":
             continue
         eligible.add(draft)
@@ -220,6 +243,12 @@ def summary(db, now):
         "distinct_posts": len({post for post, _ in drafts}),
         "distinct_drafts": len(drafts),
         "drafts_citing_external_x": len(eligible),
+        "pdf_capture": {
+            "inputs_screened": pdf_inputs["screened"],
+            "distinct_pdf_drafts": len(pdf_drafts),
+            "ordinary_verifier_passed": pdf_inputs["passed"],
+            "ordinary_verifier_rejected": pdf_inputs["rejected"],
+        },
         "input_states": dict(states),
         "paired_verdicts": dict(pairs),
         "paired_with_x_precheck": dict(scored),
