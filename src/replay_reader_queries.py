@@ -21,7 +21,7 @@ from note_writer.write_note import reader_suggestions
 from retry_yield import read_events
 
 
-def compare(item, policies, order, log):
+def compare(item, policies, order, log, *, study="reader_query_replay"):
     results = {}
     for arm in order:
         try:
@@ -30,7 +30,7 @@ def compare(item, policies, order, log):
                 log,
                 policies[arm],
                 mode="public",
-                trace_stage="reader_query_replay/" + arm,
+                trace_stage=study + "/" + arm,
             )
             found, cited = public_evidence_retry.source_evidence(draft)
             results[arm] = {
@@ -42,7 +42,7 @@ def compare(item, policies, order, log):
         except Exception as exc:  # noqa: BLE001 -- maintain the denominator after research failures
             record(
                 log,
-                event="reader_query_replay_error",
+                event=study + "_error",
                 arm=arm,
                 error=type(exc).__name__,
             )
@@ -53,7 +53,7 @@ def compare(item, policies, order, log):
                 "drafted": False,
             }
     record(
-        log, event="reader_query_replay_pair", post_id=item.post.post_id, arms=results
+        log, event=study + "_pair", post_id=item.post.post_id, arms=results
     )
     return results
 

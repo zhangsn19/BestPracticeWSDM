@@ -1,0 +1,236 @@
+import json
+from argparse import Namespace
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+import compete
+import public_image_query as query
+import replay_image_queries as replay
+import rsi
+import rsi_feedback
+from data_models import Media, Post, PostWithContext, ProposedMisleadingNote
+from note_writer.write_note import research_post_and_write_note
+
+
+class ImageQueryTests(TestCase):
+    def setUp(self):
+        self.now = compete.START - 3000
+        image = Media(
+            media_key="poster",
+            media_type="video",
+            preview_image_url="https://pbs.twimg.com/media/test.jpg",
+        )
+        self.post = PostWithContext(
+            post=Post(
+                post_id="123",
+                author_id="42",
+                created_at=datetime.fromtimestamp(self.now - 3000, UTC),
+                text="The station opens tomorrow.",
+                media=[image],
+            )
+        )
+        self.url = "https://town.example/opening"
+        self.draft = "The timetable gives a different opening date. " + self.url
+
+    @patch("note_writer.write_note.get_grok_search_json_response")
+    def test_images_only_affect_query_planner_when_writer_media_is_fixed(self, model):
+        base = rsi.ResearchStrategy("Check the timetable.")
+        policies = query.policies_for(base.encode())
+        self.assertNotIn("image_query", policies["text_plan"])
+        for arm, encoded in policies.items():
+            strategy = rsi.ResearchStrategy.decode(encoded)
+            model.reset_mock()
+            model.side_effect = [
+                {"queries": ["station opening original timetable"]},
+                {"url": self.url, "finding": "opening date"},
+                {
+                    "decision": "WRITE NOTE",
+                    "note_text": self.draft,
+                    "misleading_tags": ["factual_error"],
+                },
+                {"supported": True},
+            ]
+            counts = {}
+            result = research_post_and_write_note(
+                self.post,
+                search_recipe=strategy.search_recipe,
+                use_attached_media=strategy.use_attached_media,
+                image_query=strategy.image_query,
+                query_counts=counts,
+            )
+            self.assertEqual(result.note.note_text, self.draft)
+            planner, search, writer, verify = model.call_args_list
+            self.assertEqual(bool(planner.kwargs.get("images")), arm == "image_plan")
+            self.assertEqual(counts.get("planner_images", 0), int(arm == "image_plan"))
+            self.assertFalse(planner.kwargs["search"])
+            self.assertFalse(search.kwargs.get("images"))
+            self.assertEqual(writer.kwargs["images"], verify.kwargs["images"])
+            self.assertTrue(writer.kwargs["images"])
+        with patch(
+            "rsi_feedback.get_grok_search_json_response",
+            return_value={
+                "dimension": "image_query",
+                "change": "on",
+                "hypothesis": "Read the publishing body from the screenshot.",
+            },
+        ):
+            encoded, dimension, _ = rsi_feedback.design(
+                base, {base}, [], {}, {}, [], compare_media=True
+            )
+            self.assertEqual(dimension, "image_query")
+            self.assertTrue(rsi.ResearchStrategy.decode(encoded).image_query)
+
+    def test_freshness_and_previously_completed_public_gaps(self):
+        ids = ["123", "older", "excluded", "submitted", "noevidence", "noimage"]
+        posts = []
+        for pid in ids:
+            item = self.post.model_copy(deep=True)
+            item.post.post_id = pid
+            if pid == "older":
+                item.post.created_at = datetime.fromtimestamp(self.now - 8 * 3600, UTC)
+            if pid == "noimage":
+                item.post.media = []
+            posts.append(item)
+        events = [
+            {
+                "event": "draft_attempt",
+                "mode": "public",
+                "stage": "initial",
+                "post_id": p,
+                "outcome": "NO NOTE NEEDED"
+                if p == "noevidence"
+                else "NOT ENOUGH EVIDENCE",
+            }
+            for p in ids
+        ]
+        groups, counts, _ = replay.select(
+            posts, events, set(ids) - {"submitted"}, {"excluded"}, self.now, 3
+        )
+        self.assertEqual(counts, {"under_eight_hours": 1, "older": 1})
+        self.assertEqual(groups["under_eight_hours"][0].post.post_id, "123")
+
+    @patch("compete.submit_note", return_value={"data": {"id": "999"}})
+    def test_recheck_requires_two_verified_prechecks_and_keeps_assignment_attribution(
+        self, submit
+    ):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = rsi.connect(root / "db")
+            self.addCleanup(db.close)
+            compete.initialize(db)
+            model = "test-image"
+            with db:
+                db.execute(
+                    "INSERT INTO experiments(generation,model,mode,incumbent,challenger,phase) VALUES(1,?,'public','','other','quality')",
+                    (model,),
+                )
+                db.execute(
+                    "INSERT INTO public_feed_impressions VALUES('123',?,?,1)",
+                    (self.now, self.now - 3000),
+                )
+                db.execute("INSERT INTO public_attempts VALUES(0,'123',0)")
+                db.execute(
+                    "INSERT INTO work VALUES(?,'123',NULL)", ("public/" + model,)
+                )
+                db.execute(
+                    "INSERT INTO quality_assignments VALUES(1,'public','123','challenger','skipped',?,0)",
+                    (self.now - 10,),
+                )
+            policies = query.policies_for("")
+            hashes = {
+                a: sha256(p.encode()).hexdigest()[:12] for a, p in policies.items()
+            }
+            begin = {
+                "event": query.STUDY + "_start",
+                "model": model,
+                "parent_generation": 1,
+                "selected_posts": {"under_eight_hours": ["123"]},
+                "policy_ids": hashes,
+            }
+            pair = {
+                "event": query.STUDY + "_pair",
+                "post_id": "123",
+                "arms": {
+                    a: {
+                        "outcome": "positive",
+                        "verified_citing_returned_url": a == "image_plan",
+                    }
+                    for a in query.ARMS
+                },
+            }
+            done = {
+                "event": query.STUDY + "_result",
+                "model": model,
+                "parent_generation": 1,
+                "groups": {"under_eight_hours": {"selected": 1}},
+            }
+            evidence = [
+                {
+                    "event": "draft_attempt",
+                    "mode": "public",
+                    "stage": query.STUDY + "/" + arm,
+                    "outcome": "positive",
+                    "verified": True,
+                    "draft_hash": "a" * 64,
+                    "policy_id": hashes[arm],
+                    "score": 0.3,
+                    "post_id": "123",
+                }
+                for arm in query.ARMS
+            ]
+            log = root / "sample"
+
+            def restore(rows):
+                log.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                return query.inputs(db, model, log)
+
+            self.assertEqual(restore([begin, evidence[0], pair, done]), {})
+            cases = restore([begin, *evidence, pair, done])
+            self.assertEqual(cases, {"123": (1, policies["image_plan"])})
+            args = Namespace(model=model, image_query_cases=cases, log=root / "events")
+            note = ProposedMisleadingNote(
+                post_id="123", note_text=self.draft, misleading_tags=["factual_error"]
+            )
+            with (
+                patch("compete.time.time", return_value=self.now),
+                patch("compete.assess") as assess,
+            ):
+                assess.return_value = compete.Draft(
+                    "positive", note, 0.8, True, research_urls=(self.url,)
+                )
+                self.assertEqual(
+                    compete.recheck_image_query(db, args, [self.post], assess), 1
+                )
+                self.assertEqual(
+                    compete.recheck_image_query(db, args, [self.post], assess), 0
+                )
+                self.assertTrue(
+                    assess.call_args.kwargs["trace_stage"].startswith(query.RECHECK)
+                )
+                self.assertEqual(assess.call_args.args[2], policies["image_plan"])
+                submit.assert_called_once_with(note, test_mode=False)
+            self.assertEqual(
+                tuple(
+                    db.execute(
+                        "select outcome,generated from quality_assignments"
+                    ).fetchone()
+                ),
+                ("skipped", 0),
+            )
+            self.assertEqual(
+                compete.quality.summary(db, 1, "public")["challenger"]["reserved"], 0
+            )
+            self.assertEqual(
+                tuple(db.execute("select note_id,arm from submissions").fetchone()),
+                ("999", query.RECHECK + "/image_plan"),
+            )
+            self.assertEqual(
+                compete.replay_recheck.public_revision_results(db, query.RECHECK)[
+                    "confirmed_notes"
+                ],
+                1,
+            )

@@ -92,13 +92,13 @@ def pending_public_revisions(db, model, candidates, now, *, phase=PUBLIC_REVISIO
     return {pid: candidates[pid] for (pid,) in eligible}
 
 
-def public_revision_results(db):
-    suffix = "/" + PUBLIC_REVISION
+def public_revision_results(db, phase=PUBLIC_REVISION):
+    suffix = "/" + phase
     attempts = db.execute(
         "SELECT count(DISTINCT post) FROM work WHERE mode LIKE 'public/%' AND substr(mode,-?)=?",
         (len(suffix), suffix),
     ).fetchone()[0]
-    prefix = PUBLIC_REVISION + "/"
+    prefix = phase + "/"
     rows = db.execute(
         """SELECT stage,note_id,rating,draft_digest,receipt_digest FROM submissions
         WHERE mode='public' AND substr(arm,1,?)=?""",

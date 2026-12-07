@@ -23,6 +23,7 @@ import evidence_retry
 import public_corpus
 import public_draft_ranker
 import public_evidence_retry
+import public_image_query
 import public_media
 import public_record_shadow
 import public_revision_trial
@@ -310,6 +311,7 @@ def sync(db, log, mode):
     if mode == "public":
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
+        metrics["public_image_query_rechecks"] = replay_recheck.public_revision_results(db, public_image_query.RECHECK)
         metrics["public_record_shadow"] = public_record_shadow.summary(db, time.time())
         metrics["observed_status_history"] = quality.public_status_history(db)
         metrics["public_media_yield"] = public_media.summarize(db, log, START, END, time.time())
@@ -487,6 +489,7 @@ def assess(
         separate_research=strategy.separate_research,
         search_recipe=strategy.search_recipe,
         reader_query=strategy.reader_query,
+        image_query=strategy.image_query,
         rejected=rejected,
         claim_first=True,
         image_inputs=image_inputs,
@@ -563,7 +566,7 @@ def assess(
         verified=result.note is not None,
         **({"draft_ranker_shadow": shadow} if shadow else {}),
         **({"preliminary_source_urls": len(set(research_urls))}
-           if (strategy.search_recipe or strategy.reader_query and reader_suggestions(post)) and rejected is None else {}),
+           if rejected is None and (strategy.search_recipe or query_counts or strategy.reader_query and reader_suggestions(post)) else {}),
         **({"preliminary_queries": query_counts} if query_counts else {}),
         **({"cited_x_excerpt_coverage": excerpt_counts} if excerpt_counts else {}),
         **({"official_x_record_coverage": record_counts} if record_counts else {}),
@@ -1239,6 +1242,30 @@ def run_public_revision(db, args, posts, cases, phase, *, assess_draft=None):
     return 0
 
 
+def recheck_image_query(db, args, posts, assess_draft):
+    selected = public_image_query.pending(db, args.model, args.image_query_cases, posts, time.time())
+    if not selected:
+        return 0
+    post, generation, policy = selected
+    phase = public_image_query.RECHECK
+    arm = phase + "/image_plan"
+    draft = assess_draft(post, args.log, policy, mode="public", trace_stage=arm)
+    if draft.outcome == "positive":
+        if (not draft.note or draft.note.post_id != post.post.post_id or draft.score is None
+                or not math.isfinite(draft.score) or draft.score <= 0):
+            draft = Draft("error", generated=draft.generated)
+        elif not public_evidence_retry.source_evidence(draft)[1]:
+            draft = Draft("NO RETRIEVED CITATION", generated=True)
+    if time.time() >= END or time.time() - post.post.created_at.timestamp() >= 8 * 3600:
+        draft = Draft("expired", generated=draft.generated)
+    trial = rsi.Trial(generation, args.model, policy, "", phase)
+    remember(db, "public", post, trial, (draft, None, arm, draft), "public/" + args.model + "/" + phase)
+    record(args.log, event=phase, post_id=post.post.post_id, generation=generation, outcome=draft.outcome)
+    if draft.outcome == "positive":
+        flush(db, args.log, "public")
+    return 1
+
+
 def batch(db, args):
     mode, posts, cursor = fetch(db, args)
     shadow_enabled = mode == "public" and getattr(args, "public_record_shadow", False) and not args.public_corpus
@@ -1425,6 +1452,10 @@ def batch(db, args):
                 and replace(incumbent, use_attached_media=challenger.use_attached_media)
                 == challenger
             )
+            image_query_only = (
+                incumbent.image_query != challenger.image_query
+                and replace(incumbent, image_query=challenger.image_query) == challenger
+            )
             suggestions_only = (
                 incumbent.use_request_suggestions != challenger.use_request_suggestions
                 and replace(
@@ -1438,7 +1469,7 @@ def batch(db, args):
                 and replace(incumbent, reader_query=challenger.reader_query) == challenger
             )
             for post_id, post in candidates.items():
-                eligible = (not media_only or bool(attached_images(post))) and (
+                eligible = (not (media_only or image_query_only) or bool(attached_images(post))) and (
                     not (suggestions_only or reader_query_only) or bool(reader_suggestions(post))
                 )
                 tested = db.execute(
@@ -1619,6 +1650,8 @@ def batch(db, args):
             if spare > 0:
                 cases = public_revision_trial.pending(db, args.model, trait, now)
                 spare -= run_public_revision(db, args, posts, cases, public_revision_trial.PHASE, assess_draft=assess_draft)
+        if spare > 0 and getattr(args, "image_query_cases", None) and time.time() < END:
+            spare -= recheck_image_query(db, args, posts, assess_draft)
         if shadow_enabled and spare > 0 and available == len(candidates):
             job = args.record_shadow_job
             if job is not None and job.done():
@@ -1674,6 +1707,12 @@ def run(args):
             else:
                 public_revision_trial.activate(db, args.model, trait, time.time())
                 args.public_revision_criterion = trait
+        args.image_query_cases = {}
+        for path in getattr(args, "public_image_query_replay", ()):
+            try:
+                args.image_query_cases.update(public_image_query.inputs(db, args.model, path))
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                record(args.log, event="image_query_replay_unavailable", error=type(exc).__name__)
         args.public_revision_inputs = {}
         if args.publish_when_admitted and not args.public_corpus and (path := getattr(args,"public_trait_replay",None)):
             try:
@@ -1733,6 +1772,7 @@ def run(args):
             public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             public_record_shadow=getattr(args,"public_record_shadow",False),
+            image_query_recheck_candidates=len(args.image_query_cases),
             test_qualify_score_band=getattr(args, "test_qualify_score_band", False),
             test_fresh_score_band=getattr(args, "test_fresh_score_band", False),
             test_revision_sources=getattr(args, "test_revision_sources", False),
@@ -1823,6 +1863,8 @@ if __name__ == "__main__":
                         help="Enable public evidence retries and independently rerun an X-positive challenger after unsuccessful serving research.")
     parser.add_argument("--public-revision-study", type=Path,
                         help="Compare a frozen writing criterion with standard rewrites on unsubmitted formal posts.")
+    parser.add_argument("--public-image-query-replay", type=Path, action="append", default=[],
+                        help="Recheck young dual-positive posts from a completed image query study using fresh research.")
     parser.add_argument("--public-record-shadow", action="store_true",
                         help="Compare independent verification of the same public draft with and without cited X records.")
     parser.add_argument("--public-trait-replay", type=Path,

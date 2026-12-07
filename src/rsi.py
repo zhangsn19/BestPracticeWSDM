@@ -138,6 +138,7 @@ class ResearchStrategy:
     reader_query: bool = False
     use_cited_excerpts: bool = False
     use_official_x_records: bool = False
+    image_query: bool = False
 
     @classmethod
     def decode(cls, policy):
@@ -159,6 +160,7 @@ class ResearchStrategy:
                     value.get("reader_query") is True,
                     value.get("use_cited_excerpts") is True,
                     value.get("use_official_x_records") is True,
+                    value.get("image_query") is True,
                 )
         return cls(policy)
 
@@ -176,6 +178,8 @@ class ResearchStrategy:
             del data["use_cited_excerpts"]
         if not self.use_official_x_records:
             del data["use_official_x_records"]
+        if not self.image_query:
+            del data["image_query"]
         return json.dumps(data, ensure_ascii=False)
 
 

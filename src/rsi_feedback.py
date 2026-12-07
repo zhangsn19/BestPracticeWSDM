@@ -419,6 +419,12 @@ def operational(directory, mode):
         )
         if source_records:
             feedback["reader_rated_source_records"] = source_records
+        image_queries = completed_replays(
+            directory, "image-query-*.jsonl", "image_query_replay_result",
+            ("at", "model", "parent_generation", "groups", "excluded_posts", "method", "limits"),
+        )
+        if image_queries:
+            feedback["formal_image_query_replays"] = image_queries
         pdf_replays = completed_replays(
             directory, "cited-pdf-*.jsonl", "cited_pdf_result",
             ("at", "model", "cohort", "page_selection", "control", "inputs_screened", "saved_public_drafts",
@@ -666,7 +672,7 @@ DIMENSIONS = (
 def design(
     base, tried, history, feedback, groups, previous_designs, *, compare_media=False
 ):
-    dimensions = (*DIMENSIONS, "use_attached_media") if compare_media else DIMENSIONS
+    dimensions = (*DIMENSIONS, "use_attached_media", "image_query") if compare_media else DIMENSIONS
     schema = {
         "type": "object",
         "properties": {
@@ -715,7 +721,10 @@ def design(
         + (
             "For use_attached_media, compare photo and video-poster availability with recorded input coverage. "
             "This switch supplies labeled stills to research and verification. A poster cannot establish motion or speech. "
-            "A replay on prior abstentions measures recovery there; compare fresh media-eligible posts before adoption.\n"
+            "image_query lets a preliminary query planner inspect labeled attachments for visible text or other "
+            "source identifiers; if the incumbent has no query recipe, it also activates primary-source query planning "
+            "on posts with usable images. The image-query replay has a matched text-planning arm. Compare returned URLs, "
+            "verified citations and positive prechecks separately. Look for added successes on new posts.\n"
             if compare_media
             else ""
         )
@@ -756,6 +765,7 @@ def describe_policy(encoded):
         ("use_official_x_records", "Verify against attributed and dated text from cited X posts."),
         ("use_cited_excerpts", "Read public excerpts of cited X posts during verification."),
         ("use_attached_media", "Inspect labeled attachments."),
+        ("image_query", "Read visible source clues in labeled attachments when planning evidence searches."),
         ("separate_research", "Compose from a source record."),
         (
             "open_citations",
