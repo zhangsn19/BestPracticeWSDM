@@ -694,6 +694,8 @@ def design(
         "use_cited_excerpts supplies ID-matched public text from external X statuses cited in a draft only to its verifier. "
         "use_official_x_records supplies attributed and dated X API text for cited posts to verification. "
         "Its online scope is X citations. A full publisher-passage replay can also supply external pages. "
+        "In public_record_shadow compare records against the blind repeat on the same frozen inputs; "
+        "inspect X prechecks and exact-text reader outcomes with their separate denominators. "
         "Compare the paired citation substitutions and reader-rated verification results. Check how often "
         "the identical standard verifier changed its own verdict in the repeated control. "
         "open_citations explicitly asks verification to inspect each cited URL. Tool actions and "

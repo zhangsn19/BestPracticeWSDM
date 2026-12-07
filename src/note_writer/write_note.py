@@ -331,9 +331,11 @@ scope (for example, a creator denying current plans is different from a claim ab
     return prompt + (MEDIA_GUIDANCE if images else "")
 
 
-def _verify_note(post_description: str, draft: str, images=(), page_actions=None, *, open_citations=False, excerpts=(), source_records=()) -> bool:
+def _verify_note(post_description: str, draft: str, images=(), page_actions=None, *, open_citations=False, excerpts=(), source_records=(), verification_input=None) -> bool:
     prompt = verification_prompt(post_description, draft, images, open_citations=open_citations, excerpts=excerpts)
     prompt += record_prompt(source_records)
+    if verification_input is not None:
+        verification_input.update(prompt=prompt, images=images)
     return get_grok_search_json_response(prompt, VERIFICATION_SCHEMA, images=images, page_actions=page_actions)["supported"] is True
 
 
@@ -353,6 +355,7 @@ def research_post_and_write_note(
     reader_query: bool = False,
     image_inputs: tuple[tuple[str, str], ...] | None = None,
     verification_actions: list[str] | None = None,
+    verification_input: dict | None = None,
     research_urls: list[str] | None = None,
     query_counts: dict[str, int] | None = None,
     open_citations: bool = False,
@@ -471,7 +474,8 @@ def research_post_and_write_note(
         records = (official_x_records(post_with_context.post.post_id, URL_PATTERN.findall(draft), record_counts)
                    if use_official_x_records else ())
         if not _verify_note(description, draft, images, page_actions=verification_actions,
-                            open_citations=open_citations, excerpts=excerpts, source_records=records):
+                            open_citations=open_citations, excerpts=excerpts, source_records=records,
+                            verification_input=verification_input):
             return NoteResult(**context, draft=draft, refusal="DRAFT FAILED EVIDENCE CHECK")
 
         note = ProposedMisleadingNote(

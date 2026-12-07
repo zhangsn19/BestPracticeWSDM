@@ -11,6 +11,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urldefrag
@@ -23,6 +24,7 @@ import public_corpus
 import public_draft_ranker
 import public_evidence_retry
 import public_media
+import public_record_shadow
 import public_revision_trial
 import qualification_gate
 import quality
@@ -66,6 +68,7 @@ def initialize(db):
     evidence_retry.initialize(db)
     public_evidence_retry.initialize(db)
     public_media.initialize(db)
+    public_record_shadow.initialize(db)
     public_revision_trial.initialize(db)
     revision_pilot.initialize(db)
     revision_sources.initialize(db)
@@ -240,6 +243,7 @@ def sync(db, log, mode):
             age = time.time() - receipt_time(note)
             quality.observe_receipt(db, note, mode, str(post), age, digest=digest)
             if mode == "public":
+                public_record_shadow.observe_rating(db, str(post), digest, note_id, age, rating)
                 public_evidence_retry.observe_rating(db, str(post), digest, age, rating)
                 public_revision_trial.observe_rating(db, str(post), digest, age, rating)
             db.execute(
@@ -306,6 +310,7 @@ def sync(db, log, mode):
     if mode == "public":
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
+        metrics["public_record_shadow"] = public_record_shadow.summary(db, time.time())
         metrics["observed_status_history"] = quality.public_status_history(db)
         metrics["public_media_yield"] = public_media.summarize(db, log, START, END, time.time())
         if media_replays := rsi_feedback.public_media_replays(log.parent):
@@ -456,6 +461,7 @@ def assess(
     previously_scored_hashes=(),
     trace_stage=None,
     revision_source_scope=None,
+    record_shadow_db=None,
 ):
     strategy = rsi.ResearchStrategy.decode(hint)
     if image_inputs is None:
@@ -465,6 +471,8 @@ def assess(
     query_counts = {}
     excerpt_counts = {}
     record_counts = {}
+    verification_input = ({} if mode == "public" and record_shadow_db is not None
+                          and not strategy.use_official_x_records else None)
     result = research_post_and_write_note(
         post,
         research_hint=strategy.instruction
@@ -483,6 +491,7 @@ def assess(
         claim_first=True,
         image_inputs=image_inputs,
         verification_actions=page_actions,
+        verification_input=verification_input,
         research_urls=research_urls,
         query_counts=query_counts,
         open_citations=strategy.open_citations,
@@ -525,12 +534,22 @@ def assess(
             "reported_page_action_urls": len(opened),
             "cited_urls_with_reported_page_action": len(cited & opened),
         }
+    stage = trace_stage or ("rewrite" if rejected is not None else "initial")
+    if verification_input and (result.note or result.refusal == "DRAFT FAILED EVIDENCE CHECK"):
+        try:
+            public_record_shadow.enroll(
+                record_shadow_db, post.post.post_id, text, hint, stage,
+                os.getenv("NOTE_MODEL_NAME", "grok-4.3"), verification_input, result.note is not None, score,
+            )
+        except Exception as exc:  # noqa: BLE001 -- preserve the ordinary research decision
+            record(log, event="public_record_shadow_enrollment_error", post_id=post.post.post_id,
+                   error=type(exc).__name__)
     record(
         log,
         event="draft_attempt",
         mode=mode,
         post_id=post.post.post_id,
-        stage=trace_stage or ("rewrite" if rejected is not None else "initial"),
+        stage=stage,
         attached_images=len(image_inputs),
         **({"unavailable_reference_roles": [r.relation for r in post.unavailable_references]}
            if post.unavailable_references else {}),
@@ -623,9 +642,10 @@ def process_local(post, log, trial, paired, mode, corpus):
     return initial, alternate, None, initial
 
 
-def process(post, log, trial, paired, mode):
-    incumbent = assess(post, log, trial.incumbent, mode=mode)
-    challenger = assess(post, log, trial.challenger, mode=mode) if paired else None
+def process(post, log, trial, paired, mode, *, assess_draft=None):
+    assess_draft = assess_draft or assess
+    incumbent = assess_draft(post, log, trial.incumbent, mode=mode)
+    challenger = assess_draft(post, log, trial.challenger, mode=mode) if paired else None
     options = [("incumbent", incumbent)]
     if mode == "test" and challenger:
         options.append(("challenger", challenger))
@@ -636,7 +656,7 @@ def process(post, log, trial, paired, mode):
     for arm, draft in options:
         if draft.outcome == "nonpositive":
             hint = trial.challenger if arm == "challenger" else trial.incumbent
-            revision = assess(post, log, hint, rejected=draft.note, mode=mode)
+            revision = assess_draft(post, log, hint, rejected=draft.note, mode=mode)
             if revision.outcome == "positive" or revision.outcome == "error":
                 return incumbent, challenger, arm + "_revision", revision
             break
@@ -648,11 +668,11 @@ def process(post, log, trial, paired, mode):
     )
 
 
-def assigned_process(post, log, trial, mode, arm, corpus):
+def assigned_process(post, log, trial, mode, arm, corpus, *, assess_draft=None):
     instruction = trial.incumbent if arm == "incumbent" else trial.challenger
     selected = replace(trial, incumbent=instruction)
     if corpus is None:
-        initial, _, chosen, draft = process(post, log, selected, False, mode)
+        initial, _, chosen, draft = process(post, log, selected, False, mode, assess_draft=assess_draft)
     else:
         initial, _, chosen, draft = process_local(
             post, log, selected, False, mode, corpus
@@ -1141,15 +1161,16 @@ def recovery_batch(db, args, posts, mode):
     return targets, key, trial
 
 
-def recheck_public_revision(db, args, posts):
+def recheck_public_revision(db, args, posts, *, assess_draft=None):
     cases = replay_recheck.pending_public_revisions(
         db, args.model, args.public_revision_inputs, time.time()
     )
     jobs = {pid: (*case, "guided") for pid, case in cases.items()}
-    return run_public_revision(db, args, posts, jobs, replay_recheck.PUBLIC_REVISION)
+    return run_public_revision(db, args, posts, jobs, replay_recheck.PUBLIC_REVISION, assess_draft=assess_draft)
 
 
-def run_public_revision(db, args, posts, cases, phase):
+def run_public_revision(db, args, posts, cases, phase, *, assess_draft=None):
+    assess_draft = assess_draft or assess
     by_id = {p.post.post_id: p for p in posts}
     for pid, (text, generation, trait, treatment) in cases.items():
         post = by_id.get(pid)
@@ -1169,7 +1190,7 @@ def run_public_revision(db, args, posts, cases, phase):
         policy = rsi.ResearchStrategy(
             instruction=hint, open_citations=True
         ).encode()
-        draft = assess(
+        draft = assess_draft(
             post,
             args.log,
             policy,
@@ -1220,6 +1241,8 @@ def run_public_revision(db, args, posts, cases, phase):
 
 def batch(db, args):
     mode, posts, cursor = fetch(db, args)
+    shadow_enabled = mode == "public" and getattr(args, "public_record_shadow", False) and not args.public_corpus
+    assess_draft = partial(assess, record_shadow_db=args.db) if shadow_enabled else assess
     feed_at = time.time()
     if mode == "test" and (pilot := getattr(args, "revision_pilot", None)):
         revision_pilot.freeze_inputs(db, pilot, args.model)
@@ -1439,7 +1462,7 @@ def batch(db, args):
                     # Reserve one potential submission per job. Refill unused slots next page.
                     cohorts[arm]["reserved"] += 1
                     job = pool.submit(
-                        assigned_process, post, args.log, trial, mode, arm, corpus
+                        assigned_process, post, args.log, trial, mode, arm, corpus, assess_draft=assess_draft
                     )
                     assigned_jobs[job] = arm
                 elif trial.phase == replay_recheck.PHASE:
@@ -1485,7 +1508,7 @@ def batch(db, args):
                     if mode == "public" and paired:
                         deferred_shadows.add(post_id)
                         paired = False
-                    job = pool.submit(process, post, args.log, trial, paired, mode)
+                    job = pool.submit(process, post, args.log, trial, paired, mode, assess_draft=assess_draft)
                 else:
                     job = pool.submit(
                         process_local, post, args.log, trial, paired, mode, corpus
@@ -1519,7 +1542,7 @@ def batch(db, args):
                 flush(db, args.log, mode)
                 if needs_shadow:
                     shadow_job = pool.submit(
-                        assess, post, args.log, trial.challenger, mode="public"
+                        assess_draft, post, args.log, trial.challenger, mode="public"
                     )
                     shadow_jobs[shadow_job] = (post, result, public_window)
             for job in as_completed(shadow_jobs):
@@ -1583,19 +1606,29 @@ def batch(db, args):
         spare = args.posts - len(candidates)
         if recheck_shadows or reader_query or getattr(args, "public_evidence_retry", False):
             spare -= public_evidence_retry.run(
-                db, args.model, posts, min(args.workers, spare), args.log, assess, flush, START, END,
+                db, args.model, posts, min(args.workers, spare), args.log, assess_draft, flush, START, END,
                 reader_query=reader_query, recheck_shadows=recheck_shadows,
             )
         reserved = getattr(args, "public_revision_inputs", {})
         if reserved and spare > 0 and time.time() < END:
-            spare -= recheck_public_revision(db, args, posts)
+            spare -= recheck_public_revision(db, args, posts, assess_draft=assess_draft)
         trait = getattr(args, "public_revision_criterion", None)
         if trait and time.time() < END:
             now = time.time()
             public_revision_trial.enroll(db, args.model, trait, now, reserved)
             if spare > 0:
                 cases = public_revision_trial.pending(db, args.model, trait, now)
-                run_public_revision(db, args, posts, cases, public_revision_trial.PHASE)
+                spare -= run_public_revision(db, args, posts, cases, public_revision_trial.PHASE, assess_draft=assess_draft)
+        if shadow_enabled and spare > 0 and available == len(candidates):
+            job = args.record_shadow_job
+            if job is not None and job.done():
+                try:
+                    job.result()
+                except Exception as exc:  # noqa: BLE001 -- a shadow failure is independent of publishing
+                    record(args.log, event="public_record_shadow_worker_error", error=type(exc).__name__)
+                args.record_shadow_job = None
+            if args.record_shadow_job is None and public_record_shadow.due(db):
+                args.record_shadow_job = args.record_shadow_pool.submit(public_record_shadow.run_one, args.db, args.log)
     if path := getattr(args, "skill_memory", None):
         try:
             rsi_feedback.write_skill_memory(
@@ -1621,7 +1654,9 @@ def batch(db, args):
 def run(args):
     args.log.parent.mkdir(parents=True, exist_ok=True)
     args.db.parent.mkdir(parents=True, exist_ok=True)
-    with args.db.with_suffix(".lock").open("a") as lock:
+    with args.db.with_suffix(".lock").open("a") as lock, ThreadPoolExecutor(max_workers=1) as shadow_pool:
+        args.record_shadow_pool = shadow_pool
+        args.record_shadow_job = None
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -1697,6 +1732,7 @@ def run(args):
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
             public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
+            public_record_shadow=getattr(args,"public_record_shadow",False),
             test_qualify_score_band=getattr(args, "test_qualify_score_band", False),
             test_fresh_score_band=getattr(args, "test_fresh_score_band", False),
             test_revision_sources=getattr(args, "test_revision_sources", False),
@@ -1787,6 +1823,8 @@ if __name__ == "__main__":
                         help="Enable public evidence retries and independently rerun an X-positive challenger after unsuccessful serving research.")
     parser.add_argument("--public-revision-study", type=Path,
                         help="Compare a frozen writing criterion with standard rewrites on unsubmitted formal posts.")
+    parser.add_argument("--public-record-shadow", action="store_true",
+                        help="Compare independent verification of the same public draft with and without cited X records.")
     parser.add_argument("--public-trait-replay", type=Path,
                         help="Recheck young guided positives from a completed public revision replay on the live feed.")
     parser.add_argument("--publish-when-admitted", action="store_true")

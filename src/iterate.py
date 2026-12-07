@@ -36,11 +36,15 @@ def record(path, **event):
         print(line, flush=True)
 
 
+def claim_opinion_score(post_id, text):
+    payload = json.dumps({"post_id": post_id, "note_text": text})
+    response = run_xurl(["xurl", "-X", "POST", "/2/notes/evaluate", "-d", payload])
+    return response["data"]["claim_opinion_score"]
+
+
 def evaluate(log, note):
-    payload = json.dumps({"post_id": note.post_id, "note_text": note.note_text})
     try:
-        response = run_xurl(["xurl", "-X", "POST", "/2/notes/evaluate", "-d", payload])
-        score = response["data"]["claim_opinion_score"]
+        score = claim_opinion_score(note.post_id, note.note_text)
     except Exception as exc:
         record(log, event="evaluation_error", post_id=note.post_id, reason=str(exc))
         return None
