@@ -70,14 +70,14 @@ def inspect_post(pid, drafts, images, model):
     return results
 
 
-def run(args):
-    parent, labels = parent_cases(args.parent)
-    trace = list(read_events(args.media_run))
+def rejected_cases(parent_path, media_path):
+    parent, labels = parent_cases(parent_path)
+    trace = list(read_events(media_path))
     if (
         len(trace) < 2
         or trace[0].get("event") != "reader_media_sample"
         or trace[-1].get("event") != "reader_media_result"
-        or trace[-1]["parent"] != args.parent.name
+        or trace[-1]["parent"] != parent_path.name
         or trace[-1]["snapshot"] != parent["snapshot"]
         or trace[-1]["model"] != parent["model"]
     ):
@@ -120,14 +120,24 @@ def run(args):
             }
             if rejected:
                 by_post[pid] = rejected
+    return parent, labels, by_post
+
+
+def archived_drafts(by_post, paths):
     targets = {nid: pid for pid, group in by_post.items() for nid in group.values()}
     texts = {
         r["noteId"]: r["summary"]
-        for r in tables(args.notes, {"noteId", "tweetId", "summary"})
+        for r in tables(paths, {"noteId", "tweetId", "summary"})
         if r["noteId"] in targets and r["tweetId"] == targets[r["noteId"]]
     }
     if set(texts) != set(targets):
         raise ValueError("Archived note text missing from this release")
+    return texts
+
+
+def run(args):
+    parent, labels, by_post = rejected_cases(args.parent, args.media_run)
+    texts = archived_drafts(by_post, args.notes)
     all_ids = set().union(*(g.keys() for g in labels.values()))
     media = (
         original_media(all_ids, media_lookup(all_ids, args.post_lookup))

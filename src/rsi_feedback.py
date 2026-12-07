@@ -413,6 +413,24 @@ def operational(directory, mode):
         )
         if source_access:
             feedback["reader_rated_source_availability"] = source_access
+        source_records = completed_replays(
+            directory, "source-record-*.jsonl", "source_record_result",
+            ("at", "model", "snapshot", "parent", "posts", "notes", "with_matched_donor", "source_coverage", "groups", "method", "limits"),
+        )
+        if source_records:
+            feedback["reader_rated_source_records"] = source_records
+        repeats = completed_replays(
+            directory, "source-record-repeat-*.jsonl", "source_record_repeat_result", ("at", "parent", "model", "groups", "limits"),
+        )
+        if repeats:
+            feedback["source_record_repeated_checks"] = repeats
+        x_record_holdout = completed_replays(
+            directory, "x-record-holdout-*.jsonl", "x_record_holdout_result",
+            ("at", "model", "snapshot", "groups", "x_statuses_requested", "x_statuses_returned",
+             "excluded_posts", "method", "limits"),
+        )
+        if x_record_holdout:
+            feedback["independent_x_record_checks"] = x_record_holdout
         traits = completed_replays(
             directory, "public-revision-traits-*.jsonl", "public_revision_trait_result",
             ("at", "model", "snapshot", "period_bounds_ms", "method", "limits", "endpoint",
@@ -633,6 +651,7 @@ DIMENSIONS = (
     "open_citations",
     "reader_query",
     "use_cited_excerpts",
+    "use_official_x_records",
 )
 
 
@@ -673,6 +692,8 @@ def design(
         "Use this option to test retrieval of primary records. Only the retrieved leads go to the writer "
         "unless the separate use_request_suggestions option is already enabled. "
         "use_cited_excerpts supplies ID-matched public text from external X statuses cited in a draft only to its verifier. "
+        "use_official_x_records supplies attributed and dated X API text for cited posts to verification. "
+        "Its online scope is X citations. A full publisher-passage replay can also supply external pages. "
         "Compare the paired citation substitutions and reader-rated verification results. Check how often "
         "the identical standard verifier changed its own verdict in the repeated control. "
         "open_citations explicitly asks verification to inspect each cited URL. Tool actions and "
@@ -722,6 +743,7 @@ def describe_policy(encoded):
     for key, label in (
         ("use_request_suggestions", "Use reader search leads."),
         ("reader_query", "Use reader clues when planning searches for primary records."),
+        ("use_official_x_records", "Verify against attributed and dated text from cited X posts."),
         ("use_cited_excerpts", "Read public excerpts of cited X posts during verification."),
         ("use_attached_media", "Inspect labeled attachments."),
         ("separate_research", "Compose from a source record."),

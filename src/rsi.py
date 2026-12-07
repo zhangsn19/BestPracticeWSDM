@@ -137,6 +137,7 @@ class ResearchStrategy:
     open_citations: bool = False
     reader_query: bool = False
     use_cited_excerpts: bool = False
+    use_official_x_records: bool = False
 
     @classmethod
     def decode(cls, policy):
@@ -157,6 +158,7 @@ class ResearchStrategy:
                     value.get("open_citations") is True,
                     value.get("reader_query") is True,
                     value.get("use_cited_excerpts") is True,
+                    value.get("use_official_x_records") is True,
                 )
         return cls(policy)
 
@@ -172,6 +174,8 @@ class ResearchStrategy:
             del data["reader_query"]
         if not self.use_cited_excerpts:
             del data["use_cited_excerpts"]
+        if not self.use_official_x_records:
+            del data["use_official_x_records"]
         return json.dumps(data, ensure_ascii=False)
 
 

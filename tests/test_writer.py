@@ -111,6 +111,32 @@ class WriterSmokeTest(TestCase):
         self.assertTrue(all("Official reading room schedule." not in prompt for prompt in prompts[:-1]))
         self.assertIn("Official reading room schedule.", prompts[-1])
 
+    @patch("note_writer.source_records.run_xurl")
+    def test_official_source_record_only_reaches_enabled_independent_verifier(self, run):
+        from rsi import ResearchStrategy
+        from rsi_feedback import design
+
+        base = ResearchStrategy("Check sources.")
+        self.assertNotIn("use_official_x_records", base.encode())
+        with patch("rsi_feedback.get_grok_search_json_response", return_value={
+            "dimension": "use_official_x_records", "change": "on", "hypothesis": "Verify attribution."
+        }):
+            encoded, _, _ = design(base, {base}, [], {}, {}, [])
+        self.assertEqual(ResearchStrategy.decode(encoded), ResearchStrategy("Check sources.", use_official_x_records=True))
+        draft = dict(self.draft, note_text="The reading room opens on Tuesday. https://x.com/library/status/123")
+        run.return_value = {"data": [{"id": "123", "text": "The doors open next Tuesday.", "created_at": "2026-12-05"}]}
+        self.search.side_effect = [draft, {"supported": True}, draft, {"supported": False}]
+        self.assertIsNotNone(research_post_and_write_note(self.post).note)
+        run.assert_not_called()
+        counts = {}
+        result = research_post_and_write_note(self.post, use_official_x_records=True, record_counts=counts)
+        self.assertEqual(result.refusal, "DRAFT FAILED EVIDENCE CHECK")
+        self.assertEqual(counts, {"requested": 1, "eligible": 1, "returned": 1, "lookup_failed": False})
+        run.assert_called_once()
+        prompts = [c.args[0] for c in self.search.call_args_list]
+        self.assertIn("The doors open next Tuesday.", prompts[-1])
+        self.assertTrue(all("The doors open next Tuesday." not in p for p in prompts[:-1]))
+
     def test_unsupported_note_is_skipped(self):
         self.search.side_effect = [self.draft, {"supported": False}]
         self.assertEqual(

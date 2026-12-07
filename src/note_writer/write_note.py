@@ -12,6 +12,7 @@ from data_models import (
 )
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.reader_sources import excerpt_prompt, verification_excerpts
+from note_writer.source_records import official_x_records, record_prompt
 
 NO_NOTE_NEEDED = "NO NOTE NEEDED"
 NOT_ENOUGH_EVIDENCE = "NOT ENOUGH EVIDENCE"
@@ -330,8 +331,9 @@ scope (for example, a creator denying current plans is different from a claim ab
     return prompt + (MEDIA_GUIDANCE if images else "")
 
 
-def _verify_note(post_description: str, draft: str, images=(), page_actions=None, *, open_citations=False, excerpts=()) -> bool:
+def _verify_note(post_description: str, draft: str, images=(), page_actions=None, *, open_citations=False, excerpts=(), source_records=()) -> bool:
     prompt = verification_prompt(post_description, draft, images, open_citations=open_citations, excerpts=excerpts)
+    prompt += record_prompt(source_records)
     return get_grok_search_json_response(prompt, VERIFICATION_SCHEMA, images=images, page_actions=page_actions)["supported"] is True
 
 
@@ -356,6 +358,8 @@ def research_post_and_write_note(
     open_citations: bool = False,
     use_cited_excerpts: bool = False,
     excerpt_counts: dict | None = None,
+    use_official_x_records: bool = False,
+    record_counts: dict | None = None,
     research_model: str | None = None,
 ) -> NoteResult:
     description = _get_post_with_context_description_for_prompt(post_with_context)
@@ -464,8 +468,10 @@ def research_post_and_write_note(
             return NoteResult(**context, draft=draft, refusal="DRAFT FAILED FORMAT CHECK")
         excerpts = (verification_excerpts(post_with_context.post.post_id, URL_PATTERN.findall(draft), excerpt_counts)
                     if use_cited_excerpts else ())
+        records = (official_x_records(post_with_context.post.post_id, URL_PATTERN.findall(draft), record_counts)
+                   if use_official_x_records else ())
         if not _verify_note(description, draft, images, page_actions=verification_actions,
-                            open_citations=open_citations, excerpts=excerpts):
+                            open_citations=open_citations, excerpts=excerpts, source_records=records):
             return NoteResult(**context, draft=draft, refusal="DRAFT FAILED EVIDENCE CHECK")
 
         note = ProposedMisleadingNote(
