@@ -370,6 +370,19 @@ def operational(directory, mode):
         except (ValueError, TypeError, KeyError):
             pass
     if mode == "public":
+        traits = completed_replays(
+            directory, "public-revision-traits-*.jsonl", "public_revision_trait_result",
+            ("at", "model", "snapshot", "period_bounds_ms", "method", "limits", "endpoint",
+             "selection", "qualification_replays", "frozen_criterion", "revision_instruction", "discovery", "holdout"),
+        )
+        if traits:
+            feedback["human_rated_revision_traits"] = traits
+        trait_revisions = completed_replays(
+            directory, "formal-trait-revision-*.jsonl", "formal_trait_revision_result",
+            ("at", "model", "population", "endpoint", "frozen_criterion", "trait_study", "groups"),
+        )
+        if trait_revisions:
+            feedback["formal_trait_revision_comparisons"] = trait_revisions
         self_links = completed_replays(
             directory, "formal-self-link-*.jsonl", "self_link_result",
             ("at", "model", "parent_generation", "population", "endpoint", "groups"),

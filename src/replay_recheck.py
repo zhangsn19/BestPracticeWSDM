@@ -3,14 +3,123 @@
 import math
 import re
 import time
+from collections import Counter
 from hashlib import sha256
 
 import research_trait
 import rsi
-from quality import rate
+from quality import rate, rating_label
 from retry_yield import read_events
 
 PHASE = "replay_positive_recheck"
+PUBLIC_REVISION = "public_revision_recheck"
+
+
+def public_revision_inputs(db, model, path):
+    """Restore the rejected original alone; the earlier positive rewrite stays hidden."""
+    from replay_public_revisions import frozen_public_trait
+
+    rows = list(read_events(path))
+    if (
+        not rows
+        or rows[0].get("event") != "formal_trait_revision_start"
+        or rows[-1].get("event") != "formal_trait_revision_result"
+        or any(r.get("model") != model for r in (rows[0], rows[-1]))
+    ):
+        raise ValueError(
+            "Expected a completed formal trait revision replay for the serving model"
+        )
+    first, result = rows[0], rows[-1]
+    study = result["trait_study"]
+    if not study or path.with_name(study).parent != path.parent:
+        raise ValueError("Expected a sibling public trait study")
+    trait = frozen_public_trait(path.with_name(study), model)
+    if trait != result["frozen_criterion"]:
+        raise ValueError("Revision criterion differs from the preceding public study")
+    group = first["selected_posts"]["under_8h"]
+    pairs = {
+        r["post_id"]: r["arms"]["guided"]
+        for r in rows
+        if r.get("event") == "formal_trait_revision_pair"
+    }
+    if (
+        len(group) != result["groups"]["under_8h"]["selected"]
+        or not set(group) <= pairs.keys()
+    ):
+        raise ValueError("Incomplete young-post revision cohort")
+    candidates = {}
+    for pid in group:
+        arm = pairs[pid]
+        score = arm["score"]
+        if (
+            arm["outcome"] != "positive"
+            or type(score) not in (int, float)
+            or not math.isfinite(score)
+            or score <= 0
+        ):
+            continue
+        digest = first["selected_digests"][pid]
+        original = db.execute(
+            """SELECT draft,generation FROM learning_examples
+            WHERE model=? AND mode='public' AND post=? AND digest=? AND positive=0 AND score<=0""",
+            (model, pid, digest),
+        ).fetchone()
+        if original and sha256(original[0].encode()).hexdigest() == digest:
+            candidates[pid] = (original[0], original[1], trait)
+    return candidates
+
+
+def pending_public_revisions(db, model, candidates, now):
+    if not candidates:
+        return {}
+    ids = tuple(candidates)
+    marks = ",".join("?" for _ in ids)
+    key = "public/" + model
+    eligible = db.execute(
+        f"""SELECT i.post FROM public_feed_impressions i
+        JOIN work w ON w.post=i.post AND w.mode=? AND w.retry_at IS NULL
+        WHERE i.post IN ({marks}) AND i.created>? AND i.created<=?
+          AND EXISTS(SELECT 1 FROM public_attempts a WHERE a.post=i.post)
+          AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.post=i.post AND s.mode='public')
+          AND NOT EXISTS(SELECT 1 FROM quality_assignments a WHERE a.post=i.post AND a.mode='public')
+          AND NOT EXISTS(SELECT 1 FROM public_evidence_retry c WHERE c.post=i.post AND (c.outcome IS NULL OR c.outcome='error'))
+          AND NOT EXISTS(SELECT 1 FROM public_shadow_rechecks c WHERE c.post=i.post AND (c.outcome IS NULL OR c.outcome='error'))
+          AND NOT EXISTS(SELECT 1 FROM work r WHERE r.post=i.post AND r.mode=? AND (r.retry_at IS NULL OR r.retry_at>?))
+          ORDER BY i.created,i.post""",
+        (key, *ids, now - 8 * 3600, now, key + "/" + PUBLIC_REVISION, now),
+    )
+    return {pid: candidates[pid] for (pid,) in eligible}
+
+
+def public_revision_results(db):
+    suffix = "/" + PUBLIC_REVISION
+    attempts = db.execute(
+        "SELECT count(DISTINCT post) FROM work WHERE mode LIKE 'public/%' AND substr(mode,-?)=?",
+        (len(suffix), suffix),
+    ).fetchone()[0]
+    prefix = PUBLIC_REVISION + "/"
+    rows = db.execute(
+        """SELECT stage,note_id,rating,draft_digest,receipt_digest FROM submissions
+        WHERE mode='public' AND substr(arm,1,?)=?""",
+        (len(prefix), prefix),
+    ).fetchall()
+    confirmed = [
+        (nid, rating, local, official)
+        for stage, nid, rating, local, official in rows
+        if stage == "confirmed" and nid
+    ]
+    statuses = Counter(
+        rating_label(r) or "unknown"
+        for _, r, local, official in confirmed
+        if local and local == official
+    )
+    return {
+        "attempted_posts": attempts,
+        "submission_stages": dict(Counter(row[0] for row in rows)),
+        "confirmed_notes": len(confirmed),
+        "exact_text_current_status": dict(statuses),
+        "without_exact_receipt_text": len(confirmed) - sum(statuses.values()),
+    }
 
 
 def initialize(db):

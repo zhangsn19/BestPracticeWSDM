@@ -16,6 +16,7 @@ import dotenv
 from cnapi.get_api_eligible_posts import get_public_page
 from data_models import ProposedMisleadingNote
 from iterate import record
+from replay_feedback_revisions import TRAITS
 from replay_rewrites import compare_arms
 from retry_yield import read_events
 from rsi import tally
@@ -50,29 +51,80 @@ def select(db, model, page, now, limit, excluded):
     }
 
 
-def summarize(pairs):
+def summarize(pairs, arms=("original", "expand")):
     return {
         "selected": len(pairs),
-        **tally([(p["original"]["outcome"], p["expand"]["outcome"]) for p in pairs]),
+        **tally([(p[arms[0]]["outcome"], p[arms[1]]["outcome"]) for p in pairs]),
         "arms": {
             arm: {
                 "drafted": sum(p[arm]["drafted"] for p in pairs),
+                "verified_and_scored": sum(p[arm]["score"] is not None for p in pairs),
                 "verified_with_new_url": sum(
                     p[arm]["verified_with_new_url"] for p in pairs
                 ),
                 "outcomes": dict(Counter(p[arm]["outcome"] for p in pairs)),
             }
-            for arm in ("original", "expand")
+            for arm in arms
         },
     }
 
 
-def run(db, model, log, limit, workers, exclude):
+def frozen_public_trait(path, model):
+    events = list(read_events(path))
+    if not events or events[-1].get("event") != "public_revision_trait_result":
+        raise ValueError("Expected a completed public revision trait study")
+    result = events[-1]
+    trait = result.get("frozen_criterion")
+    freezes = [
+        i for i, e in enumerate(events) if e.get("event") == "public_trait_frozen"
+    ]
+    holdouts = [
+        i
+        for i, e in enumerate(events)
+        if e.get("event") == "public_trait_sample" and e.get("period") == "holdout"
+    ]
+    if (
+        trait not in TRAITS
+        or result.get("model") != model
+        or result.get("revision_instruction") != TRAITS[trait]
+        or len(freezes) != 1
+        or len(holdouts) != 1
+        or freezes[0] >= holdouts[0]
+        or events[freezes[0]].get("criterion") != trait
+    ):
+        raise ValueError(
+            "Expected a frozen criterion evaluated on later public posts for this model"
+        )
+    selected = events[holdouts[0]].get("posts", [])
+    judgments = [
+        e.get("post_id")
+        for e in events[holdouts[0] + 1 :]
+        if e.get("event") == "public_trait_judgment" and e.get("period") == "holdout"
+    ]
+    if (
+        not selected
+        or len(set(selected)) != len(selected)
+        or sorted(selected) != sorted(judgments)
+        or len(selected)
+        != result.get("holdout", {}).get("all", {}).get("selected_posts")
+    ):
+        raise ValueError("Incomplete held-out public comparison")
+    return trait
+
+
+def run(db, model, log, limit, workers, exclude, *, trait_study=None):
     os.environ["NOTE_MODEL_NAME"] = model
+    trait = frozen_public_trait(trait_study, model) if trait_study is not None else None
+    options = (
+        {"standard": {}, "guided": {"revision_hint": TRAITS[trait]}}
+        if trait
+        else {arm: {"revision_source_scope": arm} for arm in ("original", "expand")}
+    )
+    experiment = "formal_trait_revision" if trait else "formal_revision"
     excluded = set()
     for path in exclude:
         start = next(
-            (e for e in read_events(path) if e.get("event") == "formal_revision_start"),
+            (e for e in read_events(path) if e.get("event") == experiment + "_start"),
             None,
         )
         if start is None:
@@ -85,7 +137,7 @@ def run(db, model, log, limit, workers, exclude):
     log.touch(mode=0o600, exist_ok=False)
     record(
         log,
-        event="formal_revision_start",
+        event=experiment + "_start",
         model=model,
         selected_posts={
             group: [item.post.post_id for item, *_ in rows]
@@ -108,17 +160,15 @@ def run(db, model, log, limit, workers, exclude):
             original,
             score,
             log,
-            {arm: {"revision_source_scope": arm} for arm in ("original", "expand")},
+            options,
             seed="formal-revision-scope/",
         )
-        record(
-            log, event="formal_revision_pair", post_id=post.post.post_id, arms=results
-        )
+        record(log, event=experiment + "_pair", post_id=post.post.post_id, arms=results)
         return results
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         report = {
-            group: summarize(list(pool.map(compare, items)))
+            group: summarize(list(pool.map(compare, items)), tuple(options))
             for group, items in groups.items()
         }
     result = {
@@ -128,7 +178,13 @@ def run(db, model, log, limit, workers, exclude):
         "population": "Unsubmitted posts on the current formal feed with a stored verified, nonpositive X-scored draft. Group by post age at selection. Older posts may have additional evidence available now.",
         "endpoint": "Independent verification and positive X precheck. Both arms recheck the original claim with search. Only expand may add a different supporting URL. No replay drafts are submitted.",
     }
-    record(log, event="formal_revision_result", **result)
+    if trait:
+        result.update(
+            frozen_criterion=trait,
+            trait_study=trait_study.name,
+            endpoint="Independent verification and positive X precheck on a revised draft. Both arms can cite only original URLs. Only the guided arm gets the frozen writing criterion. Replay drafts are not submitted.",
+        )
+    record(log, event=experiment + "_result", **result)
     return result
 
 
@@ -148,6 +204,11 @@ if __name__ == "__main__":
         "--workers", type=int, choices=range(1, 9), default=3, metavar="1..8"
     )
     parser.add_argument("--exclude", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--trait-study",
+        type=Path,
+        help="Compare standard revisions with a historically evaluated writing criterion.",
+    )
     args = parser.parse_args()
     dotenv.load_dotenv()
     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
@@ -160,6 +221,7 @@ if __name__ == "__main__":
                     args.posts_per_age_group,
                     args.workers,
                     args.exclude,
+                    trait_study=args.trait_study,
                 )
             )
         )

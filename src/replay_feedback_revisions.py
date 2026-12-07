@@ -48,6 +48,11 @@ def preference(rows):
 
 def compare_training(post, positive, negative, seed):
     good = "B" if sha256((seed + post.post.post_id).encode()).digest()[0] % 2 else "A"
+    a, b = (positive, negative) if good == "A" else (negative, positive)
+    return compare_traits(_get_post_with_context_description_for_prompt(post), a, b), good
+
+
+def compare_traits(post_description, a, b, *, model=None):
     options = {"type": "string", "enum": ["A", "B", "tie"]}
     schema = {
         "type": "object",
@@ -56,9 +61,9 @@ def compare_training(post, positive, negative, seed):
         "additionalProperties": False,
     }
     payload = {
-        "post": _get_post_with_context_description_for_prompt(post),
-        "A": positive if good == "A" else negative,
-        "B": positive if good == "B" else negative,
+        "post": post_description,
+        "A": a,
+        "B": b,
         "criteria": TRAITS,
     }
     answers = get_grok_search_json_response(
@@ -68,12 +73,13 @@ def compare_training(post, positive, negative, seed):
         + json.dumps(payload, ensure_ascii=False),
         schema,
         search=False,
+        model_override=model,
     )
     if set(answers) != set(TRAITS) or any(
         choice not in options["enum"] for choice in answers.values()
     ):
         raise ValueError("Incomplete draft comparison")
-    return answers, good
+    return answers
 
 
 def contrast_sources(db, model, legacy):

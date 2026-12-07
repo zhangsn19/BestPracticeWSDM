@@ -55,6 +55,70 @@ class CompetitionTests(TestCase):
             "correction": CORRECTION,
         }
 
+    @patch("compete.submit_note", return_value={"data": {"id": "12345"}})
+    @patch("compete.assess")
+    def test_public_revision_rechecks_only_free_visible_young_posts_once(
+        self, assess, submit
+    ):
+        at = compete.START - 10000
+        self.post.post.created_at = datetime.fromtimestamp(at, UTC)
+        key = "public/" + self.args.model
+        self.args.public_revision_inputs = {
+            "55": ("older rejected wording", 1, "preserved_scope")
+        }
+        self.db.execute(
+            "INSERT INTO public_feed_impressions VALUES('55',?,?,1)", (at, at)
+        )
+        self.db.execute("INSERT INTO public_attempts VALUES(0,'55',1)")
+        self.db.execute("INSERT INTO work VALUES(?,'55',NULL)", (key,))
+        self.db.execute(
+            "INSERT INTO quality_assignments VALUES(1,'public','55','incumbent','skipped',?,1)",
+            (at,),
+        )
+        with patch("compete.time.time", return_value=at + 1):
+            compete.recheck_public_revision(self.db, self.args, [self.post])
+            self.db.execute("DELETE FROM quality_assignments")
+            compete.recheck_public_revision(self.db, self.args, [])
+            assess.assert_not_called()
+            note = compete.ProposedMisleadingNote(
+                post_id="55",
+                note_text=CORRECTION + " " + URL,
+                misleading_tags=["factual_error"],
+            )
+            assess.return_value = compete.Draft("positive", note, 0.1, True)
+            compete.recheck_public_revision(self.db, self.args, [self.post])
+            compete.recheck_public_revision(self.db, self.args, [self.post])
+            self.assertEqual(assess.call_count, 1)
+            self.assertTrue(assess.call_args.kwargs["require_changed_text"])
+            self.assertEqual(
+                assess.call_args.kwargs["rejected"].note_text, "older rejected wording"
+            )
+            submit.assert_called_once_with(note, test_mode=False)
+            row = self.db.execute(
+                "SELECT stage,arm,note_id FROM submissions WHERE mode='public'"
+            ).fetchone()
+            self.assertEqual(
+                tuple(row),
+                ("confirmed", "public_revision_recheck/preserved_scope", "12345"),
+            )
+            before = compete.replay_recheck.public_revision_results(self.db)
+            self.assertEqual(
+                (before["attempted_posts"], before["without_exact_receipt_text"]),
+                (1, 1),
+            )
+            self.db.execute(
+                "UPDATE submissions SET receipt_digest=draft_digest,rating='CRH'"
+            )
+            after = compete.replay_recheck.public_revision_results(self.db)
+            self.assertEqual(after["exact_text_current_status"], {"CRH": 1})
+            self.db.execute("DELETE FROM submissions")
+            compete.recheck_public_revision(self.db, self.args, [self.post])
+            self.assertEqual(assess.call_count, 1)
+            self.db.execute("DELETE FROM work WHERE mode<>?", (key,))
+        with patch("compete.time.time", return_value=at + 8 * 3600):
+            compete.recheck_public_revision(self.db, self.args, [self.post])
+        self.assertEqual(assess.call_count, 1)
+
     @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_eligible_page")
     @patch("compete.process")
