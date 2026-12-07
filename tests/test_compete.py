@@ -98,6 +98,13 @@ class CompetitionTests(TestCase):
                 "positive" if i < 20 else "nonpositive",
             )
         self.assertEqual(rsi.advance(self.db, trial)["decision"], "quality")
+        receipts = []
+        grades = {
+            "evaluation_outcome": [
+                {"evaluator_type": kind, "evaluator_score_bucket": "High"}
+                for kind in quality.REQUIRED
+            ]
+        }
         for arm in ("incumbent", "challenger"):
             for i in range(quality.TARGET):
                 post = arm + str(i)
@@ -105,21 +112,31 @@ class CompetitionTests(TestCase):
                     "INSERT INTO quality_assignments VALUES(?,?,?,?,?,?,?)",
                     (trial.generation, "test", post, arm, "positive", time.time(), 1),
                 )
+                note_id = str(1000 + len(receipts))
                 self.db.execute(
-                    "INSERT INTO submissions(mode,post,generation,stage) VALUES('test',?,?,'confirmed')",
-                    (post, trial.generation),
+                    "INSERT INTO submissions(mode,post,generation,arm,stage,note_id,draft_digest) VALUES('test',?,?,?,'confirmed',?,?)",
+                    (
+                        post,
+                        trial.generation,
+                        arm,
+                        note_id,
+                        compete.sha256(post.encode()).hexdigest(),
+                    ),
                 )
-                if arm == "challenger" and i == 0:
-                    continue
-                self.db.execute(
-                    "INSERT INTO official_quality VALUES('test',?,1,NULL,0)", (post,)
+                receipts.append(
+                    {
+                        "id": note_id,
+                        "info": {"post_id": post, "text": post},
+                        "test_result": grades,
+                    }
                 )
+        with patch("compete.get_notes_written", return_value=receipts[:-1]):
+            compete.sync(self.db, self.log, "test")
         compete.advance_quality(self.db, "fixture", "test", self.log)
         self.assertEqual(rsi.policy(self.db, "fixture").phase, "quality")
         self.db.execute("UPDATE quality_assignments SET at=?", (time.time(),))
-        self.db.execute(
-            "INSERT INTO official_quality VALUES('test','challenger0',1,NULL,0)"
-        )
+        with patch("compete.get_notes_written", return_value=receipts):
+            compete.sync(self.db, self.log, "test")
         compete.advance_quality(self.db, "fixture", "test", self.log)
         child = rsi.policy(
             self.db, "fixture", propose=lambda *args: "New research guidance"
@@ -376,13 +393,20 @@ class CompetitionTests(TestCase):
                 (generation, post, arm, now - 73 * 3600),
             )
             self.db.execute(
-                "INSERT INTO submissions(generation,mode,post,arm,stage,note_id,at) VALUES(?,'public',?,?,'confirmed',?,?)",
-                (generation, post, arm, note_id, now - 73 * 3600),
+                "INSERT INTO submissions(generation,mode,post,arm,stage,note_id,at,draft_digest) VALUES(?,'public',?,?,'confirmed',?,?,?)",
+                (
+                    generation,
+                    post,
+                    arm,
+                    note_id,
+                    now - 73 * 3600,
+                    compete.sha256(post.encode()).hexdigest(),
+                ),
             )
             receipts.append(
                 {
                     "id": note_id,
-                    "info": {"post_id": post},
+                    "info": {"post_id": post, "text": post},
                     "status": "CRNH" if i == quality.TARGET else "NMR",
                 }
             )
@@ -406,6 +430,123 @@ class CompetitionTests(TestCase):
         self.assertEqual(result["incumbent"]["ratings_at_72h"], {"NMR": 8})
         self.assertEqual(result["challenger"]["ratings_at_72h"], {"NMR": 7, "CRNH": 1})
         self.assertEqual(result["challenger"]["successful"], 0)
+
+    @patch("compete.get_notes_written")
+    def test_trial_grades_require_same_receipt_text_id_arm_and_age(self, notes):
+        now = time.time()
+        trial = rsi.policy(self.db, "fixture", mode="public")
+        digest = compete.sha256(b"submitted wording").hexdigest()
+        note_id = str((int((now - 73 * 3600) * 1000) - 1288834974657) << 22)
+        self.db.execute(
+            "INSERT INTO quality_assignments(generation,mode,post,arm) VALUES(?,'public','p','challenger')",
+            (trial.generation,),
+        )
+        self.db.execute(
+            """INSERT INTO submissions(generation,mode,post,arm,stage,at,draft_digest)
+                           VALUES(?,'public','p','challenger_revision','sending',?,?)""",
+            (trial.generation, now, digest),
+        )
+
+        def sync(text, label, nid=note_id, at=now):
+            notes.return_value = [
+                {"id": nid, "status": label, "info": {"post_id": "p", "text": text}}
+            ]
+            with patch("compete.time.time", return_value=at):
+                return compete.sync(self.db, self.log, "public")[
+                    "receipt_text_attribution"
+                ]
+
+        def grade():
+            return quality.summary(self.db, trial.generation, "public")["challenger"]
+
+        self.assertEqual(
+            sync("other wording", "CRH", str(int(note_id) + 1))[
+                "unlinked_unconfirmed_receipts"
+            ],
+            1,
+        )
+        self.assertEqual(
+            tuple(self.db.execute("SELECT stage,note_id FROM submissions").fetchone()),
+            ("sending", None),
+        )
+        # Confirm the local write at its original age. This exact text alone supplies no mature grade.
+        sync("submitted wording", "NMR", at=now - 4 * 3600)
+        for wrong_text in (None, "other wording"):
+            sync(wrong_text, "CRH")
+        sync("submitted wording", "CRH", str(int(note_id) + 2))
+        self.assertEqual((grade()["submitted"], grade()["pending_or_unknown"]), (1, 1))
+        sync("submitted wording", "CRH", at=now + 12 * 3600)
+        self.assertEqual(grade()["resolved"], 0)
+        sync("submitted wording", "CRNH")
+        sync("submitted wording", "CRH")
+        self.assertEqual(grade()["ratings_at_72h"], {"CRNH": 1})
+        self.assertEqual(grade()["successful"],0)
+        self.db.execute("UPDATE submissions SET arm='incumbent'")
+        self.assertEqual((grade()["assigned"],grade()["reserved"]),(1,0))
+
+    def test_recover_legacy_assigned_draft_only_from_its_unique_verified_decision_and_note_id(
+        self,
+    ):
+        trial = rsi.policy(self.db, "fixture")
+        generation = trial.generation
+        for post in ("ok", "ambiguous", "wrong_id", "other_policy", "wrong_stage"):
+            self.db.execute(
+                "INSERT INTO quality_assignments(generation,mode,post,arm) VALUES(?,'test',?,'challenger')",
+                (generation, post),
+            )
+            self.db.execute(
+                """INSERT INTO submissions(mode,post,generation,arm,stage,note_id,policy_id,receipt_digest)
+                               VALUES('test',?,?,'challenger_revision','confirmed','42','policy','receipt')""",
+                (post, generation),
+            )
+        events = [
+            {
+                "event": "batch",
+                "generation": generation,
+                "phase": "quality",
+                "mode": "test",
+            }
+        ]
+        for post in ("ok", "ambiguous", "wrong_id", "other_policy", "wrong_stage"):
+            base = {"mode": "test", "post_id": post}
+            draft = dict(
+                base,
+                event="draft_attempt",
+                stage="initial" if post == "wrong_stage" else "rewrite",
+                policy_id="other" if post == "other_policy" else "policy",
+                outcome="positive",
+                verified=True,
+                draft_hash="local",
+            )
+            events.append(draft)
+            if post == "ambiguous":
+                events.append(dict(draft, draft_hash="receipt"))
+            events.extend(
+                [
+                    dict(
+                        base,
+                        event="decision",
+                        outcome="positive",
+                        generation=generation,
+                    ),
+                    dict(
+                        base,
+                        event="submitted",
+                        generation=generation,
+                        arm="challenger_revision",
+                        note_id="43" if post == "wrong_id" else "42",
+                    ),
+                ]
+            )
+        self.assertEqual(quality.restore_trial_digests(self.db, events), 1)
+        self.assertEqual(quality.restore_trial_digests(self.db, events), 0)
+        restored = self.db.execute(
+            "SELECT post,draft_digest FROM submissions WHERE draft_digest IS NOT NULL"
+        ).fetchall()
+        self.assertEqual([tuple(r) for r in restored], [("ok", "local")])
+        self.assertEqual(
+            quality.summary(self.db, generation, "test")["challenger"]["resolved"], 0
+        )
 
     def test_research_trial_resumes_and_preserves_prior_policy(self):
         media_id = '{"instruction": "", "use_request_suggestions": false, "use_attached_media": true}'

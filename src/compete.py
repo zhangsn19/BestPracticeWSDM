@@ -49,6 +49,7 @@ from note_writer.write_note import (
     research_post_and_write_note,
 )
 from replay_feedback_revisions import TRAITS
+from retry_yield import read_events
 
 START = datetime(2026, 12, 12, tzinfo=UTC).timestamp()
 END = datetime(2027, 2, 6, tzinfo=UTC).timestamp()
@@ -191,7 +192,13 @@ def sync(db, log, mode):
     notes = get_notes_written(test_mode=mode == "test")
     buckets = Counter()
     conflicting_ids = 0
+    unmatched_unconfirmed = 0
     with db:
+        if mode == "test" and log.is_file() and not setting(db, "test_trial_digests_checked", False):
+            recovered = quality.restore_trial_digests(db, read_events(log))
+            db.execute("INSERT OR REPLACE INTO state VALUES('test_trial_digests_checked','true')")
+            if recovered:
+                record(log, event="test_trial_digests_restored", recovered=recovered)
         for note in notes:
             info = note.get("info") or {}
             post = info.get("post_id") or note.get("post_id")
@@ -199,7 +206,8 @@ def sync(db, log, mode):
                 continue
             note_id = str(note["id"])
             prior = db.execute(
-                "SELECT note_id FROM submissions WHERE mode=? AND post=?", (mode, str(post))
+                "SELECT note_id,draft_digest,stage FROM submissions WHERE mode=? AND post=?",
+                (mode, str(post)),
             ).fetchone()
             if prior and prior[0] and prior[0] != note_id:
                 # One locally tracked submission per post. Keep its grade bound to that Note ID.
@@ -207,9 +215,26 @@ def sync(db, log, mode):
                 continue
             receipt_text = info.get("text")
             digest = sha256(receipt_text.encode()).hexdigest() if receipt_text else None
+            if (
+                prior
+                and not prior["note_id"]
+                and prior["stage"] == "sending"
+                and prior["draft_digest"]
+                and prior["draft_digest"] != digest
+                and (
+                    digest
+                    or db.execute(
+                        "SELECT 1 FROM quality_assignments WHERE mode=? AND post=? LIMIT 1",
+                        (mode, str(post)),
+                    ).fetchone()
+                )
+            ):
+                # Keep an ambiguous POST pending until its own draft can be identified.
+                unmatched_unconfirmed += 1
+                continue
             rating = quality.receipt_status(note)
             age = time.time() - receipt_time(note)
-            quality.observe_receipt(db, note, mode, str(post), age)
+            quality.observe_receipt(db, note, mode, str(post), age, digest=digest)
             if mode == "public":
                 public_evidence_retry.observe_rating(db, str(post), digest, age, rating)
             db.execute(
@@ -235,6 +260,7 @@ def sync(db, log, mode):
             "confirmed": confirmed,
             "with_receipt_text": with_text,
             "conflicting_note_ids_in_response": conflicting_ids,
+            "unlinked_unconfirmed_receipts": unmatched_unconfirmed,
         },
         "last50": {f"{k}/{v}": count for (k, v), count in buckets.items()},
     }
@@ -359,7 +385,16 @@ def sync(db, log, mode):
 
 
 def reconcile_last_test_receipts(db, log):
-    if setting(db, "test_closeout_complete", False) or time.time() < setting(db, "next_test_closeout", 0):
+    if time.time() < setting(db, "next_test_closeout", 0):
+        return
+    # An upgraded, already-qualified writer can still recover exact test grades.
+    if setting(db, "test_closeout_complete", False) and (
+        setting(db, "test_trial_receipts_checked", False) or not db.execute(
+            """SELECT 1 FROM quality_assignments a JOIN submissions s USING(generation,mode,post)
+               WHERE a.mode='test' AND s.stage='confirmed' AND s.note_id IS NOT NULL
+               AND s.arm IN (a.arm,a.arm||'_revision') LIMIT 1"""
+        ).fetchone()
+    ):
         return
     if not db.execute("SELECT 1 FROM submissions WHERE mode='test' AND stage IN ('sending','confirmed') LIMIT 1").fetchone():
         save(db, "test_closeout_complete", True)
@@ -380,6 +415,8 @@ def reconcile_last_test_receipts(db, log):
         and metrics["submitted"] >= confirmed > 0
     )
     save(db, "test_closeout_complete", complete)
+    if complete:
+        save(db, "test_trial_receipts_checked", True)
     if not complete:
         save(db, "next_test_closeout", time.time() + 900)
     record(log, event="test_closeout", complete=complete, unresolved=unsettled,

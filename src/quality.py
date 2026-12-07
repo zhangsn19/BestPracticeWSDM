@@ -1,6 +1,6 @@
 """Estimate per-submission quality from official joint outcomes and age-matched ratings."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import UTC, datetime
 from hashlib import sha256
 from math import comb, sqrt
@@ -122,6 +122,11 @@ def initialize(db):
             mode TEXT, post TEXT, value INTEGER, rating TEXT, observed_age REAL,
             PRIMARY KEY(mode,post)
         );
+        CREATE TABLE IF NOT EXISTS quality_trial_receipts (
+            generation INTEGER NOT NULL, mode TEXT NOT NULL, post TEXT NOT NULL, arm TEXT NOT NULL,
+            note_id TEXT NOT NULL, digest TEXT NOT NULL, value INTEGER NOT NULL, rating TEXT,
+            observed_age REAL NOT NULL, PRIMARY KEY(generation,mode,post)
+        );
         CREATE TABLE IF NOT EXISTS first_public_crh (
             note_id TEXT PRIMARY KEY, observed_age REAL NOT NULL
         );
@@ -131,7 +136,75 @@ def initialize(db):
     """)
 
 
-def observe_receipt(db, note, mode, post, age):
+def restore_trial_digests(db, events):
+    """Recover missing test draft hashes from a quality decision followed by its X submission."""
+    missing = {
+        post: (gen, arm, policy, nid)
+        for post, gen, arm, policy, nid in db.execute(
+            """SELECT s.post,s.generation,s.arm,s.policy_id,s.note_id FROM submissions s
+           JOIN quality_assignments a USING(mode,post,generation)
+           WHERE s.mode='test' AND s.stage='confirmed' AND s.draft_digest IS NULL
+             AND s.arm IN (a.arm,a.arm||'_revision') AND s.policy_id IS NOT NULL AND s.note_id IS NOT NULL"""
+        )
+    }
+    if not missing:
+        return 0
+    generation = None
+    drafts = defaultdict(set)
+    decided = {}
+    recovered = []
+    for event in events:
+        kind = event.get("event")
+        if kind in ("batch", "started"):
+            generation = (
+                event.get("generation")
+                if kind == "batch"
+                and event.get("mode") == "test"
+                and event.get("phase") == "quality"
+                else None
+            )
+            drafts.clear()
+            continue
+        post = event.get("post_id")
+        if event.get("mode") != "test" or post not in missing:
+            continue
+        gen, arm, policy, note_id = missing[post]
+        stage = "rewrite" if arm.endswith("_revision") else "initial"
+        if (
+            kind == "draft_attempt"
+            and gen == generation
+            and event.get("stage") == stage
+        ):
+            if (
+                event.get("policy_id") == policy
+                and event.get("outcome") == "positive"
+                and event.get("verified") is True
+                and event.get("draft_hash")
+            ):
+                drafts[post].add(event["draft_hash"])
+        elif kind == "decision":
+            decided.pop(post, None)
+            candidates = drafts.pop(post, set())
+            if (
+                gen == generation == event.get("generation")
+                and event.get("outcome") == "positive"
+                and len(candidates) == 1
+            ):
+                decided[post] = candidates.pop()
+        elif (
+            kind == "submitted"
+            and post in decided
+            and (gen, arm, note_id)
+            == (event.get("generation"), event.get("arm"), str(event.get("note_id")))
+        ):
+            recovered.append((decided.pop(post), post, note_id))
+    return db.executemany(
+        "UPDATE submissions SET draft_digest=? WHERE mode='test' AND post=? AND note_id=? AND draft_digest IS NULL",
+        recovered,
+    ).rowcount
+
+
+def observe_receipt(db, note, mode, post, age, *, digest=None):
     rating = rating_label(receipt_status(note))
     if mode == "test":
         value = triple_high(note)
@@ -152,15 +225,23 @@ def observe_receipt(db, note, mode, post, age):
             return
         value = int(rating == "CRH")
     if value is not None:
-        statement = (
-            "INSERT OR REPLACE INTO official_quality VALUES(?,?,?,?,?)"
-            if mode == "test"
-            else "INSERT OR IGNORE INTO official_quality VALUES(?,?,?,?,?)"
-        )
+        insert = "INSERT OR REPLACE" if mode == "test" else "INSERT OR IGNORE"
         db.execute(
-            statement,
+            f"{insert} INTO official_quality VALUES(?,?,?,?,?)",
             (mode, post, value, rating, age),
         )
+        if digest and note.get("id"):
+            note_id = str(note["id"])
+            db.execute(
+                f"""{insert} INTO quality_trial_receipts
+                    (generation,mode,post,arm,note_id,digest,value,rating,observed_age)
+                    SELECT a.generation,a.mode,a.post,a.arm,?,?,?,?,? FROM quality_assignments a
+                    JOIN submissions s USING(generation,mode,post)
+                    WHERE a.mode=? AND a.post=? AND s.arm IN (a.arm,a.arm||'_revision')
+                      AND s.draft_digest=? AND s.stage IN ('sending','confirmed')
+                      AND (s.note_id=? OR (s.stage='sending' AND s.note_id IS NULL))""",
+                (note_id, digest, value, rating, age, mode, post, digest, note_id),
+            )
 
 
 def choose_arm(generation, mode, post):
@@ -417,8 +498,10 @@ def summary(db, generation, mode):
         rows = db.execute(
             """SELECT s.stage,q.value,q.rating FROM quality_assignments a
             JOIN submissions s ON a.mode=s.mode AND a.post=s.post AND s.generation=a.generation
-            LEFT JOIN official_quality q ON a.mode=q.mode AND a.post=q.post
-            WHERE a.generation=? AND a.mode=? AND a.arm=? AND s.stage IN ('ready','sending','confirmed')
+            LEFT JOIN quality_trial_receipts q ON q.generation=a.generation AND q.mode=a.mode
+                AND q.post=a.post AND q.arm=a.arm AND q.note_id=s.note_id AND q.digest=s.draft_digest
+            WHERE a.generation=? AND a.mode=? AND a.arm=? AND s.arm IN (a.arm,a.arm||'_revision')
+                AND s.stage IN ('ready','sending','confirmed')
             ORDER BY a.at,a.post LIMIT ?""",
             (generation, mode, arm, TARGET),
         ).fetchall()
