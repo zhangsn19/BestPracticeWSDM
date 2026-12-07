@@ -415,7 +415,7 @@ def summary(db, generation, mode):
             (generation, mode, arm),
         ).fetchone()
         rows = db.execute(
-            """SELECT s.stage,q.value FROM quality_assignments a
+            """SELECT s.stage,q.value,q.rating FROM quality_assignments a
             JOIN submissions s ON a.mode=s.mode AND a.post=s.post AND s.generation=a.generation
             LEFT JOIN official_quality q ON a.mode=q.mode AND a.post=q.post
             WHERE a.generation=? AND a.mode=? AND a.arm=? AND s.stage IN ('ready','sending','confirmed')
@@ -426,8 +426,12 @@ def summary(db, generation, mode):
             "assigned": assigned,
             "drafted_posts": drafted,
             "reserved": len(rows),
-            **rate([value for stage, value in rows if stage == "confirmed"]),
+            **rate([value for stage, value, _ in rows if stage == "confirmed"]),
         }
+        if mode == "public":
+            result[arm]["ratings_at_72h"] = dict(Counter(
+                rating for stage, value, rating in rows if stage == "confirmed" and value is not None
+            ))
     return result
 
 
@@ -457,7 +461,8 @@ def decision(cohorts, coverage):
         for key in ("assigned", "drafted_posts")
     )
     promote = (
-        yield_ok
+        b > 0
+        and yield_ok
         and b >= a
         and coverage["wins"] >= coverage["losses"]
         and (more_coverage or better_quality)

@@ -351,6 +351,62 @@ class CompetitionTests(TestCase):
             {"CRNH": 1, "NMR": 1},
         )
 
+    def test_public_quality_trial_retains_zero_success_challenger_after_all_notes_resolve(
+        self,
+    ):
+        model = "fixture"
+        trial = rsi.policy(self.db, model, mode="public")
+        generation = trial.generation
+        self.db.execute(
+            "UPDATE experiments SET phase='quality' WHERE generation=?", (generation,)
+        )
+        now = time.time()
+        # Every precheck comparison favours the challenger.
+        self.db.executemany(
+            "INSERT INTO pairs(generation,phase,model,post,incumbent,challenger) VALUES(?,'confirm',?,?,'nonpositive','positive')",
+            [(generation, model, str(i)) for i in range(8)],
+        )
+        receipts = []
+        for i in range(2 * quality.TARGET):
+            post = str(1000 + i)
+            arm = "incumbent" if i < quality.TARGET else "challenger"
+            note_id = str(((int((now - 73 * 3600) * 1000) - 1288834974657) << 22) + i)
+            self.db.execute(
+                "INSERT INTO quality_assignments(generation,mode,post,arm,at,generated) VALUES(?,'public',?,?,?,1)",
+                (generation, post, arm, now - 73 * 3600),
+            )
+            self.db.execute(
+                "INSERT INTO submissions(generation,mode,post,arm,stage,note_id,at) VALUES(?,'public',?,?,'confirmed',?,?)",
+                (generation, post, arm, note_id, now - 73 * 3600),
+            )
+            receipts.append(
+                {
+                    "id": note_id,
+                    "info": {"post_id": post},
+                    "status": "CRNH" if i == quality.TARGET else "NMR",
+                }
+            )
+        with patch("compete.get_notes_written", return_value=receipts[:-1]):
+            compete.sync(self.db, self.log, "public")
+        compete.advance_quality(self.db, model, "public", self.log)
+        self.assertEqual(rsi.latest_trial(self.db, model, "public").phase, "quality")
+        pending = quality.summary(self.db, generation, "public")["challenger"]
+        self.assertEqual(pending["pending_or_unknown"], 1)
+        self.assertEqual(pending["ratings_at_72h"], {"CRNH": 1, "NMR": 6})
+        with patch("compete.get_notes_written", return_value=receipts):
+            compete.sync(self.db, self.log, "public")
+        compete.advance_quality(self.db, model, "public", self.log)
+        self.assertEqual(rsi.latest_trial(self.db, model, "public").phase, "retained")
+        result = json.loads(
+            self.db.execute(
+                "SELECT report FROM quality_reports WHERE generation=? AND mode='public'",
+                (generation,),
+            ).fetchone()[0]
+        )
+        self.assertEqual(result["incumbent"]["ratings_at_72h"], {"NMR": 8})
+        self.assertEqual(result["challenger"]["ratings_at_72h"], {"NMR": 7, "CRNH": 1})
+        self.assertEqual(result["challenger"]["successful"], 0)
+
     def test_research_trial_resumes_and_preserves_prior_policy(self):
         media_id = '{"instruction": "", "use_request_suggestions": false, "use_attached_media": true}'
         first = rsi.policy(self.db, "fixture", compare_media=True)
