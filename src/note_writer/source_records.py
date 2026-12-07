@@ -194,7 +194,7 @@ def relevant_passages(paragraphs, prose):
     return [p[:1200] for p in paragraphs[max(0, center - 1) : center + 2]]
 
 
-def x_texts(ids):
+def x_texts(ids, *, include_profile=False):
     found = {}
     pending = iter(sorted(ids))
     while batch := list(islice(pending, 100)):
@@ -203,7 +203,9 @@ def x_texts(ids):
                 "ids": ",".join(batch),
                 "tweet.fields": "author_id,created_at,note_tweet,withheld",
                 "expansions": "author_id",
-                "user.fields": "username",
+                "user.fields": "username,description"
+                if include_profile
+                else "username",
             }
         )
         result = run_xurl(["xurl", "/2/tweets?" + query])
@@ -211,21 +213,22 @@ def x_texts(ids):
             raise ValueError(
                 "X post lookup returned neither records nor per-post errors"
             )
-        authors = {
-            u["id"]: u.get("username")
-            for u in result.get("includes", {}).get("users", [])
-        }
+        authors = {u["id"]: u for u in result.get("includes", {}).get("users", [])}
         for post in result.get("data", []):
             pid = post["id"]
             if pid not in batch or pid in found:
                 raise ValueError("Unexpected source post ID from X")
             text = (post.get("note_tweet") or {}).get("text") or post.get("text")
             if text and not post.get("withheld"):
+                author = authors.get(post.get("author_id"), {})
                 found[pid] = {
-                    "author": authors.get(post.get("author_id")),
+                    "author": author.get("username"),
                     "posted_utc": post.get("created_at"),
                     "text": text[:3200],
                 }
+                if include_profile:
+                    found[pid]["author_id"] = author.get("id")
+                    found[pid]["profile_description"] = author.get("description")
     return found
 
 

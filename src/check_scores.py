@@ -168,6 +168,8 @@ if __name__ == "__main__":
         type=date.fromisoformat,
         help="Join formal receipts to a dated X public download, YYYY-MM-DD (UTC).",
     )
+    parser.add_argument("--audit-cited-profiles", action="store_true",
+                        help="Fetch current bios from X for profile links matched to the author of another post cited by the same Note.")
     parser.add_argument("--age-reference", type=Path,
                         help="Compare pending public Notes with an aggregate from public_rating_landmarks.py. With --history-db, its sibling public-rating-landmarks.json is used if available.")
     parser.add_argument(
@@ -189,6 +191,8 @@ if __name__ == "__main__":
         help="Cache an official shard, e.g. noteRatings/ratings-00008.zip. Repeat for additional files.",
     )
     args = parser.parse_args()
+    if args.audit_cited_profiles and not args.public:
+        parser.error("--audit-cited-profiles requires --public")
     if args.age_reference and not args.public:
         parser.error("--age-reference requires --public")
     if args.history_db and not args.public:
@@ -224,6 +228,10 @@ if __name__ == "__main__":
         )
     if args.public:
         report = public_report(notes)
+        if args.audit_cited_profiles:
+            from public_profile_citations import audit_cited_profiles
+            report["cited_profile_audit"] = audit_cited_profiles(report["notes"])
+
         if args.history_db:
             try:
                 db = sqlite3.connect(args.history_db.resolve().as_uri() + "?mode=ro", uri=True)

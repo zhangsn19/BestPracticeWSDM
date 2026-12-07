@@ -52,6 +52,23 @@ def first_transition(row, created):
     return "unknown", None
 
 
+def archived_transitions(history, creation_times):
+    transitions = {}
+    for r in history:
+        nid = r["noteId"]
+        if nid in creation_times:
+            created = creation_times[nid]
+            value = (
+                first_transition(r, created)
+                if int(r["createdAtMillis"]) == created
+                else ("unknown", None)
+            )
+            if nid in transitions and transitions[nid] != value:
+                value = "unknown", None
+            transitions[nid] = value
+    return transitions
+
+
 def build(snapshot, notes, history, writers):
     # Four complete Monday-to-Monday weeks with seven days of follow-up plus the 48h release lag.
     latest = snapshot - timedelta(days=10)
@@ -80,19 +97,9 @@ def build(snapshot, notes, history, writers):
             if nid in selected and selected[nid] != case:
                 raise ValueError("Conflicting note rows")
             selected[nid] = case
-    transitions = {}
-    for r in history:
-        nid = r["noteId"]
-        if nid in selected:
-            created = selected[nid][0]
-            value = (
-                first_transition(r, created)
-                if int(r["createdAtMillis"]) == created
-                else ("unknown", None)
-            )
-            if nid in transitions and transitions[nid] != value:
-                value = "unknown", None
-            transitions[nid] = value
+    transitions = archived_transitions(
+        history, {nid: case[0] for nid, case in selected.items()}
+    )
     groups = {}
     for nid, (_, band, urls, week) in selected.items():
         key = f"{week}/{band}/{urls}"
