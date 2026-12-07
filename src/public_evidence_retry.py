@@ -201,7 +201,7 @@ def run(
 ):
     now = time.time()
     if now >= end:
-        return
+        return 0
     current = {
         p.post.post_id: p
         for p in posts
@@ -211,7 +211,7 @@ def run(
     if recheck_shadows:
         enroll_shadow_rechecks(db, model, now)
     if limit <= 0 or not current:
-        return
+        return 0
     choices = []
     for pid, generation, arm, base, clues in db.execute(
         """
@@ -244,7 +244,7 @@ def run(
                 if len(choices) >= limit:
                     break
     if not choices:
-        return
+        return 0
     with ThreadPoolExecutor(max_workers=len(choices)) as pool:
         jobs = {
             pool.submit(
@@ -335,6 +335,7 @@ def run(
             )
             if queued:
                 flush(db, log, "public")
+    return len(choices)
 
 
 def observe_rating(db, post, digest, age, rating):

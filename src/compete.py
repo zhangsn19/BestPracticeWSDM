@@ -23,6 +23,7 @@ import public_corpus
 import public_draft_ranker
 import public_evidence_retry
 import public_media
+import public_revision_trial
 import qualification_gate
 import quality
 import replay_recheck
@@ -65,6 +66,7 @@ def initialize(db):
     evidence_retry.initialize(db)
     public_evidence_retry.initialize(db)
     public_media.initialize(db)
+    public_revision_trial.initialize(db)
     revision_pilot.initialize(db)
     revision_sources.initialize(db)
     qualification_gate.initialize(db)
@@ -239,6 +241,7 @@ def sync(db, log, mode):
             quality.observe_receipt(db, note, mode, str(post), age, digest=digest)
             if mode == "public":
                 public_evidence_retry.observe_rating(db, str(post), digest, age, rating)
+                public_revision_trial.observe_rating(db, str(post), digest, age, rating)
             db.execute(
                 """INSERT INTO submissions(mode,post,stage,at,note_id,rating,receipt_digest)
                           VALUES(?,?,'confirmed',?,?,?,?) ON CONFLICT(mode,post) DO UPDATE SET
@@ -301,6 +304,7 @@ def sync(db, log, mode):
             [quality.triple_high(n) for n in recent]
         )
     if mode == "public":
+        metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
         metrics["observed_status_history"] = quality.public_status_history(db)
         metrics["public_media_yield"] = public_media.summarize(db, log, START, END, time.time())
@@ -705,6 +709,8 @@ def remember(
                     "INSERT OR IGNORE INTO public_unpaired_gaps(generation,post,initial) VALUES(?,?,?)",
                     (trial.generation, post_id, initial.outcome),
                 )
+        if mode == "public" and trial.phase == public_revision_trial.PHASE:
+            public_revision_trial.finish(db, post_id, decision)
         if learn:
             rsi_feedback.remember_examples(db, mode, post, trial, result)
         if assignment:
@@ -926,6 +932,8 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
             missing.update(row[0] for row in public_evidence_retry.pending_shadow_rechecks(db, args.model, now))
     missing.update(replay_recheck.pending_public_revisions(
         db, args.model, getattr(args, "public_revision_inputs", {}), now))
+    if trait := getattr(args, "public_revision_criterion", None):
+        missing.update(public_revision_trial.pending(db, args.model, trait, now))
     missing.difference_update(p.post.post_id for p in head)
     if not missing:
         return head
@@ -1129,20 +1137,29 @@ def recheck_public_revision(db, args, posts):
     cases = replay_recheck.pending_public_revisions(
         db, args.model, args.public_revision_inputs, time.time()
     )
+    jobs = {pid: (*case, "guided") for pid, case in cases.items()}
+    return run_public_revision(db, args, posts, jobs, replay_recheck.PUBLIC_REVISION)
+
+
+def run_public_revision(db, args, posts, cases, phase):
     by_id = {p.post.post_id: p for p in posts}
-    for pid, (text, generation, trait) in cases.items():
+    for pid, (text, generation, trait, treatment) in cases.items():
         post = by_id.get(pid)
         if (
             post is None
+            or time.time() >= END
             or not 0 <= time.time() - post.post.created_at.timestamp() < 8 * 3600
         ):
             continue
         previous = ProposedMisleadingNote(
             post_id=pid, note_text=text, misleading_tags=[]
         )
-        arm = replay_recheck.PUBLIC_REVISION + "/" + trait
+        arm = f"{phase}/{trait}"
+        if phase == public_revision_trial.PHASE:
+            arm += "/" + treatment
+        hint = TRAITS[trait] if treatment == "guided" else ""
         policy = rsi.ResearchStrategy(
-            instruction=TRAITS[trait], open_citations=True
+            instruction=hint, open_citations=True
         ).encode()
         draft = assess(
             post,
@@ -1150,7 +1167,7 @@ def recheck_public_revision(db, args, posts):
             policy,
             rejected=previous,
             mode="public",
-            revision_hint=TRAITS[trait],
+            revision_hint=hint,
             require_changed_text=True,
             trace_stage=arm,
         )
@@ -1168,7 +1185,7 @@ def recheck_public_revision(db, args, posts):
         ):
             draft = Draft("expired", generated=draft.generated)
         trial = rsi.Trial(
-            generation, args.model, policy, "", replay_recheck.PUBLIC_REVISION
+            generation, args.model, policy, "", phase
         )
         remember(
             db,
@@ -1176,11 +1193,12 @@ def recheck_public_revision(db, args, posts):
             post,
             trial,
             (draft, None, arm, draft),
-            "public/" + args.model + "/" + replay_recheck.PUBLIC_REVISION,
+            "public/" + args.model + "/" + phase,
         )
         record(
             args.log,
-            event="public_revision_recheck",
+            event=phase,
+            treatment=treatment,
             mode="public",
             post_id=pid,
             criterion=trait,
@@ -1188,7 +1206,8 @@ def recheck_public_revision(db, args, posts):
         )
         if draft.outcome == "positive":
             flush(db, args.log, "public")
-        break
+        return 1
+    return 0
 
 
 def batch(db, args):
@@ -1552,12 +1571,23 @@ def batch(db, args):
             )
     reader_query = getattr(args, "public_reader_query_retry", False)
     recheck_shadows = getattr(args, "public_shadow_recheck", False)
-    if mode == "public" and (recheck_shadows or reader_query or getattr(args, "public_evidence_retry", False)) and not args.public_corpus:
-        public_evidence_retry.run(db, args.model, posts, min(args.workers, args.posts - len(candidates)),
-                                  args.log, assess, flush, START, END, reader_query=reader_query, recheck_shadows=recheck_shadows)
-    if (mode == "public" and getattr(args,"public_revision_inputs", {}) and len(candidates) < args.posts
-            and time.time() < END):
-        recheck_public_revision(db,args,posts)
+    if mode == "public" and not args.public_corpus and time.time() < END:
+        spare = args.posts - len(candidates)
+        if recheck_shadows or reader_query or getattr(args, "public_evidence_retry", False):
+            spare -= public_evidence_retry.run(
+                db, args.model, posts, min(args.workers, spare), args.log, assess, flush, START, END,
+                reader_query=reader_query, recheck_shadows=recheck_shadows,
+            )
+        reserved = getattr(args, "public_revision_inputs", {})
+        if reserved and spare > 0 and time.time() < END:
+            spare -= recheck_public_revision(db, args, posts)
+        trait = getattr(args, "public_revision_criterion", None)
+        if trait and time.time() < END:
+            now = time.time()
+            public_revision_trial.enroll(db, args.model, trait, now, reserved)
+            if spare > 0:
+                cases = public_revision_trial.pending(db, args.model, trait, now)
+                run_public_revision(db, args, posts, cases, public_revision_trial.PHASE)
     if path := getattr(args, "skill_memory", None):
         try:
             rsi_feedback.write_skill_memory(
@@ -1590,6 +1620,17 @@ def run(args):
             raise SystemExit("Another competition writer already owns this database")
         db = rsi.connect(args.db)
         initialize(db)
+        args.public_revision_criterion = None
+        if args.publish_when_admitted and not args.public_corpus and (study := getattr(args, "public_revision_study", None)):
+            from replay_public_revisions import frozen_public_trait
+
+            try:
+                trait = frozen_public_trait(study, args.model)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                record(args.log, event="public_revision_trial_unavailable", error=type(exc).__name__)
+            else:
+                public_revision_trial.activate(db, args.model, trait, time.time())
+                args.public_revision_criterion = trait
         args.public_revision_inputs = {}
         if args.publish_when_admitted and not args.public_corpus and (path := getattr(args,"public_trait_replay",None)):
             try:
@@ -1644,6 +1685,7 @@ def run(args):
             event="started",
             model=args.model,
             live_enabled=args.publish_when_admitted,
+            public_revision_criterion=args.public_revision_criterion,
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
             public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
@@ -1735,6 +1777,8 @@ if __name__ == "__main__":
                         help="Enable public evidence retries and compare query planning with and without reader clues on eligible arrivals.")
     parser.add_argument("--public-shadow-recheck", action="store_true",
                         help="Enable public evidence retries and independently rerun an X-positive challenger after unsuccessful serving research.")
+    parser.add_argument("--public-revision-study", type=Path,
+                        help="Compare a frozen writing criterion with standard rewrites on unsubmitted formal posts.")
     parser.add_argument("--public-trait-replay", type=Path,
                         help="Recheck young guided positives from a completed public revision replay on the live feed.")
     parser.add_argument("--publish-when-admitted", action="store_true")

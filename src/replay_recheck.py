@@ -69,7 +69,7 @@ def public_revision_inputs(db, model, path):
     return candidates
 
 
-def pending_public_revisions(db, model, candidates, now):
+def pending_public_revisions(db, model, candidates, now, *, phase=PUBLIC_REVISION):
     if not candidates:
         return {}
     ids = tuple(candidates)
@@ -84,9 +84,10 @@ def pending_public_revisions(db, model, candidates, now):
           AND NOT EXISTS(SELECT 1 FROM quality_assignments a WHERE a.post=i.post AND a.mode='public')
           AND NOT EXISTS(SELECT 1 FROM public_evidence_retry c WHERE c.post=i.post AND (c.outcome IS NULL OR c.outcome='error'))
           AND NOT EXISTS(SELECT 1 FROM public_shadow_rechecks c WHERE c.post=i.post AND (c.outcome IS NULL OR c.outcome='error'))
+          AND (?<>? OR NOT EXISTS(SELECT 1 FROM public_revision_cases c WHERE c.post=i.post))
           AND NOT EXISTS(SELECT 1 FROM work r WHERE r.post=i.post AND r.mode=? AND (r.retry_at IS NULL OR r.retry_at>?))
           ORDER BY i.created,i.post""",
-        (key, *ids, now - 8 * 3600, now, key + "/" + PUBLIC_REVISION, now),
+        (key, *ids, now - 8 * 3600, now, phase, PUBLIC_REVISION, key + "/" + phase, now),
     )
     return {pid: candidates[pid] for (pid,) in eligible}
 
