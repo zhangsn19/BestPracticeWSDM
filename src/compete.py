@@ -72,6 +72,9 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS work (
             mode TEXT, post TEXT, retry_at REAL, PRIMARY KEY(mode,post)
         );
+        CREATE TABLE IF NOT EXISTS public_overage_observations (
+            post TEXT PRIMARY KEY, seen_at REAL NOT NULL, created REAL NOT NULL, on_audit_start INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS qualification_history (
             post TEXT, generation INTEGER, phase TEXT, outcome TEXT NOT NULL,
             PRIMARY KEY(post,generation,phase)
@@ -825,6 +828,42 @@ def flush(db, log, mode):
     )
 
 
+def capture_public_head(db, posts, observed_at):
+    """Save this response before another feed, receipt or model call can fail."""
+    contexts = {p.post.post_id: p.post for p in posts}
+    first_audit = setting(db, "public_head_audit_since") is None
+    with db:
+        if first_audit:
+            db.execute(
+                "INSERT INTO state VALUES('public_head_audit_since',?)",
+                (json.dumps(observed_at),),
+            )
+        if not contexts:
+            return
+        ids = tuple(contexts)
+        marks = ",".join("?" for _ in ids)
+        known = db.execute(
+            f"""SELECT post FROM public_feed_impressions WHERE post IN ({marks})
+                UNION ALL SELECT post FROM public_overage_observations WHERE post IN ({marks})
+                UNION ALL SELECT post FROM work WHERE mode='public' AND post IN ({marks}) AND retry_at IS NULL
+                UNION ALL SELECT post FROM submissions WHERE mode='public' AND post IN ({marks})""",
+            ids * 4,
+        )
+        for pid in contexts.keys() - {r[0] for r in known}:
+            post = contexts[pid]
+            created = post.created_at.timestamp()
+            if created <= observed_at - 8 * 3600:
+                db.execute(
+                    "INSERT INTO public_overage_observations VALUES(?,?,?,?)",
+                    (pid, observed_at, created, first_audit),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO public_feed_impressions VALUES(?,?,?,?)",
+                    (pid, observed_at, created, post.impression_count),
+                )
+
+
 def recover_deferred_public_posts(db, args, head, cursor, page_size):
     now = time.time()
     if not cursor or now < setting(db, "next_public_backlog_scan", 0):
@@ -884,6 +923,7 @@ def fetch(db, args):
             save(db, "next_probe", time.time() + 300)
             record(args.log, event="public_access", http_status=403)
         else:
+            observed_at = time.time()
             admitted = setting(db, "admitted", False)
             stored_size = setting(db, "public_scan_size")
             previous_size = stored_size or args.posts
@@ -908,6 +948,7 @@ def fetch(db, args):
             elif page_size != previous_size:
                 record(args.log, event="public_scan_size_changed", previous=previous_size,
                        current=page_size, snapshot_tail=len(baseline))
+            capture_public_head(db, posts, observed_at)
             if admitted:
                 posts = recover_deferred_public_posts(db, args, posts, public_cursor, page_size)
             return "public", posts, None
@@ -1088,13 +1129,6 @@ def batch(db, args):
         ):
             continue
         candidates[post.post.post_id] = post
-    if mode == "public" and candidates:
-        with db:
-            db.executemany(
-                "INSERT OR IGNORE INTO public_feed_impressions(post,seen_at,created,impressions) VALUES(?,?,?,?)",
-                [(p.post.post_id, feed_at, p.post.created_at.timestamp(), p.post.impression_count)
-                 for p in candidates.values()],
-            )
     if mode == "public":
         public_media.capture(db, posts, feed_at)
     retry_pilot = getattr(args, "score_retry", None) if mode == "test" else None

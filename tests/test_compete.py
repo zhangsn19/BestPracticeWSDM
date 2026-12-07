@@ -584,6 +584,75 @@ class CompetitionTests(TestCase):
             [("public", "confirmed", str(n)) for n in (12345, 12346)],
         )
 
+    @patch("compete.get_notes_written", side_effect=TimeoutError)
+    @patch("compete.get_public_page")
+    def test_head_survives_receipt_failure_and_recovers_young_post_after_restart(
+        self, feed, receipts
+    ):
+        now = compete.START - 86400
+        self.args.public_page_size = self.args.posts
+
+        def item(pid, age):
+            context = self.post.model_copy(deep=True)
+            context.post.post_id = pid
+            context.post.created_at = datetime.fromtimestamp(now - age, UTC)
+            return context
+
+        baseline, previous, waiting, young, expired = (
+            item("baseline", 300),
+            item("previous", 29000),
+            item("waiting", 100),
+            item("young", 8 * 3600 - 20),
+            item("expired", 8 * 3600),
+        )
+        compete.save(self.db, "admitted", True)
+        compete.save(self.db, "public_scan_size", self.args.posts)
+        self.db.execute("INSERT INTO work VALUES('public','baseline',NULL)")
+        feed.side_effect = [
+            ([baseline, previous, waiting, young], None),
+            ([baseline, previous, expired], "next"),
+            ([waiting, young], None),
+        ]
+        with (
+            patch("compete.time.time", return_value=now),
+            self.assertRaises(TimeoutError),
+        ):
+            compete.batch(self.db, self.args)
+        reopened = rsi.connect(self.root / "test.db")
+        self.addCleanup(reopened.close)
+        self.assertEqual(
+            set(
+                dict(
+                    reopened.execute("SELECT post,seen_at FROM public_feed_impressions")
+                )
+            ),
+            {"waiting", "young"},
+        )
+        with patch("compete.time.time", return_value=now + 30):
+            mode, posts, _ = compete.fetch(reopened, self.args)
+            self.assertEqual(mode, "public")
+            self.assertEqual(
+                [p.post.post_id for p in posts],
+                ["baseline", "previous", "expired", "waiting"],
+            )
+            report = compete.public_intake(reopened, 0, compete.START, now + 30)
+        self.assertEqual(
+            (
+                report["head_age_audit_since"],
+                report["overage_on_audit_start_page"],
+                report["first_recorded_overage_after_audit_start"],
+            ),
+            (now, 1, 1),
+        )
+        self.assertEqual(
+            (
+                report["fresh_arrivals_seen"],
+                report["aged_out_without_completed_attempt"],
+            ),
+            (2, 1),
+        )
+        self.assertEqual(receipts.call_count, 1)
+
     @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_public_page")
     @patch("compete.assess", return_value=compete.Draft("NO NOTE NEEDED"))

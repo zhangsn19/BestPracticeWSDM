@@ -31,10 +31,24 @@ def public_intake(db, start, end, now):
     attempted = sum(done for _, done, _, _, _ in rows)
     waiting = sum(not done and created + 8*3600 > now for created, done, _, _, _ in rows)
     submitted = [rating for _, _, stage, rating, at in rows if stage == "confirmed" and at is not None and at <= now]
+    audit_start = db.execute(
+        "SELECT value FROM state WHERE key='public_head_audit_since'"
+    ).fetchone()
+    old, initial = db.execute(
+        """SELECT count(*)-coalesce(sum(on_audit_start),0),coalesce(sum(on_audit_start),0)
+           FROM public_overage_observations WHERE seen_at>=? AND seen_at<? AND seen_at<=?""",
+        (start, end, now),
+    ).fetchone()
     return {
-        "fresh_arrivals_seen": len(rows), "with_completed_attempt": attempted,
-        "under_8h_without_completed_attempt": waiting, "aged_out_without_completed_attempt": len(rows)-attempted-waiting,
-        "confirmed_submissions": len(submitted), "currently_crh": sum(rating_label(v) == "CRH" for v in submitted),
+        "head_age_audit_since": float(audit_start[0]) if audit_start else None,
+        "overage_on_audit_start_page": initial,
+        "first_recorded_overage_after_audit_start": old,
+        "fresh_arrivals_seen": len(rows),
+        "with_completed_attempt": attempted,
+        "under_8h_without_completed_attempt": waiting,
+        "aged_out_without_completed_attempt": len(rows) - attempted - waiting,
+        "confirmed_submissions": len(submitted),
+        "currently_crh": sum(rating_label(v) == "CRH" for v in submitted),
     }
 
 
