@@ -17,7 +17,7 @@ import rsi
 from cnapi.get_api_eligible_posts import get_eligible_page
 from data_models import ProposedMisleadingNote
 from iterate import evaluate, record
-from note_writer.write_note import research_post_and_write_note
+from note_writer.write_note import URL_PATTERN, research_post_and_write_note
 
 
 def rejected_drafts(paths):
@@ -109,7 +109,16 @@ def compare_arms(post, rejected, original_score, log, arm_options, seed=""):
             )
         else:
             outcome = "error" if result.error else result.refusal or "error"
-        outcomes[arm] = {"outcome": outcome, "score": score}
+        outcomes[arm] = {
+            "outcome": outcome,
+            "score": score,
+            "drafted": bool(result.note or result.draft),
+            "verified_with_new_url": bool(
+                result.note
+                and set(URL_PATTERN.findall(result.note.note_text))
+                - set(URL_PATTERN.findall(rejected.note_text))
+            ),
+        }
     return outcomes
 
 

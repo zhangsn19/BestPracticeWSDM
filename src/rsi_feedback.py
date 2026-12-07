@@ -370,6 +370,12 @@ def operational(directory, mode):
         except (ValueError, TypeError, KeyError):
             pass
     if mode == "public":
+        revisions = completed_replays(
+            directory, "formal-revision-*.jsonl", "formal_revision_result",
+            ("at", "model", "population", "endpoint", "visible_after_exclusions", "groups"),
+        )
+        if revisions:
+            feedback["formal_revision_source_comparisons"] = revisions
         timing_path = directory / "public-timing.json"
         if timing_path.is_file():
             try:
