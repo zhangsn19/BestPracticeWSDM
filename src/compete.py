@@ -518,6 +518,8 @@ def assess(
         post_id=post.post.post_id,
         stage=trace_stage or ("rewrite" if rejected is not None else "initial"),
         attached_images=len(image_inputs),
+        **({"unavailable_reference_roles": [r.relation for r in post.unavailable_references]}
+           if post.unavailable_references else {}),
         research_model=research_model or os.getenv("NOTE_MODEL_NAME", "grok-4.3"),
         **({"error_stage": result.error} if result.error else {}),
         **({"revision_hint": revision_hint} if revision_hint else {}),

@@ -9,30 +9,37 @@ import requests
 STATUS_PATH = re.compile(r"/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,20})/?")
 
 
+def status_id(url):
+    if not isinstance(url, str):
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme == "https" and parsed.netloc.lower() in {
+        "x.com",
+        "www.x.com",
+        "twitter.com",
+        "www.twitter.com",
+    }:
+        match = STATUS_PATH.fullmatch(parsed.path)
+        if match:
+            return match[1]
+    return None
+
+
 def suggested_posts(context):
     known = {
         p.post_id
         for p in (context.post, context.quoted_post, context.in_reply_to_post)
         if p
     }
+    known.update(r.post_id for r in getattr(context, "unavailable_references", ()))
     ranked = {}
     for entry in context.suggested_source_links_with_counts:
         url = entry.get("url")
-        if not isinstance(url, str):
-            continue
-        try:
-            parsed = urlsplit(url)
-        except ValueError:
-            continue
-        if parsed.scheme != "https" or parsed.netloc.lower() not in {
-            "x.com",
-            "www.x.com",
-            "twitter.com",
-            "www.twitter.com",
-        }:
-            continue
-        match = STATUS_PATH.fullmatch(parsed.path)
-        if not match or (post_id := match[1]) in known:
+        post_id = status_id(url)
+        if not post_id or post_id in known:
             continue
         count = entry.get("count", 0)
         votes = (
@@ -41,7 +48,7 @@ def suggested_posts(context):
             else 0
         )
         if post_id not in ranked or votes > ranked[post_id][0]:
-            ranked[post_id] = votes, f"https://x.com{parsed.path.rstrip('/')}"
+            ranked[post_id] = votes, f"https://x.com{urlsplit(url).path.rstrip('/')}"
     return [url for _, url in sorted(ranked.values(), key=lambda item: -item[0])[:2]]
 
 

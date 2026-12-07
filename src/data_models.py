@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel
 
@@ -48,10 +48,16 @@ class Post(BaseModel):
     media: List[Media]
 
 
+class UnavailableReference(BaseModel):
+    relation: Literal["quoted", "replied_to"]
+    post_id: str
+
+
 class PostWithContext(BaseModel):
     post: Post
     quoted_post: Optional[Post] = None
     in_reply_to_post: Optional[Post] = None
+    unavailable_references: list[UnavailableReference] = []
     # From the note requests on this post (un-vetted user input). Available as optional research leads.
     # note_request_suggestions: [{"suggestion_id": str, "suggestion": str}]
     note_request_suggestions: List[Dict[str, Any]] = []

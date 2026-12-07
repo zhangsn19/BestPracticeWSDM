@@ -31,18 +31,18 @@ def initialize(db):
 
 def remember_examples(db, mode, post, trial, result):
     incumbent, challenger, _, chosen = result
-    context = json.dumps(
-        {
-            key: entry.text[:900]
-            for key, entry in (
-                ("post", post.post),
-                ("quoted", post.quoted_post),
-                ("reply_to", post.in_reply_to_post),
-            )
-            if entry is not None
-        },
-        ensure_ascii=False,
-    )
+    context_parts = {
+        key: entry.text[:900]
+        for key, entry in (
+            ("post", post.post),
+            ("quoted", post.quoted_post),
+            ("reply_to", post.in_reply_to_post),
+        )
+        if entry is not None
+    }
+    if unavailable := getattr(post, "unavailable_references", ()):
+        context_parts["unavailable_reference_roles"] = [ref.relation for ref in unavailable]
+    context = json.dumps(context_parts, ensure_ascii=False)
     selected = chosen.note.note_text if chosen.outcome == "positive" else None
     for draft in (incumbent, challenger, chosen):
         if (
@@ -370,6 +370,22 @@ def operational(directory, mode):
         except (ValueError, TypeError, KeyError):
             pass
     if mode == "public":
+        self_links = completed_replays(
+            directory, "formal-self-link-*.jsonl", "self_link_result",
+            ("at", "model", "parent_generation", "population", "endpoint", "groups"),
+        )
+        if self_links:
+            feedback["reader_self_link_comparisons"] = self_links
+        citations = directory / "historical-self-citations.json"
+        if citations.is_file():
+            try:
+                observed = json.loads(citations.read_text())
+                feedback["historical_self_citations"] = {key: observed[key] for key in (
+                    "snapshot", "period_start_end_exclusive_ms", "population", "endpoint", "limits",
+                    "counts", "closest_same_post_within_hour",
+                )}
+            except (ValueError, KeyError, TypeError):
+                pass
         revisions = completed_replays(
             directory, "formal-revision-*.jsonl", "formal_revision_result",
             ("at", "model", "population", "endpoint", "visible_after_exclusions", "groups"),

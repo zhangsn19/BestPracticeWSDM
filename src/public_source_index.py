@@ -101,9 +101,9 @@ class SourceIndex:
         if post.post.created_at < self.as_of:
             return []
         context = [p for p in (post.post, post.quoted_post, post.in_reply_to_post) if p]
-        return self.search(
-            [p.text for p in context], {p.post_id for p in context}, method
-        )
+        excluded = {p.post_id for p in context}
+        excluded.update(r.post_id for r in getattr(post, "unavailable_references", ()))
+        return self.search([p.text for p in context], excluded, method)
 
     def search(self, texts, excluded, method):
         query_terms = list(dict.fromkeys(t for text in texts for t in tokens(text)))[

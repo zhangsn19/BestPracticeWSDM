@@ -219,6 +219,12 @@ Post text:
 ```
 """
 
+    for ref in post_with_context.unavailable_references:
+        relation = "quoted" if ref.relation == "quoted" else "replied to"
+        description += f"The author {relation} post {ref.post_id}. X did not supply its contents.\n"
+    if post_with_context.unavailable_references:
+        description += "Use only verifiable context when interpreting what the author meant.\n"
+
     source_leads = [
         item["url"] for item in post_with_context.suggested_source_links_with_counts
         if isinstance(item.get("url"), str)

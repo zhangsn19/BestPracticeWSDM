@@ -4,7 +4,7 @@ from urllib.parse import urlencode
 
 from cnapi.xurl_util import run_xurl
 
-from data_models import Media, Post, PostWithContext
+from data_models import Media, Post, PostWithContext, UnavailableReference
 
 
 def _fetch_posts_eligible_for_notes(
@@ -107,11 +107,13 @@ def _parse_posts_eligible_response(resp: Dict) -> List[PostWithContext]:
         # Handle quoted and in-reply-to posts ("referenced_tweets")
         quoted_post = None
         in_reply_to_post = None
+        unavailable = []
         if 'referenced_tweets' in item:
             for ref in item["referenced_tweets"]:
                 referenced_post_id = ref["id"]
                 if referenced_post_id not in posts_by_id:
-                    print(f"For post {post.post_id}, referenced post {referenced_post_id} not found in posts_by_id; skipping.")
+                    if ref["type"] in ("quoted", "replied_to"):
+                        unavailable.append(UnavailableReference(relation=ref["type"], post_id=referenced_post_id))
                     continue
                 referenced_post_item = posts_by_id[referenced_post_id]
                 referenced_post = _parse_individual_post(referenced_post_item, media_by_key, users)
@@ -129,6 +131,7 @@ def _parse_posts_eligible_response(resp: Dict) -> List[PostWithContext]:
             post=post,
             quoted_post=quoted_post,
             in_reply_to_post=in_reply_to_post,
+            unavailable_references=unavailable,
             note_request_suggestions=note_request_suggestions,
             suggested_source_links_with_counts=suggested_source_links_with_counts,
         )
