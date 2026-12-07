@@ -448,6 +448,8 @@ def operational(directory, mode):
                         "overall",
                     )
                 }
+                if "threshold_scope" in lag:
+                    summary["threshold_scope"] = lag["threshold_scope"]
                 if key == "api_writer_rating_lag_benchmark":
                     summary.update(
                         enrolled_accounts=lag["enrolled_accounts"],

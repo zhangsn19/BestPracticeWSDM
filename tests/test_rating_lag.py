@@ -55,6 +55,49 @@ class RatingLagTests(TestCase):
                 "api_writer_rating_lag_benchmark", operational(folder, "test")
             )
 
+    def test_threshold_crossing_at_landmark_and_released_timestamps(self):
+        stamp = int(datetime(2026, 11, 13, tzinfo=UTC).timestamp()) * 1000
+        hour = 3_600_000
+
+        def row(pid, threshold, first=None, age=0):
+            return {
+                "noteId": pid,
+                "createdAtMillis": stamp,
+                "currentStatus": first or "NMR",
+                "firstNonNMRStatus": first or "",
+                "timestampMillisOfFirstNonNMRStatus": str(stamp + age * hour)
+                if first
+                else "",
+                "timestampMillisAbovePcrhThreshold": threshold,
+            }
+
+        rows = [
+            row("1", -(stamp + 8 * hour), "CRH", 9),
+            row("2", -1, "CRNH", 71),
+            row("3", stamp + 9 * hour),
+            row("4", "", "CRH", 8),
+            row("5", stamp - 50),
+        ]
+        overall = observations(rows, date(2026, 12, 6))["overall"]
+        report = overall["pcrh_threshold"]
+        buckets = report["pending_at_age_hours"]["8"]
+        self.assertEqual(
+            sum(b["notes"] for b in buckets.values()),
+            overall["pending_at_age_hours"]["8"]["awaiting_first_decisive_status"],
+        )
+        self.assertEqual(
+            buckets["recorded_crossing_by_landmark"],
+            {"notes": 1, "first_crh_by_72h": 1, "first_crnh_by_72h": 0},
+        )
+        self.assertEqual(buckets["crossing_time_unknown"]["notes"], 2)
+        self.assertEqual(buckets["no_recorded_crossing_by_landmark"]["notes"], 1)
+        self.assertEqual(
+            report["crossed_by_24h_then_first_crh_by_72h"][
+                "median_minutes_from_crossing"
+            ],
+            60,
+        )
+
     def test_complete_weeks_deduplicate_notes_and_separate_status_changes(self):
         def row(note, day, first, hours, current):
             created = int(datetime(2026, 11, day, tzinfo=UTC).timestamp()) * 1000
@@ -92,21 +135,38 @@ class RatingLagTests(TestCase):
         )
         self.assertEqual(all_notes["share_of_14d_first_crh_seen_by_72h"], 0.5)
         self.assertEqual(all_notes["unusable_first_status_history"], 1)
-        self.assertEqual(all_notes["pending_at_age_hours"]["4"], {
-            "awaiting_first_decisive_status": 3, "first_crh_by_72h": 1, "first_crnh_by_72h": 1,
-        })
-        self.assertEqual(all_notes["pending_at_age_hours"]["12"], {
-            "awaiting_first_decisive_status": 2, "first_crh_by_72h": 1, "first_crnh_by_72h": 0,
-        })
+        self.assertEqual(
+            all_notes["pending_at_age_hours"]["4"],
+            {
+                "awaiting_first_decisive_status": 3,
+                "first_crh_by_72h": 1,
+                "first_crnh_by_72h": 1,
+            },
+        )
+        self.assertEqual(
+            all_notes["pending_at_age_hours"]["12"],
+            {
+                "awaiting_first_decisive_status": 2,
+                "first_crh_by_72h": 1,
+                "first_crnh_by_72h": 0,
+            },
+        )
         no_first = [
-            row("6", 15, "", None, "NMR"), row("7", 15, "", None, "CRH"),
-            row("8", 15, "", 1, "NMR"), row("9", 15, "CRNH", -1, "NMR"),
+            row("6", 15, "", None, "NMR"),
+            row("7", 15, "", None, "CRH"),
+            row("8", 15, "", 1, "NMR"),
+            row("9", 15, "CRNH", -1, "NMR"),
         ]
         blank = observations(no_first, date(2026, 12, 6))["overall"]
         self.assertEqual(blank["unusable_first_status_history"], 3)
-        self.assertEqual(blank["pending_at_age_hours"]["4"], {
-            "awaiting_first_decisive_status": 1, "first_crh_by_72h": 0, "first_crnh_by_72h": 0,
-        })
+        self.assertEqual(
+            blank["pending_at_age_hours"]["4"],
+            {
+                "awaiting_first_decisive_status": 1,
+                "first_crh_by_72h": 0,
+                "first_crnh_by_72h": 0,
+            },
+        )
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
             path = folder / "public-rating-lag.json"

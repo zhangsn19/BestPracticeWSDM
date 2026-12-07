@@ -52,6 +52,59 @@ class SnapshotTests(TestCase):
             row["helpfulness_levels_observed"], {"SOMEWHAT_HELPFUL": 1, "UNKNOWN": 2}
         )
 
+    def test_reverted_final_status_and_threshold_state_are_independent(self):
+        header = b"noteId\tcreatedAtMillis\tcurrentStatus\tfirstNonNMRStatus\ttimestampMillisOfFirstNonNMRStatus"
+        records = b"3\t1000\tNMR\tCRH\t2500\t-1500\n4\t1000\tNMR\t\t\t-1\n5\t1000\tNMR\t\t\t1250\n"
+        name = "noteStatusHistory/noteStatusHistory-00000.zip"
+        self.save(name, header + b"\ttimestampMillisAbovePcrhThreshold\n" + records)
+        rows = self.scan(["3", "4", "5", "9"])["notes"]
+        reverted = rows["3"]["published_status_history"]
+        self.assertTrue(reverted["ever_non_nmr"])
+        self.assertEqual(
+            (
+                reverted["current_status"],
+                reverted["first_non_nmr"],
+                reverted["pcrh_threshold"],
+            ),
+            ("NMR", "CRH", "previously_above"),
+        )
+        self.assertEqual(
+            reverted["first_pcrh_crossing_utc"], "1970-01-01T00:00:01.500+00:00"
+        )
+        self.assertIsNone(
+            rows["4"]["published_status_history"]["first_pcrh_crossing_utc"]
+        )
+        self.assertEqual(
+            rows["4"]["published_status_history"]["pcrh_threshold"], "cleared"
+        )
+        self.assertFalse(rows["5"]["published_status_history"]["ever_non_nmr"])
+        self.assertIsNone(rows["9"]["published_status_history"])
+        self.save(name, header + b"\n3\t1000\tNMR\tCRH\t2500\n")
+        old = self.scan(["3"])["notes"]["3"]["published_status_history"]
+        self.assertEqual(
+            (old["pcrh_threshold"], old["first_non_nmr"]), ("field_unavailable", "CRH")
+        )
+
+    def test_reconstructed_scores_keep_models_distinct_and_cannot_supply_status(self):
+        self.directory.mkdir(parents=True)
+        path = self.directory / "scored_notes.tsv"
+        header = "noteId\tcoreNoteFactor1\tcoreNoteIntercept\tgroupNoteFactor1\tgroupNoteIntercept\tcoreRaterFactor1\n"
+        path.write_text(header + "2\t0.0\t0.35\tNaN\t-0.02\t42\n3\t\t\t\t\t-1\n")
+        report = self.scan(["2", "3", "4"])
+        self.assertEqual(report["local_scorer_output"]["matched_note_ids"], 2)
+        self.assertEqual(
+            report["notes"]["2"]["reconstructed_note_scores_by_model"],
+            {"core": {"factor": 0.0, "intercept": 0.35}, "group": {"intercept": -0.02}},
+        )
+        self.assertIsNone(report["notes"]["2"]["published_status_history"])
+        self.assertEqual(report["notes"]["3"]["reconstructed_note_scores_by_model"], {})
+        self.assertIsNone(report["notes"]["4"]["reconstructed_note_scores_by_model"])
+        with path.open("a") as stream:
+            stream.write("2\t0\t0\t0\t0\t0\n")
+        bad = self.scan(["2"])
+        self.assertIn("scored_notes.tsv", bad["archive_errors"])
+        self.assertIsNone(bad["notes"]["2"]["reconstructed_note_scores_by_model"])
+
     def test_targets_in_first_column_across_chunks_and_without_final_newline(self):
         body = b"15\t1\t1\tHELPFUL\n2\t1\t1\tHELPFUL\t"
         body += b"x" * (2**20 - len(body) - 3)

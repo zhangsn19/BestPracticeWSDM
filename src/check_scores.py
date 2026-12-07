@@ -92,7 +92,7 @@ def public_report(notes):
         "statuses": dict(counts),
         "notes": rows,
         "rating_scope": "Up to the most recent 500 ratings per note. Totals require all counts in all three rater buckets of one model. Different models can include the same ratings.",
-        "note_factor": "The notes_written schema reports rater buckets and does not expose the note's own factor.",
+        "note_factor": "X returns rater buckets here. A Note's model-specific factor and intercept require scoring model output, such as coreNoteFactor1 and coreNoteIntercept in a dated scored_notes.tsv reconstruction.",
     }
 
 
@@ -186,7 +186,7 @@ if __name__ == "__main__":
 
         if any(not ARCHIVE_NAME.fullmatch(name) for name in args.fetch_archive):
             parser.error(
-                "--fetch-archive requires noteRatings/ratings-NNNNN.zip or notes/notes-NNNNN.zip"
+                "--fetch-archive expects a notes, ratings, or noteStatusHistory shard"
             )
     xurl_problem = check_xurl_ready()
     if xurl_problem:

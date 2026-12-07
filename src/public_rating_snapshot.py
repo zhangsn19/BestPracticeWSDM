@@ -1,5 +1,6 @@
 """Count distinct published raters for selected Note IDs in one dated X snapshot."""
 
+import csv
 import re
 import zlib
 from collections import Counter, defaultdict
@@ -10,12 +11,15 @@ from zipfile import BadZipFile, ZipFile
 
 import requests
 
+from public_status_archive import THRESHOLD, read_status, reconstructed_scores
 from quality import snowflake_timestamp
 
 VOTE_LEVELS = {b"HELPFUL", b"SOMEWHAT_HELPFUL", b"NOT_HELPFUL"}
 
 
-ARCHIVE_NAME = re.compile(r"(?:noteRatings/ratings|notes/notes)-[0-9]{5}\.zip")
+ARCHIVE_NAME = re.compile(
+    r"(?:noteRatings/ratings|notes/notes|noteStatusHistory/noteStatusHistory)-[0-9]{5}\.zip"
+)
 ARCHIVE_ERRORS = (
     BadZipFile,
     EOFError,
@@ -30,7 +34,9 @@ ARCHIVE_ERRORS = (
 def fetch_archive(directory, day, name):
     """Cache a dated X archive atomically. Target Note IDs never leave the local scan."""
     if not ARCHIVE_NAME.fullmatch(name):
-        raise ValueError("Expected an official relative ratings or notes ZIP name")
+        raise ValueError(
+            "Expected an official relative ratings, notes or status-history ZIP name"
+        )
     path = directory / name
     path.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://ton.twimg.com/birdwatch-public-data/{day:%Y/%m/%d}/{name}"
@@ -103,7 +109,7 @@ def fetch_archive(directory, day, name):
         temporary.unlink(missing_ok=True)
 
 
-def matching_rows(path, ids, fields):
+def matching_rows(path, ids, fields, optional=()):
     """Match IDs only in column zero. Consume the entire member so ZIP verifies its CRC."""
     pattern = re.compile(
         rb"^(?:" + b"|".join(n.encode("ascii") for n in ids) + rb")\t[^\n]*",
@@ -118,18 +124,21 @@ def matching_rows(path, ids, fields):
             if header[0] != "noteId":
                 raise ValueError("Expected noteId in column zero")
             indices = [header.index(name) for name in fields]
-            last = max(indices)
+            indices.extend(
+                header.index(name) if name in header else None for name in optional
+            )
+            last = max(i for i in indices if i is not None)
             tail = b""
             while block := stream.read(2**20):
                 data = tail + block
                 stop = data.rfind(b"\n") + 1
                 for match in pattern.finditer(data, 0, stop):
                     row = match[0].rstrip(b"\r").split(b"\t", last + 1)
-                    yield tuple(row[i] for i in indices)
+                    yield tuple(row[i] if i is not None else None for i in indices)
                 tail = data[stop:]
             if pattern.fullmatch(tail):
                 row = tail.rstrip(b"\r").split(b"\t", last + 1)
-                yield tuple(row[i] for i in indices)
+                yield tuple(row[i] if i is not None else None for i in indices)
 
 
 def merge_vote(votes, key, at, level):
@@ -183,6 +192,31 @@ def read_notes(path, ids):
     return {nid.decode("ascii") for (nid,) in matching_rows(path, ids, ("noteId",))}
 
 
+def read_status_history(path, ids):
+    fields = (
+        "noteId",
+        "createdAtMillis",
+        "currentStatus",
+        "firstNonNMRStatus",
+        "timestampMillisOfFirstNonNMRStatus",
+    )
+    statuses = {}
+    for values in matching_rows(path, ids, fields, optional=(THRESHOLD,)):
+        row = dict(
+            zip(
+                (*fields, THRESHOLD),
+                (v.decode("ascii") if v is not None else None for v in values),
+                strict=True,
+            )
+        )
+        value = read_status(row)
+        pid = row["noteId"]
+        if pid in statuses and statuses[pid] != value:
+            raise ValueError("Conflicting status history for a Note ID")
+        statuses[pid] = value
+    return statuses
+
+
 def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
     """A zero needs a complete ratings inventory and evidence the note is in this release."""
     ids = set(note_ids)
@@ -192,7 +226,9 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
         raise ValueError("The published ratings shard count must be positive")
     fetch = set(fetch)
     if any(not ARCHIVE_NAME.fullmatch(name) for name in fetch):
-        raise ValueError("Expected official relative ratings or notes ZIP names")
+        raise ValueError(
+            "Expected official relative ratings, notes or status-history ZIP names"
+        )
     directory = root / day.strftime("%Y/%m/%d")
     # The UTC release date bounds publication time. X withholds the last 48 hours.
     latest_cutoff = datetime.combine(day, datetime.min.time(), UTC) - timedelta(days=1)
@@ -201,7 +237,27 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
     scanned = set()
     errors = {}
     present = set()
+    status_records = {}
+    status_shards = []
     if eligible:
+        for path, local in read_shards(
+            directory,
+            day,
+            "noteStatusHistory",
+            fetch,
+            errors,
+            read_status_history,
+            eligible,
+        ):
+            status_shards.append(path.name)
+            for nid, value in local.items():
+                if nid in status_records and status_records[nid] != value:
+                    status_records[nid] = None
+                    errors["noteStatusHistory/" + path.name] = (
+                        "Conflicting status history"
+                    )
+                else:
+                    status_records[nid] = value
         for path, local in read_shards(
             directory, day, "noteRatings", fetch, errors, read_ratings, eligible
         ):
@@ -227,6 +283,15 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
             unproven -= found
             if not unproven:
                 break
+    # The scorer writes this file locally. Official download shards do not carry these columns.
+    score_path = directory / "scored_notes.tsv"
+    local_scores = {}
+    score_available = score_path.is_file()
+    if eligible and score_available:
+        try:
+            local_scores = reconstructed_scores(score_path, eligible)
+        except (OSError, ValueError, csv.Error) as exc:
+            errors[score_path.name] = type(exc).__name__
     results = {}
     for nid in sorted(ids, key=int):
         counts = levels.get(nid, {})
@@ -246,12 +311,20 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
             "published_raters": observed if status == "counted" else None,
             "observed_at_least": observed if counts else None,
             "helpfulness_levels_observed": dict(counts),
+            "published_status_history": status_records.get(nid),
+            "reconstructed_note_scores_by_model": local_scores.get(nid),
         }
     return {
         "snapshot_date_utc": day.isoformat(),
         "latest_possible_data_cutoff_exclusive": latest_cutoff.isoformat(),
         "published_ratings_shards": published_shards,
         "scanned_ratings_shards": sorted(scanned),
+        "scanned_status_shards": status_shards,
+        "local_scorer_output": {
+            "file": score_path.name if score_available else None,
+            "matched_note_ids": len(local_scores),
+            "scope": "Estimates from the local open-source scorer output stored under this input release date. Production scores and contest tie-breaks are measured by X.",
+        },
         "archive_errors": errors,
         "notes": results,
         "scope": "Distinct published participants in this snapshot, counted once per note. Deleted ratings may be absent. No Note Factor is published in these ratings.",
