@@ -6,6 +6,7 @@ from unittest import TestCase
 
 from public_draft_ranker import (
     FEATURES,
+    balanced_ranking,
     compare,
     evaluate,
     select_pairs,
@@ -42,6 +43,41 @@ class DraftRankingTests(TestCase):
         self.assertEqual(counts["structure_correct_on_disagreements"], 1)
         tied = writer_baseline(past, holdout, [0] * len(FEATURES))["counts"]
         self.assertEqual(tied["at_least_one_ranking_tied"], 1)
+
+    def test_balanced_score_requires_same_authors_in_opposite_directions(self):
+        weights = [1.0] + [0.0] * (len(FEATURES) - 1)
+        x = (self.a, self.b)
+        y = (
+            replace(self.b, post="two", writer=self.a.writer),
+            replace(self.a, post="two", writer=self.b.writer),
+        )
+        extra = (
+            replace(self.a, post="three", writer="third"),
+            replace(self.b, post="three"),
+        )
+        tie = (
+            replace(self.a, post="tie"),
+            replace(self.b, post="tie", summary=self.a.summary),
+        )
+        report = balanced_ranking([x, y, extra, tie], weights)
+        self.assertEqual(
+            (
+                report["candidate_posts"],
+                report["matched_posts"],
+                report["score_ties"],
+                report["unmatched_ranked_posts"],
+                report["author_pairs"],
+            ),
+            (4, 2, 1, 1, 1),
+        )
+        self.assertEqual((report["only_higher_crh"], report["only_lower_crh"]), (2, 0))
+        reversed_ratings = [
+            (replace(a, helpful=not a.helpful), replace(b, helpful=not b.helpful))
+            for a, b in (tie, extra, y, x)
+        ]
+        self.assertEqual(
+            balanced_ranking(reversed_ratings, weights)["only_lower_crh"], 2
+        )
 
     def test_selection_is_blind_and_ties_receive_half_credit(self):
         near = replace(self.a, note="3", at=14, summary="Yet another wording")

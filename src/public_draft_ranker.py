@@ -17,6 +17,7 @@ from public_length_pairs import LINK, extract, read_notes
 from quality import rate
 from rating_lag import enrolled_writers, statuses, tables
 from source_history import HOUR, periods
+from writer_crossover import author_blocks
 
 FEATURES = (
     "prose_characters",
@@ -67,7 +68,8 @@ def select_pairs(rows, *, different_text=True, minimum_gap_ms=0):
         candidates = (
             (a, b)
             for a, b in combinations(sorted(notes, key=lambda n: (n.at, n.note)), 2)
-            if a.writer != b.writer and minimum_gap_ms <= b.at - a.at <= HOUR
+            if a.writer != b.writer
+            and minimum_gap_ms <= b.at - a.at <= HOUR
             and (not different_text or a.summary != b.summary)
         )
         closest = min(
@@ -255,6 +257,31 @@ def writer_baseline(history, pairs, coefficients):
     }
 
 
+def balanced_ranking(pairs, coefficients):
+    ranked = []
+    for a, b in pairs:
+        delta = score(a.summary, a.sources, coefficients) - score(
+            b.summary, b.sources, coefficients
+        )
+        if abs(delta) >= 1e-9:
+            ranked.append((a, b) if delta > 0 else (b, a))
+    blocks = list(author_blocks(ranked, "public-ranker-crossover-v1"))
+    balanced = [pair for block in blocks for pair in block]
+    higher = sum(a.helpful for a, b in balanced)
+    lower = sum(b.helpful for a, b in balanced)
+    return {
+        "candidate_posts": len(pairs),
+        "score_ties": len(pairs) - len(ranked),
+        "matched_posts": len(balanced),
+        "unmatched_ranked_posts": len(ranked) - len(balanced),
+        "author_pairs": len({(x[0].writer, y[0].writer) for x, y in blocks}),
+        "higher_scored_crh": higher,
+        "lower_scored_crh": lower,
+        "only_higher_crh": sum(a.helpful and not b.helpful for a, b in balanced),
+        "only_lower_crh": sum(b.helpful and not a.helpful for a, b in balanced),
+    }
+
+
 def compare(rows, bounds):
     start, train_stop, split, stop = bounds
     history = [n for n in rows if start <= n.at < train_stop]
@@ -288,6 +315,20 @@ def compare(rows, bounds):
         "holdout": {
             **evaluate(holdout, coef),
             "writer_history_sensitivity": writer_baseline(history, holdout, coef),
+            "author_balanced_score": {
+                "method": "Match two held-out posts by the same two writers where the higher-scored author reverses. Match without replacement by post hash before reading outcomes. Repeat the matching within each subset.",
+                "all": balanced_ranking(holdout, coef),
+                "same_url_set": balanced_ranking(
+                    [(a, b) for a, b in holdout if set(a.sources) == set(b.sources)],
+                    coef,
+                ),
+                "first_two_weeks": balanced_ranking(
+                    [(a, b) for a, b in holdout if a.at < midpoint], coef
+                ),
+                "last_two_weeks": balanced_ranking(
+                    [(a, b) for a, b in holdout if a.at >= midpoint], coef
+                ),
+            },
         },
         "first_two_weeks": evaluate(
             [(a, b) for a, b in holdout if a.at < midpoint], coef

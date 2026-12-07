@@ -4,7 +4,6 @@ import argparse
 import json
 from collections import Counter, defaultdict
 from datetime import date
-from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,6 +11,7 @@ from public_draft_ranker import prose, select_pairs
 from public_length_pairs import read_notes
 from rating_lag import enrolled_writers, statuses, tables
 from source_history import HOUR, periods
+from writer_crossover import author_blocks
 
 
 def host_count(note):
@@ -36,31 +36,23 @@ def counts(pairs):
 
 
 def compare(pairs):
-    groups = defaultdict(lambda: defaultdict(list))
     all_pairs = []
     for a, b in pairs:
         na, nb = host_count(a), host_count(b)
         if na == nb:
             continue
         more, fewer = (a, b) if na > nb else (b, a)
-        groups[tuple(sorted((a.writer, b.writer)))][more.writer].append((more, fewer))
         all_pairs.append((more, fewer))
     balanced = []
     authors, blocks = Counter(), Counter()
 
-    def order(pair):
-        return sha256(("citation-crossover-v1/" + pair[0].post).encode()).digest()
-
-    for (a, b), by_author in groups.items():
-        left, right = sorted(by_author[a], key=order), sorted(by_author[b], key=order)
-        if not left or not right:
-            continue
-        group_delta = 0
-        for x, y in zip(left, right):
-            balanced.extend((x, y))
-            delta = sum(int(m.helpful) - int(f.helpful) for m, f in (x, y))
-            group_delta += delta
-            blocks["more" if delta > 0 else "fewer" if delta < 0 else "tie"] += 1
+    group_deltas = defaultdict(int)
+    for x, y in author_blocks(all_pairs, "citation-crossover-v1"):
+        balanced.extend((x, y))
+        delta = sum(int(m.helpful) - int(f.helpful) for m, f in (x, y))
+        group_deltas[x[0].writer, y[0].writer] += delta
+        blocks["more" if delta > 0 else "fewer" if delta < 0 else "tie"] += 1
+    for group_delta in group_deltas.values():
         authors[
             "more" if group_delta > 0 else "fewer" if group_delta < 0 else "tie"
         ] += 1
