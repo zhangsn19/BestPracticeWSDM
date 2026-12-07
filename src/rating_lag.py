@@ -11,6 +11,9 @@ from zipfile import ZipFile
 
 from quality import rating_label
 
+PENDING_AGES = (4, 8, 12, 24, 48)
+OBSERVED_AGES = sorted({*PENDING_AGES, 72, 84, 168, 336})
+
 
 def tables(archives, required):
     for path in archives:
@@ -74,17 +77,25 @@ def observations(rows, snapshot, api_writers=None):
         seen.add(row["noteId"])
         week = weeks[(created - start_ms) // week_ms]
         week["notes"] += 1
-        week["current_crh"] += rating_label(row["currentStatus"]) == "CRH"
-        if rating_label(row["firstNonNMRStatus"]) != "CRH":
-            continue
-        week["first_non_nmr_crh"] += 1
+        current = rating_label(row["currentStatus"])
+        week["current_crh"] += current == "CRH"
+        first = rating_label(row["firstNonNMRStatus"])
         stamp = row["timestampMillisOfFirstNonNMRStatus"]
-        delay = int(stamp) - created if stamp else -1
-        if delay < 0:
-            week["missing_first_crh_time"] += 1
+        if first not in ("CRH", "CRNH"):
+            if row["firstNonNMRStatus"] or stamp or current != "NMR":
+                week["unusable_first_status_history"] += 1
             continue
-        for hours in (24, 72, 84, 168, 336):
-            week[f"within_{hours}h"] += delay <= hours * hour_ms
+        week["first_non_nmr_crh"] += first == "CRH"
+        try:
+            delay = int(stamp) - created
+        except (TypeError, ValueError):
+            delay = -1
+        if delay < 0:
+            week["missing_first_crh_time"] += first == "CRH"
+            week["unusable_first_status_history"] += 1
+            continue
+        for hours in OBSERVED_AGES:
+            week[first, hours] += delay <= hours * hour_ms
 
     def result(counts):
         report = {
@@ -97,19 +108,29 @@ def observations(rows, snapshot, api_writers=None):
             )
         }
         report["first_non_nmr_crh_by_hour"] = {
-            str(h): counts[f"within_{h}h"] for h in (24, 72, 84, 168, 336)
+            str(h): counts["CRH", h] for h in (24, 72, 84, 168, 336)
         }
-        denominator = counts["within_336h"]
+        denominator = counts["CRH", 336]
         report["share_of_14d_first_crh_seen_by_72h"] = (
-            counts["within_72h"] / denominator if denominator else None
+            counts["CRH", 72] / denominator if denominator else None
         )
+        report["unusable_first_status_history"] = counts["unusable_first_status_history"]
+        usable = counts["notes"] - counts["unusable_first_status_history"]
+        report["pending_at_age_hours"] = {
+            str(h): {
+                "awaiting_first_decisive_status": usable - counts["CRH", h] - counts["CRNH", h],
+                "first_crh_by_72h": counts["CRH", 72] - counts["CRH", h],
+                "first_crnh_by_72h": counts["CRNH", 72] - counts["CRNH", h],
+            }
+            for h in PENDING_AGES
+        }
         return report
 
     report = {
         "snapshot_date": snapshot.isoformat(),
         "cohort_start_utc": start.isoformat(),
         "cohort_end_exclusive_utc": end.isoformat(),
-        "endpoint": "First non-NMR status is CRH within the indicated age. Later CRH following an initial CRNH is outside this endpoint.",
+        "endpoint": "First non-NMR status at the indicated note age. Pending cohorts have usable history and no recorded first CRH or CRNH by that age. Follow-up counts first CRH and first CRNH through 72 hours, regardless of subsequent changes.",
         "population": "Public X status-history notes, all writers together.",
         "overall": result(sum(weeks, Counter())),
         "weeks": [

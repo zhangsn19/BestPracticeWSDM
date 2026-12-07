@@ -91,6 +91,22 @@ class RatingLagTests(TestCase):
             (4, 3, 1),
         )
         self.assertEqual(all_notes["share_of_14d_first_crh_seen_by_72h"], 0.5)
+        self.assertEqual(all_notes["unusable_first_status_history"], 1)
+        self.assertEqual(all_notes["pending_at_age_hours"]["4"], {
+            "awaiting_first_decisive_status": 3, "first_crh_by_72h": 1, "first_crnh_by_72h": 1,
+        })
+        self.assertEqual(all_notes["pending_at_age_hours"]["12"], {
+            "awaiting_first_decisive_status": 2, "first_crh_by_72h": 1, "first_crnh_by_72h": 0,
+        })
+        no_first = [
+            row("6", 15, "", None, "NMR"), row("7", 15, "", None, "CRH"),
+            row("8", 15, "", 1, "NMR"), row("9", 15, "CRNH", -1, "NMR"),
+        ]
+        blank = observations(no_first, date(2026, 12, 6))["overall"]
+        self.assertEqual(blank["unusable_first_status_history"], 3)
+        self.assertEqual(blank["pending_at_age_hours"]["4"], {
+            "awaiting_first_decisive_status": 1, "first_crh_by_72h": 0, "first_crnh_by_72h": 0,
+        })
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)
             path = folder / "public-rating-lag.json"
