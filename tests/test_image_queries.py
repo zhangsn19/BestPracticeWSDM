@@ -1,13 +1,15 @@
 import json
 from argparse import Namespace
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import compete
+import public_evidence_retry as retry
 import public_image_query as query
 import replay_image_queries as replay
 import rsi
@@ -35,6 +37,101 @@ class ImageQueryTests(TestCase):
         )
         self.url = "https://town.example/opening"
         self.draft = "The timetable gives a different opening date. " + self.url
+
+    def test_quality_image_retry_keeps_assignments_and_requires_retrieved_citation(
+        self,
+    ):
+        with (
+            TemporaryDirectory() as tmp,
+            patch("compete.time.time", return_value=self.now),
+        ):
+            root = Path(tmp)
+            db = rsi.connect(root / "writer.db")
+            self.addCleanup(db.close)
+            compete.initialize(db)
+            trial = replace(rsi.policy(db, "fixture", mode="public"), phase="quality")
+            posts = []
+            for i, initial in enumerate(
+                [*retry.OUTCOMES, "NO NOTE NEEDED", retry.OUTCOMES[1]]
+            ):
+                original = self.post.post.model_copy(update={"post_id": str(i)})
+                if i == 3:
+                    original.media = []
+                post = self.post.model_copy(update={"post": original})
+                posts.append(post)
+                db.execute(
+                    "INSERT INTO public_feed_impressions VALUES(?,?,?,10)",
+                    (str(i), self.now, original.created_at.timestamp()),
+                )
+                compete.remember(
+                    db,
+                    "public",
+                    post,
+                    trial,
+                    (compete.Draft(initial), None, None, compete.Draft("skipped")),
+                    assignment="challenger",
+                    quality_image_retry=True,
+                )
+            pending = retry.pending_quality_images(db, trial.model, self.now)
+            arms = {p: arm for p, _, arm, _ in pending}
+            self.assertEqual(set(arms), {"0", "1"})
+            self.assertFalse(
+                retry.pending_quality_images(db, trial.model, self.now + 8 * 3600)
+            )
+
+            def research(post, log, policy, **kwargs):
+                pid = post.post.post_id
+                self.assertEqual(policy, query.policies_for(trial.incumbent)[arms[pid]])
+                note = ProposedMisleadingNote(
+                    post_id=pid, note_text=self.draft, misleading_tags=[]
+                )
+                links = (self.url,) if pid == "0" else ("https://unrelated.example/",)
+                return compete.Draft("positive", note, 0.25, True, research_urls=links)
+
+            flush = Mock()
+
+            def run(visible):
+                return retry.run(
+                    db,
+                    trial.model,
+                    visible,
+                    2,
+                    root / "events",
+                    research,
+                    flush,
+                    compete.START,
+                    compete.END,
+                    quality_images=True,
+                )
+
+            self.assertEqual(run([]), 0)
+            self.assertEqual(run(posts), 2)
+            self.assertEqual(run(posts), 0)
+            flush.assert_called_once()
+            self.assertEqual(
+                dict(db.execute("SELECT post,outcome FROM public_evidence_retry")),
+                {"0": "positive", "1": "NO RETRIEVED CITATION"},
+            )
+            db.execute(
+                "UPDATE submissions SET stage='confirmed',note_id='99',receipt_digest=draft_digest"
+            )
+            digest = sha256(self.draft.encode()).hexdigest()
+            retry.observe_rating(db, "0", "other text", 73 * 3600, "CRH")
+            retry.observe_rating(db, "0", digest, 73 * 3600, "NMR")
+            rows = retry.results(db, compete.START, compete.END, self.now + 73 * 3600)
+            self.assertTrue(
+                all(
+                    r["serving_sample"] == "quality_challenger"
+                    and r["comparison"] == "quality_image_query"
+                    for r in rows
+                )
+            )
+            self.assertEqual(sum(r.get("exact_nmr_at_72h", 0) for r in rows), 1)
+            self.assertEqual(sum(r["confirmed"] for r in rows), 1)
+            original = compete.quality.summary(db, trial.generation, "public")[
+                "challenger"
+            ]
+            self.assertEqual((original["assigned"], original["reserved"]), (4, 0))
 
     @patch("note_writer.write_note.get_grok_search_json_response")
     def test_images_only_affect_query_planner_when_writer_media_is_fixed(self, model):

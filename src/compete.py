@@ -685,7 +685,7 @@ def assigned_process(post, log, trial, mode, arm, corpus, *, assess_draft=None):
 
 def remember(
     db, mode, post, trial, result, work_key=None, assignment=None, learn=False,
-    *, shadow_pending=False,
+    *, shadow_pending=False, quality_image_retry=False,
 ):
     initial, alternate, arm, decision = result
     post_id = post.post.post_id
@@ -762,6 +762,9 @@ def remember(
                     ),
                 ),
             )
+            if (quality_image_retry and public_window is not None and trial.phase == "quality"
+                    and decision.outcome == "skipped"):
+                public_evidence_retry.enroll_quality_image(db, post, trial, assignment, initial.outcome, now)
         if shadow_pending:
             rsi.observe(db, trial, post_id, initial.outcome, "shadow_pending")
         elif alternate and trial.phase != author_context.PHASE:
@@ -961,6 +964,8 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
         missing.update(row[0] for row in public_evidence_retry.pending(db, args.model, now))
         if recheck_shadows:
             missing.update(row[0] for row in public_evidence_retry.pending_shadow_rechecks(db, args.model, now))
+    if getattr(args, "public_quality_image_retry", False) and not args.public_corpus and now < END:
+        missing.update(row[0] for row in public_evidence_retry.pending_quality_images(db, args.model, now))
     missing.update(replay_recheck.pending_public_revisions(
         db, args.model, getattr(args, "public_revision_inputs", {}), now))
     if trait := getattr(args, "public_revision_criterion", None):
@@ -1559,6 +1564,7 @@ def batch(db, args):
                     assigned_jobs.get(job),
                     learn,
                     shadow_pending=needs_shadow,
+                    quality_image_retry=getattr(args, "public_quality_image_retry", False),
                 )
                 record(
                     args.log,
@@ -1635,10 +1641,11 @@ def batch(db, args):
     recheck_shadows = getattr(args, "public_shadow_recheck", False)
     if mode == "public" and not args.public_corpus and time.time() < END:
         spare = args.posts - len(candidates)
-        if recheck_shadows or reader_query or getattr(args, "public_evidence_retry", False):
+        quality_images = getattr(args, "public_quality_image_retry", False)
+        if quality_images or recheck_shadows or reader_query or getattr(args, "public_evidence_retry", False):
             spare -= public_evidence_retry.run(
                 db, args.model, posts, min(args.workers, spare), args.log, assess_draft, flush, START, END,
-                reader_query=reader_query, recheck_shadows=recheck_shadows,
+                reader_query=reader_query, recheck_shadows=recheck_shadows, quality_images=quality_images,
             )
         reserved = getattr(args, "public_revision_inputs", {})
         if reserved and spare > 0 and time.time() < END:
@@ -1770,6 +1777,7 @@ def run(args):
             public_revision_criterion=args.public_revision_criterion,
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
             public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
+            public_quality_image_retry=getattr(args,"public_quality_image_retry",False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             public_record_shadow=getattr(args,"public_record_shadow",False),
             image_query_recheck_candidates=len(args.image_query_cases),
@@ -1857,6 +1865,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--public-evidence-retry", action="store_true",
                         help="Compare fresh searches on still-eligible public posts whose serving attempt lacked evidence.")
+    parser.add_argument("--public-quality-image-retry", action="store_true",
+                        help="Enable evidence retries and compare text and image query planning on new completed quality assignments with an unresolved evidence gap.")
     parser.add_argument("--public-reader-query-retry", action="store_true",
                         help="Enable public evidence retries and compare query planning with and without reader clues on eligible arrivals.")
     parser.add_argument("--public-shadow-recheck", action="store_true",

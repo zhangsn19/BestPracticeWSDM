@@ -9,9 +9,15 @@ from dataclasses import replace
 from hashlib import sha256
 from urllib.parse import urldefrag
 
+import public_image_query
 import rsi
 from iterate import record
-from note_writer.write_note import READER_QUERY_RECIPE, URL_PATTERN, reader_suggestions
+from note_writer.write_note import (
+    READER_QUERY_RECIPE,
+    URL_PATTERN,
+    attached_images,
+    reader_suggestions,
+)
 from quality import PUBLIC_AGE, rate, rating_label
 
 TRIAL = "public_evidence_retry_v1"
@@ -22,6 +28,7 @@ COMPARISONS = {
     **dict.fromkeys(ORIGINAL_ARMS, "evidence_search"),
     **dict.fromkeys(QUERY_ARMS, "reader_query"),
     SHADOW_RECHECK: "shadow_reproduction",
+    **dict.fromkeys(public_image_query.ARMS, "quality_image_query"),
 }
 OUTCOMES = ("DRAFT FAILED EVIDENCE CHECK", "NOT ENOUGH EVIDENCE")
 GUIDANCE = (
@@ -128,6 +135,43 @@ def enroll(db, model, now, reader_contexts=None):
             )
 
 
+def enroll_quality_image(db, post, trial, assignment, initial, now):
+    """Assign a fresh search after the original quality arm has finished without a Note."""
+    if (
+        assignment not in ("incumbent", "challenger")
+        or initial not in OUTCOMES
+        or not 0 <= now - post.post.created_at.timestamp() < 8 * 3600
+        or not attached_images(post)
+    ):
+        return
+    pid = post.post.post_id
+    sample = "quality_" + assignment
+    # A stable allocation survives restarts and is independent of the first draft score.
+    key = f"quality_image_query/{trial.model}/{trial.generation}/{pid}"
+    arm = public_image_query.ARMS[sha256(key.encode()).digest()[0] % 2]
+    db.execute(
+        """INSERT OR IGNORE INTO public_evidence_retry(post,generation,initial,arm,enrolled,serving_sample)
+           VALUES(?,?,?,?,?,?)""",
+        (pid, trial.generation, initial, arm, now, sample),
+    )
+
+
+def pending_quality_images(db, model, now):
+    return db.execute(
+        """SELECT c.post,c.generation,c.arm,e.incumbent
+           FROM public_evidence_retry c JOIN experiments e USING(generation)
+           JOIN quality_assignments a ON a.generation=c.generation AND a.post=c.post AND a.mode='public'
+             AND a.outcome='skipped' AND c.serving_sample='quality_'||a.arm
+           JOIN public_feed_impressions i ON i.post=c.post AND i.created>? AND i.created<=?
+           JOIN work w ON w.post=c.post AND w.mode='public/'||e.model AND w.retry_at IS NULL
+           WHERE e.model=? AND e.mode='public' AND c.arm IN (?,?)
+             AND (c.outcome IS NULL OR c.outcome='error') AND c.retry_at<=?
+             AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.post=c.post AND s.mode='public')
+           ORDER BY i.created,c.post""",
+        (now - 8 * 3600, now, model, *public_image_query.ARMS, now),
+    ).fetchall()
+
+
 def policy_for(base, arm):
     if arm == "repeat":
         return base
@@ -198,6 +242,7 @@ def run(
     *,
     reader_query=False,
     recheck_shadows=False,
+    quality_images=False,
 ):
     now = time.time()
     if now >= end:
@@ -243,6 +288,19 @@ def run(
                 choices.append((current[pid], generation, SHADOW_RECHECK, policy))
                 if len(choices) >= limit:
                     break
+    if quality_images and len(choices) < limit:
+        for pid, generation, arm, base in pending_quality_images(db, model, now):
+            if pid in current and attached_images(current[pid]):
+                choices.append(
+                    (
+                        current[pid],
+                        generation,
+                        arm,
+                        public_image_query.policies_for(base)[arm],
+                    )
+                )
+                if len(choices) >= limit:
+                    break
     if not choices:
         return 0
     with ThreadPoolExecutor(max_workers=len(choices)) as pool:
@@ -275,6 +333,8 @@ def run(
             found, cited = (
                 source_evidence(draft) if draft and outcome != "error" else (None, None)
             )
+            if outcome == "positive" and arm in public_image_query.ARMS and not cited:
+                outcome = "NO RETRIEVED CITATION"
             generated = bool(draft and (draft.generated or draft.note is not None))
             created = post.post.created_at.timestamp()
             if done >= end or done - created >= 8 * 3600:
