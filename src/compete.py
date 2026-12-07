@@ -46,8 +46,8 @@ from data_models import ProposedMisleadingNote
 from funnel import public_intake, public_yield
 from iterate import evaluate, record
 from note_writer.llm_util import model_api_key
+from note_writer.source_records import citation_links
 from note_writer.write_note import (
-    URL_PATTERN,
     attached_images,
     reader_suggestions,
     research_post_and_write_note,
@@ -312,6 +312,7 @@ def sync(db, log, mode):
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
         metrics["public_image_query_rechecks"] = replay_recheck.public_revision_results(db, public_image_query.RECHECK)
+        metrics["public_citation_rechecks"] = replay_recheck.public_revision_results(db, public_image_query.CITATION_RECHECK)
         metrics["public_record_shadow"] = public_record_shadow.summary(db, time.time())
         metrics["observed_status_history"] = quality.public_status_history(db)
         metrics["public_media_yield"] = public_media.summarize(db, log, START, END, time.time())
@@ -446,6 +447,7 @@ class Draft:
     generated: bool = False
     failed_evidence: str | None = None
     research_urls: tuple[str, ...] = ()
+    all_citations_opened: bool = False
 
 
 def assess(
@@ -529,9 +531,11 @@ def assess(
         else:
             outcome = "positive" if score > 0 else "nonpositive"
     verification = {}
+    all_citations_opened = False
     if result.note or outcome == "DRAFT FAILED EVIDENCE CHECK":
-        cited = {urldefrag(u).url for u in URL_PATTERN.findall(text or "")}
+        cited = {urldefrag(u).url for u in citation_links(text or "")}
         opened = {urldefrag(u).url for u in page_actions}
+        all_citations_opened = bool(result.note and cited and cited <= opened)
         verification = {
             "cited_urls": len(cited),
             "reported_page_action_urls": len(opened),
@@ -580,6 +584,7 @@ def assess(
         bool(text),
         text if outcome == "DRAFT FAILED EVIDENCE CHECK" else None,
         tuple(research_urls),
+        all_citations_opened,
     )
 
 
@@ -966,6 +971,7 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
             missing.update(row[0] for row in public_evidence_retry.pending_shadow_rechecks(db, args.model, now))
     if getattr(args, "public_quality_image_retry", False) and not args.public_corpus and now < END:
         missing.update(row[0] for row in public_evidence_retry.pending_quality_images(db, args.model, now))
+        missing.update(public_image_query.legacy_citation_cases(db, args.model, now))
     missing.update(replay_recheck.pending_public_revisions(
         db, args.model, getattr(args, "public_revision_inputs", {}), now))
     if trait := getattr(args, "public_revision_criterion", None):
@@ -1247,20 +1253,27 @@ def run_public_revision(db, args, posts, cases, phase, *, assess_draft=None):
     return 0
 
 
-def recheck_image_query(db, args, posts, assess_draft):
-    selected = public_image_query.pending(db, args.model, args.image_query_cases, posts, time.time())
+def recheck_image_query(db, args, posts, assess_draft, *, legacy_citation=False):
+    now = time.time()
+    phase = public_image_query.CITATION_RECHECK if legacy_citation else public_image_query.RECHECK
+    cases = (public_image_query.legacy_citation_cases(db, args.model, now) if legacy_citation
+             else {pid: (*case, "image_plan") for pid, case in args.image_query_cases.items()})
+    selected = public_image_query.pending(db, args.model, cases, posts, now, phase=phase)
     if not selected:
         return 0
-    post, generation, policy = selected
-    phase = public_image_query.RECHECK
-    arm = phase + "/image_plan"
+    post, generation, policy, variant = selected
+    arm = phase + "/" + variant
     draft = assess_draft(post, args.log, policy, mode="public", trace_stage=arm)
     if draft.outcome == "positive":
         if (not draft.note or draft.note.post_id != post.post.post_id or draft.score is None
                 or not math.isfinite(draft.score) or draft.score <= 0):
             draft = Draft("error", generated=draft.generated)
-        elif not public_evidence_retry.source_evidence(draft)[1]:
-            draft = Draft("NO RETRIEVED CITATION", generated=True)
+        else:
+            cited = public_evidence_retry.source_evidence(draft)[1]
+            if legacy_citation and not public_evidence_retry.publication_route(draft, cited):
+                draft = Draft("NO CHECKED CITATION", generated=True)
+            elif not legacy_citation and not cited:
+                draft = Draft("NO RETRIEVED CITATION", generated=True)
     if time.time() >= END or time.time() - post.post.created_at.timestamp() >= 8 * 3600:
         draft = Draft("expired", generated=draft.generated)
     trial = rsi.Trial(generation, args.model, policy, "", phase)
@@ -1659,6 +1672,8 @@ def batch(db, args):
                 spare -= run_public_revision(db, args, posts, cases, public_revision_trial.PHASE, assess_draft=assess_draft)
         if spare > 0 and getattr(args, "image_query_cases", None) and time.time() < END:
             spare -= recheck_image_query(db, args, posts, assess_draft)
+        if spare > 0 and quality_images and time.time() < END:
+            spare -= recheck_image_query(db, args, posts, assess_draft, legacy_citation=True)
         if shadow_enabled and spare > 0 and available == len(candidates):
             job = args.record_shadow_job
             if job is not None and job.done():

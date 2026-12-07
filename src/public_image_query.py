@@ -11,6 +11,7 @@ from retry_yield import read_events
 ARMS = ("text_plan", "image_plan")
 STUDY = "image_query_replay"
 RECHECK = "public_image_query_recheck"
+CITATION_RECHECK = "public_citation_recheck"
 
 
 def policies_for(base):
@@ -92,7 +93,32 @@ def inputs(db, model, path):
     }
 
 
-def pending(db, model, candidates, posts, now):
+def legacy_citation_cases(db, model, now):
+    """Fresh checks for positives withheld solely by the former planner-URL rule."""
+    return {
+        pid: (generation, policies_for(base)[arm], arm)
+        for pid, generation, base, arm in db.execute(
+            """SELECT c.post,c.generation,e.incumbent,c.arm FROM public_evidence_retry c
+                   JOIN experiments e USING(generation)
+                   JOIN public_feed_impressions i ON i.post=c.post AND i.created>? AND i.created<=?
+                   WHERE e.mode='public' AND e.model=? AND c.arm IN (?,?)
+                     AND c.citation_policy IS NULL AND c.outcome='NO RETRIEVED CITATION'
+                     AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.post=c.post AND s.mode='public')
+                     AND NOT EXISTS(SELECT 1 FROM work w WHERE w.post=c.post AND w.mode=?
+                                    AND (w.retry_at IS NULL OR w.retry_at>?))""",
+            (
+                now - 8 * 3600,
+                now,
+                model,
+                *ARMS,
+                "public/" + model + "/" + CITATION_RECHECK,
+                now,
+            ),
+        )
+    }
+
+
+def pending(db, model, candidates, posts, now, *, phase=RECHECK):
     key = "public/" + model
     for post in sorted(posts, key=lambda item: item.post.created_at):
         pid = post.post.post_id
@@ -101,7 +127,6 @@ def pending(db, model, candidates, posts, now):
             or not 0 <= now - post.post.created_at.timestamp() < 8 * 3600
         ):
             continue
-        generation, policy = candidates[pid]
         eligible = db.execute(
             """
             SELECT 1 FROM work w JOIN public_feed_impressions i ON w.post=i.post
@@ -115,8 +140,8 @@ def pending(db, model, candidates, posts, now):
               AND NOT EXISTS(SELECT 1 FROM public_shadow_rechecks c WHERE c.post=w.post AND (c.outcome IS NULL OR c.outcome='error'))
               AND NOT EXISTS(SELECT 1 FROM work r WHERE r.post=w.post AND r.mode=? AND (r.retry_at IS NULL OR r.retry_at>?))
         """,
-            (key, pid, now - 8 * 3600, now, model, key + "/" + RECHECK, now),
+            (key, pid, now - 8 * 3600, now, model, key + "/" + phase, now),
         ).fetchone()
         if eligible:
-            return post, generation, policy
+            return (post, *candidates[pid])
     return None

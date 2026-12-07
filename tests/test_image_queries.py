@@ -38,7 +38,7 @@ class ImageQueryTests(TestCase):
         self.url = "https://town.example/opening"
         self.draft = "The timetable gives a different opening date. " + self.url
 
-    def test_quality_image_retry_keeps_assignments_and_requires_retrieved_citation(
+    def test_quality_image_retry_keeps_assignments_and_checks_citation_routes(
         self,
     ):
         with (
@@ -52,7 +52,12 @@ class ImageQueryTests(TestCase):
             trial = replace(rsi.policy(db, "fixture", mode="public"), phase="quality")
             posts = []
             for i, initial in enumerate(
-                [*retry.OUTCOMES, "NO NOTE NEEDED", retry.OUTCOMES[1]]
+                [
+                    *retry.OUTCOMES,
+                    "NO NOTE NEEDED",
+                    retry.OUTCOMES[1],
+                    retry.OUTCOMES[1],
+                ]
             ):
                 original = self.post.post.model_copy(update={"post_id": str(i)})
                 if i == 3:
@@ -74,7 +79,7 @@ class ImageQueryTests(TestCase):
                 )
             pending = retry.pending_quality_images(db, trial.model, self.now)
             arms = {p: arm for p, _, arm, _ in pending}
-            self.assertEqual(set(arms), {"0", "1"})
+            self.assertEqual(set(arms), {"0", "1", "4"})
             self.assertFalse(
                 retry.pending_quality_images(db, trial.model, self.now + 8 * 3600)
             )
@@ -86,7 +91,14 @@ class ImageQueryTests(TestCase):
                     post_id=pid, note_text=self.draft, misleading_tags=[]
                 )
                 links = (self.url,) if pid == "0" else ("https://unrelated.example/",)
-                return compete.Draft("positive", note, 0.25, True, research_urls=links)
+                return compete.Draft(
+                    "positive",
+                    note,
+                    0.25,
+                    True,
+                    research_urls=links,
+                    all_citations_opened=pid == "4",
+                )
 
             flush = Mock()
 
@@ -95,7 +107,7 @@ class ImageQueryTests(TestCase):
                     db,
                     trial.model,
                     visible,
-                    2,
+                    3,
                     root / "events",
                     research,
                     flush,
@@ -105,12 +117,12 @@ class ImageQueryTests(TestCase):
                 )
 
             self.assertEqual(run([]), 0)
-            self.assertEqual(run(posts), 2)
+            self.assertEqual(run(posts), 3)
             self.assertEqual(run(posts), 0)
-            flush.assert_called_once()
+            self.assertEqual(flush.call_count, 2)
             self.assertEqual(
                 dict(db.execute("SELECT post,outcome FROM public_evidence_retry")),
-                {"0": "positive", "1": "NO RETRIEVED CITATION"},
+                {"0": "positive", "1": "NO CHECKED CITATION", "4": "positive"},
             )
             db.execute(
                 "UPDATE submissions SET stage='confirmed',note_id='99',receipt_digest=draft_digest"
@@ -127,11 +139,76 @@ class ImageQueryTests(TestCase):
                 )
             )
             self.assertEqual(sum(r.get("exact_nmr_at_72h", 0) for r in rows), 1)
-            self.assertEqual(sum(r["confirmed"] for r in rows), 1)
+            self.assertEqual(sum(r["confirmed"] for r in rows), 2)
+            self.assertTrue(
+                all(r["citation_policy"] == "planner_or_verifier" for r in rows)
+            )
+            self.assertEqual(sum(r["positive_via_verifier_pages"] for r in rows), 1)
+            # Only an old rejection can receive this fresh check. Preserve its original arm and decision.
+            args = Namespace(model=trial.model, log=root / "events")
+            self.assertEqual(query.legacy_citation_cases(db, trial.model, self.now), {})
+            db.execute(
+                "UPDATE public_evidence_retry SET citation_policy=NULL,outcome='NO RETRIEVED CITATION' WHERE post='1'"
+            )
+            with patch("compete.flush") as send:
+                self.assertEqual(
+                    compete.recheck_image_query(
+                        db, args, [], research, legacy_citation=True
+                    ),
+                    0,
+                )
+                self.assertEqual(
+                    compete.recheck_image_query(
+                        db, args, posts, research, legacy_citation=True
+                    ),
+                    1,
+                )
+                self.assertEqual(
+                    compete.recheck_image_query(
+                        db, args, posts, research, legacy_citation=True
+                    ),
+                    0,
+                )
+                send.assert_not_called()
+            self.assertEqual(
+                db.execute(
+                    "SELECT outcome FROM public_evidence_retry WHERE post='1'"
+                ).fetchone()[0],
+                "NO RETRIEVED CITATION",
+            )
             original = compete.quality.summary(db, trial.generation, "public")[
                 "challenger"
             ]
-            self.assertEqual((original["assigned"], original["reserved"]), (4, 0))
+            self.assertEqual((original["assigned"], original["reserved"]), (5, 0))
+
+    def test_open_actions_must_cover_every_final_citation_on_a_verified_draft(self):
+        second = "https://town.example/calendar?year=2026"
+        note = ProposedMisleadingNote(
+            post_id=self.post.post.post_id,
+            note_text=self.draft + " (" + second + ").",
+            misleading_tags=[],
+        )
+        result = Mock(note=note, error=None)
+        with TemporaryDirectory() as tmp, patch("compete.evaluate", return_value=0.5):
+            for opened, expected in [
+                ([self.url], False),
+                ([self.url, second + "#dates"], True),
+                ([self.url, second.replace("2026", "2025")], False),
+            ]:
+
+                def research(item, opened=opened, **kwargs):
+                    kwargs["verification_actions"].extend(opened)
+                    return result
+
+                with patch(
+                    "compete.research_post_and_write_note", side_effect=research
+                ):
+                    self.assertEqual(
+                        compete.assess(
+                            self.post, Path(tmp) / "events"
+                        ).all_citations_opened,
+                        expected,
+                    )
 
     @patch("note_writer.write_note.get_grok_search_json_response")
     def test_images_only_affect_query_planner_when_writer_media_is_fixed(self, model):

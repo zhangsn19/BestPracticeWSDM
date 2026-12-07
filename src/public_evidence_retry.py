@@ -12,9 +12,9 @@ from urllib.parse import urldefrag
 import public_image_query
 import rsi
 from iterate import record
+from note_writer.source_records import citation_links
 from note_writer.write_note import (
     READER_QUERY_RECIPE,
-    URL_PATTERN,
     attached_images,
     reader_suggestions,
 )
@@ -48,6 +48,8 @@ def initialize(db):
         row[1] for row in db.execute("PRAGMA table_info(public_evidence_retry)")
     }
     for column, dtype in (
+        ("citation_policy", "TEXT"),
+        ("publication_route", "TEXT"),
         ("frozen_clues", "TEXT"),
         ("returned_source", "INTEGER"),
         ("verified_citing_source", "INTEGER"),
@@ -150,8 +152,8 @@ def enroll_quality_image(db, post, trial, assignment, initial, now):
     key = f"quality_image_query/{trial.model}/{trial.generation}/{pid}"
     arm = public_image_query.ARMS[sha256(key.encode()).digest()[0] % 2]
     db.execute(
-        """INSERT OR IGNORE INTO public_evidence_retry(post,generation,initial,arm,enrolled,serving_sample)
-           VALUES(?,?,?,?,?,?)""",
+        """INSERT OR IGNORE INTO public_evidence_retry(post,generation,initial,arm,enrolled,serving_sample,citation_policy)
+           VALUES(?,?,?,?,?,?,'planner_or_verifier')""",
         (pid, trial.generation, initial, arm, now, sample),
     )
 
@@ -192,8 +194,16 @@ def policy_for(base, arm):
 
 def source_evidence(draft):
     returned = {urldefrag(url).url for url in draft.research_urls}
-    cited = URL_PATTERN.findall(draft.note.note_text) if draft.note else ()
+    cited = citation_links(draft.note.note_text) if draft.note else ()
     return bool(returned), any(urldefrag(url).url in returned for url in cited)
+
+
+def publication_route(draft, cites_planner_source):
+    if cites_planner_source:
+        return "preliminary_source"
+    if draft.all_citations_opened:
+        return "all_citations_opened_by_verifier"
+    return None
 
 
 def enroll_shadow_rechecks(db, model, now):
@@ -333,8 +343,11 @@ def run(
             found, cited = (
                 source_evidence(draft) if draft and outcome != "error" else (None, None)
             )
-            if outcome == "positive" and arm in public_image_query.ARMS and not cited:
-                outcome = "NO RETRIEVED CITATION"
+            route = None
+            if outcome == "positive" and arm in public_image_query.ARMS:
+                route = publication_route(draft, cited)
+                if route is None:
+                    outcome = "NO CHECKED CITATION"
             generated = bool(draft and (draft.generated or draft.note is not None))
             created = post.post.created_at.timestamp()
             if done >= end or done - created >= 8 * 3600:
@@ -358,6 +371,12 @@ def run(
                         pid,
                     ),
                 )
+                if arm in public_image_query.ARMS:
+                    db.execute(
+                        """UPDATE public_evidence_retry SET citation_policy='planner_or_verifier',
+                               publication_route=? WHERE post=?""",
+                        (route if outcome == "positive" else None, pid),
+                    )
                 if done < end:
                     db.execute(
                         """INSERT INTO public_attempts VALUES(?,?,?)
@@ -474,16 +493,18 @@ def results(db, start, end, now):
         submitted_at,
         returned,
         cited,
+        citation_policy,
+        route,
     ) in db.execute(
         """
         SELECT c.initial,c.serving_sample,c.arm,c.enrolled,i.created,c.outcome,c.generated,s.stage,
-               c.exact_rating_72h,s.rating,s.at,c.returned_source,c.verified_citing_source
+               c.exact_rating_72h,s.rating,s.at,c.returned_source,c.verified_citing_source,c.citation_policy,c.publication_route
         FROM (
             SELECT initial,serving_sample,arm,enrolled,outcome,generated,exact_rating_72h,returned_source,
-                   verified_citing_source,post,generation FROM public_evidence_retry
+                   verified_citing_source,post,generation,citation_policy,publication_route FROM public_evidence_retry
             UNION ALL
             SELECT initial,'paired',?,enrolled,outcome,generated,exact_rating_72h,returned_source,
-                   verified_citing_source,post,generation FROM public_shadow_rechecks
+                   verified_citing_source,post,generation,NULL,NULL FROM public_shadow_rechecks
         ) c JOIN public_feed_impressions i USING(post)
         LEFT JOIN submissions s ON s.mode='public' AND c.post=s.post AND s.generation=c.generation
           AND s.arm=?||'/'||c.arm
@@ -491,7 +512,19 @@ def results(db, start, end, now):
         (SHADOW_RECHECK, TRIAL),
     ):
         period = "before_scoring" if enrolled < start else "scoring_window"
-        counts, grades, reasons = groups[period, initial, sample, arm]
+        rule = (
+            (citation_policy or "preliminary_only")
+            if arm in public_image_query.ARMS
+            else ""
+        )
+        counts, grades, reasons = groups[period, initial, sample, arm, rule]
+        if rule:
+            counts["verified_positive_prechecks"] += int(
+                outcome in ("positive", "NO CHECKED CITATION", "NO RETRIEVED CITATION")
+            )
+            counts["positive_via_verifier_pages"] += int(
+                route == "all_citations_opened_by_verifier"
+            )
         counts.update(
             assigned=1,
             attempted=int(outcome is not None),
@@ -529,6 +562,7 @@ def results(db, start, end, now):
             "serving_sample": sample,
             "research_arm": arm,
             "comparison": COMPARISONS[arm],
+            **({"citation_policy": rule} if rule else {}),
             **counts,
             "outcomes": dict(reasons),
             "exact_crh_at_72h": rate(grades),
@@ -541,7 +575,7 @@ def results(db, start, end, now):
                 "mature_unobserved": counts["mature_unobserved"],
             },
         }
-        for (period, initial, sample, arm), (counts, grades, reasons) in sorted(
+        for (period, initial, sample, arm, rule), (counts, grades, reasons) in sorted(
             groups.items()
         )
     ]
