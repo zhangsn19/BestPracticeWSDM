@@ -354,6 +354,203 @@ class PublicEvidenceRetryTests(TestCase):
             ["off_page"],
         )
 
+    @patch("compete.get_notes_written", return_value=[])
+    @patch("compete.get_public_page")
+    @patch("compete.submit_note")
+    @patch("compete.assess")
+    def test_reproduce_positive_shadow_after_gap_retry_without_using_shadow_text(
+        self, assess, send, feed, notes
+    ):
+        self.args.public_shadow_recheck = True
+        post = self.post("221")
+        original = self.note("221")
+        fresh = original.model_copy(
+            update={
+                "note_text": "A new result from the register. https://example.org/new"
+            }
+        )
+        feed.side_effect = [([], None), ([post], None), ([post], None), ([post], None)]
+        assess.side_effect = [
+            compete.Draft(retry.OUTCOMES[0], generated=True),
+            compete.Draft("positive", original, 0.6, True),
+            compete.Draft(retry.OUTCOMES[1]),
+            compete.Draft("positive", fresh, 0.1, True),
+        ]
+        ident = str((int(self.now * 1000) - 1288834974657) << 22)
+        send.return_value = {"data": {"id": ident}}
+        compete.batch(self.db, self.args)
+        compete.batch(self.db, self.args)
+        send.assert_not_called()
+        self.assertEqual(assess.call_count, 3)
+        compete.batch(self.db, self.args)
+        compete.batch(self.db, self.args)
+        send.assert_called_once_with(fresh, test_mode=False)
+        self.assertEqual(assess.call_count, 4)
+        self.assertEqual(
+            assess.call_args.args, (post, self.args.log, self.trial.challenger)
+        )
+        self.assertEqual(
+            assess.call_args.kwargs,
+            {"mode": "public", "trace_stage": retry.TRIAL + "/" + retry.SHADOW_RECHECK},
+        )
+        self.assertEqual(
+            tuple(self.db.execute("SELECT incumbent,challenger FROM pairs").fetchone()),
+            (retry.OUTCOMES[0], "positive"),
+        )
+        self.assertEqual(
+            self.db.execute("SELECT outcome FROM public_evidence_retry").fetchone()[0],
+            retry.OUTCOMES[1],
+        )
+        self.assertFalse(
+            self.db.execute("SELECT 1 FROM quality_assignments").fetchone()
+        )
+        receipt = {
+            "id": ident,
+            "info": {"post_id": "221", "text": original.note_text},
+            "status": "currently_rated_helpful",
+        }
+        notes.return_value = [receipt]
+        with patch("compete.time.time", return_value=self.now + 73 * 3600):
+
+            def summary():
+                return next(
+                    g
+                    for g in compete.sync(self.db, self.args.log, "public")[
+                        "public_evidence_retry"
+                    ]
+                    if g["comparison"] == "shadow_reproduction"
+                )
+
+            row = summary()
+            self.assertEqual(
+                (
+                    row["assigned"],
+                    row["drafted"],
+                    row["confirmed"],
+                    row["exact_crh_at_72h"]["resolved"],
+                ),
+                (1, 1, 1, 0),
+            )
+            receipt["info"]["text"] = fresh.note_text
+            self.assertEqual(summary()["exact_crh_at_72h"]["successful"], 1)
+
+    def test_shadow_selection_exclusions_and_error_retry_after_reopen(self):
+        other = rsi.policy(self.db, "other", mode="public")
+        cases = {
+            "ok": {},
+            "early": {"original": retry.OUTCOMES[0]},
+            "expired": {"age": 8 * 3600},
+            "no_note": {"original": "NO NOTE NEEDED"},
+            "other_model": {"trial": other},
+            "shadow_failed": {"shadow": "error"},
+            "reserved": {},
+            "sent": {},
+            "pending_work": {},
+        }
+        for pid, overrides in cases.items():
+            fields = {
+                "original": "nonpositive",
+                "shadow": "positive",
+                "trial": self.trial,
+                **overrides,
+            }
+            self.seed(pid, **fields)
+            self.db.execute(
+                "INSERT INTO work VALUES(?,?,?)",
+                (
+                    "public/" + fields["trial"].model,
+                    pid,
+                    self.now + 600 if pid == "pending_work" else None,
+                ),
+            )
+        self.db.execute(
+            "INSERT INTO quality_assignments(generation,mode,post,arm) VALUES(?,'public','reserved','challenger')",
+            (self.trial.generation,),
+        )
+        self.db.execute(
+            "INSERT INTO submissions(mode,post,stage) VALUES('public','sent','sending')"
+        )
+        retry.enroll_shadow_rechecks(self.db, "fixture", self.now)
+        self.assertEqual(
+            [r[0] for r in retry.pending_shadow_rechecks(self.db, "fixture", self.now)],
+            ["ok"],
+        )
+        db = rsi.connect(self.root / "writer.db")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        assess, flush = Mock(side_effect=TimeoutError), Mock()
+        post = self.post("ok")
+
+        def run(posts, limit, now):
+            with patch("public_evidence_retry.time.time", return_value=now):
+                retry.run(
+                    db,
+                    "fixture",
+                    posts,
+                    limit,
+                    self.args.log,
+                    assess,
+                    flush,
+                    compete.START,
+                    compete.END,
+                    recheck_shadows=True,
+                )
+
+        run([], 1, self.now)
+        run([post], 0, self.now)
+        assess.assert_not_called()
+        run([post], 1, self.now)
+        run([post], 1, self.now + 899)
+        self.assertEqual(assess.call_count, 1)
+        assess.side_effect = None
+        assess.return_value = compete.Draft("nonpositive", self.note("ok"), 0.0, True)
+        run([post], 1, self.now + 901)
+        run([post], 1, self.now + 1802)
+        self.assertEqual(assess.call_count, 2)
+        flush.assert_not_called()
+        self.assertEqual(
+            tuple(
+                db.execute(
+                    "SELECT outcome,generated FROM public_shadow_rechecks WHERE post='ok'"
+                ).fetchone()
+            ),
+            ("nonpositive", 1),
+        )
+
+    def test_ordinary_evidence_retry_has_priority_over_shadow_recheck(self):
+        self.seed("gap", original=retry.OUTCOMES[1])
+        self.seed("recheck", original="nonpositive", shadow="positive")
+        self.db.execute("INSERT INTO work VALUES('public/fixture','recheck',NULL)")
+        posts = [self.post("recheck"), self.post("gap")]
+        assess = Mock(return_value=compete.Draft(retry.OUTCOMES[1]))
+        flush = Mock()
+        for expected in ("gap", "recheck"):
+            retry.run(
+                self.db,
+                "fixture",
+                posts,
+                1,
+                self.args.log,
+                assess,
+                flush,
+                compete.START,
+                compete.END,
+                recheck_shadows=True,
+            )
+            self.assertEqual(assess.call_args.args[0].post.post_id, expected)
+            if expected == "gap":
+                self.assertEqual(
+                    [
+                        row[0]
+                        for row in retry.pending_shadow_rechecks(
+                            self.db, "fixture", self.now
+                        )
+                    ],
+                    ["recheck"],
+                )
+        self.assertEqual(assess.call_count, 2)
+        flush.assert_not_called()
+
     def test_old_assignments_keep_unmeasured_source_and_grade(self):
         with sqlite3.connect(":memory:") as db:
             db.execute("""CREATE TABLE public_evidence_retry(post TEXT PRIMARY KEY, generation INTEGER,

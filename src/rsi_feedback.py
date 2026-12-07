@@ -800,6 +800,16 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             )
         for group in receipts.get("public_evidence_retry", []):
             grade = group["exact_crh_at_72h"]
+            if group.get("comparison") == "shadow_reproduction":
+                lines.append(
+                    f"After {group['initial_serving_outcome']} in {group['enrollment_period']}, "
+                    f"fresh research reproduced {group['verified_positive']} X positives among "
+                    f"{group['attempted']} attempted, out of {group['assigned']} selected challenger-positive posts. {group['drafted']} posts "
+                    f"produced fresh drafts and {group['confirmed']} received a formal Note ID. "
+                    f"Exact-text CRH at 72–84 hours was {grade['successful']}/{grade['resolved']} observed "
+                    f"with {grade['pending_or_unknown']} pending or unlinked."
+                )
+                continue
             lines.append(
                 f"Public evidence retries ({group['enrollment_period']}, {group['initial_serving_outcome']}, "
                 f"{group.get('serving_sample', 'paired')}, {group['research_arm']}) attempted {group['attempted']}/{group['assigned']} posts, "

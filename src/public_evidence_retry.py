@@ -1,6 +1,7 @@
 """Compare fresh source searches on public posts whose original serving attempt lacked evidence."""
 
 import json
+import math
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -16,6 +17,12 @@ from quality import PUBLIC_AGE, rate, rating_label
 TRIAL = "public_evidence_retry_v1"
 QUERY_ARMS = ("post_only", "reader_clues")
 ORIGINAL_ARMS = ("repeat", "targeted")
+SHADOW_RECHECK = "confirmed_shadow_research"
+COMPARISONS = {
+    **dict.fromkeys(ORIGINAL_ARMS, "evidence_search"),
+    **dict.fromkeys(QUERY_ARMS, "reader_query"),
+    SHADOW_RECHECK: "shadow_reproduction",
+}
 OUTCOMES = ("DRAFT FAILED EVIDENCE CHECK", "NOT ENOUGH EVIDENCE")
 GUIDANCE = (
     "Identify the specific factual premise that could materially change interpretation of the author's claim. "
@@ -45,6 +52,10 @@ def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS public_unpaired_gaps(
         generation INTEGER NOT NULL, post TEXT NOT NULL, initial TEXT NOT NULL,
         PRIMARY KEY(generation,post))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS public_shadow_rechecks(
+        post TEXT PRIMARY KEY, generation INTEGER NOT NULL, initial TEXT NOT NULL, enrolled REAL NOT NULL,
+        outcome TEXT, generated INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0,
+        returned_source INTEGER, verified_citing_source INTEGER, exact_rating_72h TEXT)""")
     db.execute("""CREATE VIEW IF NOT EXISTS public_serving_gaps AS
         SELECT p.generation,p.post,p.incumbent AS initial,'paired' AS serving_sample
         FROM pairs p JOIN experiments e ON e.generation=p.generation AND e.model=p.model
@@ -141,7 +152,53 @@ def source_evidence(draft):
     return bool(returned), any(urldefrag(url).url in returned for url in cited)
 
 
-def run(db, model, posts, limit, log, assess, flush, start, end, *, reader_query=False):
+def enroll_shadow_rechecks(db, model, now):
+    # Only after the serving decision and any assigned evidence retry have finished.
+    with db:
+        db.execute(
+            """INSERT OR IGNORE INTO public_shadow_rechecks(post,generation,initial,enrolled)
+               SELECT p.post,p.generation,p.incumbent,? FROM pairs p
+               JOIN experiments e ON e.generation=p.generation AND e.mode='public' AND e.model=p.model
+               JOIN public_feed_impressions i ON i.post=p.post
+               JOIN work w ON w.post=p.post AND w.mode='public/'||p.model AND w.retry_at IS NULL
+               LEFT JOIN public_evidence_retry c ON c.post=p.post AND c.generation=p.generation
+               WHERE p.model=? AND p.phase IN ('screen','confirm') AND p.challenger='positive'
+                 AND i.created>? AND i.created<=? AND EXISTS(SELECT 1 FROM public_attempts a WHERE a.post=p.post)
+                 AND (p.incumbent='nonpositive' OR
+                     (p.incumbent IN (?,?) AND c.outcome IS NOT NULL AND c.outcome NOT IN ('positive','error','expired')))
+                 AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=p.post)
+                 AND NOT EXISTS(SELECT 1 FROM quality_assignments a WHERE a.mode='public' AND a.post=p.post)""",
+            (now, model, now - 8 * 3600, now, *OUTCOMES),
+        )
+
+
+def pending_shadow_rechecks(db, model, now):
+    return db.execute(
+        """SELECT c.post,c.generation,e.challenger FROM public_shadow_rechecks c
+           JOIN experiments e ON e.generation=c.generation AND e.mode='public' AND e.model=?
+           JOIN public_feed_impressions i ON i.post=c.post AND i.created>?
+           WHERE (c.outcome IS NULL OR c.outcome='error') AND c.retry_at<=?
+             AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=c.post)
+             AND NOT EXISTS(SELECT 1 FROM quality_assignments a WHERE a.mode='public' AND a.post=c.post)
+           ORDER BY i.created,c.enrolled,c.post""",
+        (model, now - 8 * 3600, now),
+    )
+
+
+def run(
+    db,
+    model,
+    posts,
+    limit,
+    log,
+    assess,
+    flush,
+    start,
+    end,
+    *,
+    reader_query=False,
+    recheck_shadows=False,
+):
     now = time.time()
     if now >= end:
         return
@@ -151,6 +208,8 @@ def run(db, model, posts, limit, log, assess, flush, start, end, *, reader_query
         if now - 8 * 3600 < p.post.created_at.timestamp() <= now
     }
     enroll(db, model, now, current if reader_query else None)
+    if recheck_shadows:
+        enroll_shadow_rechecks(db, model, now)
     if limit <= 0 or not current:
         return
     choices = []
@@ -178,6 +237,12 @@ def run(db, model, posts, limit, log, assess, flush, start, end, *, reader_query
             choices.append((post, generation, arm, policy_for(base, arm)))
             if len(choices) >= limit:
                 break
+    if recheck_shadows and len(choices) < limit:
+        for pid, generation, policy in pending_shadow_rechecks(db, model, now):
+            if pid in current:
+                choices.append((current[pid], generation, SHADOW_RECHECK, policy))
+                if len(choices) >= limit:
+                    break
     if not choices:
         return
     with ThreadPoolExecutor(max_workers=len(choices)) as pool:
@@ -199,6 +264,14 @@ def run(db, model, posts, limit, log, assess, flush, start, end, *, reader_query
                 draft = None
             done = time.time()
             outcome = draft.outcome if draft else "error"
+            if outcome == "positive" and (
+                not draft.note
+                or draft.note.post_id != pid
+                or draft.score is None
+                or not math.isfinite(draft.score)
+                or draft.score <= 0
+            ):
+                outcome = "error"
             found, cited = (
                 source_evidence(draft) if draft and outcome != "error" else (None, None)
             )
@@ -208,8 +281,13 @@ def run(db, model, posts, limit, log, assess, flush, start, end, *, reader_query
                 outcome = "expired"
             queued = False
             with db:
+                table = (
+                    "public_shadow_rechecks"
+                    if arm == SHADOW_RECHECK
+                    else "public_evidence_retry"
+                )
                 db.execute(
-                    """UPDATE public_evidence_retry SET outcome=?,generated=max(generated,?),retry_at=?,
+                    f"""UPDATE {table} SET outcome=?,generated=max(generated,?),retry_at=?,
                        returned_source=?,verified_citing_source=? WHERE post=?""",
                     (
                         outcome,
@@ -226,12 +304,7 @@ def run(db, model, posts, limit, log, assess, flush, start, end, *, reader_query
                                ON CONFLICT(window_start,post) DO UPDATE SET drafted=max(drafted,excluded.drafted)""",
                         (start if done >= start else 0, pid, generated),
                     )
-                if (
-                    outcome == "positive"
-                    and draft.note
-                    and draft.score is not None
-                    and draft.score > 0
-                ):
+                if outcome == "positive":
                     queued = (
                         db.execute(
                             """INSERT OR IGNORE INTO submissions
@@ -274,6 +347,13 @@ def observe_rating(db, post, digest, age, rating):
              AND EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=c.post
                     AND s.generation=c.generation AND s.arm=?||'/'||c.arm AND s.draft_digest=?)""",
         (label, post, TRIAL, digest),
+    )
+    db.execute(
+        """UPDATE public_shadow_rechecks AS c SET exact_rating_72h=?
+           WHERE c.post=? AND c.exact_rating_72h IS NULL AND EXISTS(
+             SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=c.post AND s.generation=c.generation
+               AND s.arm=? AND s.draft_digest=?)""",
+        (label, post, TRIAL + "/" + SHADOW_RECHECK, digest),
     )
 
 
@@ -337,11 +417,17 @@ def results(db, start, end, now):
         """
         SELECT c.initial,c.serving_sample,c.arm,c.enrolled,i.created,c.outcome,c.generated,s.stage,
                c.exact_rating_72h,s.rating,s.at,c.returned_source,c.verified_citing_source
-        FROM public_evidence_retry c JOIN public_feed_impressions i USING(post)
+        FROM (
+            SELECT initial,serving_sample,arm,enrolled,outcome,generated,exact_rating_72h,returned_source,
+                   verified_citing_source,post,generation FROM public_evidence_retry
+            UNION ALL
+            SELECT initial,'paired',?,enrolled,outcome,generated,exact_rating_72h,returned_source,
+                   verified_citing_source,post,generation FROM public_shadow_rechecks
+        ) c JOIN public_feed_impressions i USING(post)
         LEFT JOIN submissions s ON s.mode='public' AND c.post=s.post AND s.generation=c.generation
           AND s.arm=?||'/'||c.arm
     """,
-        (TRIAL,),
+        (SHADOW_RECHECK, TRIAL),
     ):
         period = "before_scoring" if enrolled < start else "scoring_window"
         counts, grades, reasons = groups[period, initial, sample, arm]
@@ -381,7 +467,7 @@ def results(db, start, end, now):
             "initial_serving_outcome": initial,
             "serving_sample": sample,
             "research_arm": arm,
-            "comparison": "reader_query" if arm in QUERY_ARMS else "evidence_search",
+            "comparison": COMPARISONS[arm],
             **counts,
             "outcomes": dict(reasons),
             "exact_crh_at_72h": rate(grades),

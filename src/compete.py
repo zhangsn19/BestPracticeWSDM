@@ -836,9 +836,12 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
            AND NOT EXISTS(SELECT 1 FROM work w WHERE w.mode='public' AND w.post=i.post AND w.retry_at IS NULL)""",
         (now - 8 * 3600,),
     )}
-    if ((getattr(args, "public_reader_query_retry", False) or getattr(args, "public_evidence_retry", False))
+    recheck_shadows = getattr(args, "public_shadow_recheck", False)
+    if ((getattr(args, "public_reader_query_retry", False) or getattr(args, "public_evidence_retry", False) or recheck_shadows)
             and not args.public_corpus and now < END):
         missing.update(row[0] for row in public_evidence_retry.pending(db, args.model, now))
+        if recheck_shadows:
+            missing.update(row[0] for row in public_evidence_retry.pending_shadow_rechecks(db, args.model, now))
     missing.difference_update(p.post.post_id for p in head)
     if not missing:
         return head
@@ -1403,9 +1406,10 @@ def batch(db, args):
                 following=bool(cursor),
             )
     reader_query = getattr(args, "public_reader_query_retry", False)
-    if mode == "public" and (reader_query or getattr(args, "public_evidence_retry", False)) and not args.public_corpus:
+    recheck_shadows = getattr(args, "public_shadow_recheck", False)
+    if mode == "public" and (recheck_shadows or reader_query or getattr(args, "public_evidence_retry", False)) and not args.public_corpus:
         public_evidence_retry.run(db, args.model, posts, min(args.workers, args.posts - len(candidates)),
-                                  args.log, assess, flush, START, END, reader_query=reader_query)
+                                  args.log, assess, flush, START, END, reader_query=reader_query, recheck_shadows=recheck_shadows)
     if path := getattr(args, "skill_memory", None):
         try:
             rsi_feedback.write_skill_memory(
@@ -1487,6 +1491,7 @@ def run(args):
             live_enabled=args.publish_when_admitted,
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
             public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
+            public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             test_qualify_score_band=getattr(args, "test_qualify_score_band", False),
             test_fresh_score_band=getattr(args, "test_fresh_score_band", False),
             test_revision_sources=getattr(args, "test_revision_sources", False),
@@ -1573,6 +1578,8 @@ if __name__ == "__main__":
                         help="Compare fresh searches on still-eligible public posts whose serving attempt lacked evidence.")
     parser.add_argument("--public-reader-query-retry", action="store_true",
                         help="Enable public evidence retries and compare query planning with and without reader clues on eligible arrivals.")
+    parser.add_argument("--public-shadow-recheck", action="store_true",
+                        help="Enable public evidence retries and independently rerun an X-positive challenger after unsuccessful serving research.")
     parser.add_argument("--publish-when-admitted", action="store_true")
     parser.add_argument("--recover-test-replay-positives", action="store_true",
                         help="Re-research unsubmitted X-positive cases from completed --test-trait-replays when visible in the test feed.")
