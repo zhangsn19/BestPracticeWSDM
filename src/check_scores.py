@@ -13,6 +13,7 @@ import sys
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import dotenv
 
@@ -52,6 +53,7 @@ def _evaluation_outcomes(note: dict) -> list[dict]:
 
 def public_report(notes):
     from public_length_pairs import extract
+    from public_rating_landmarks import note_timing
 
     unique = {str(n["id"]): n for n in notes}
     rows = []
@@ -75,10 +77,14 @@ def public_report(notes):
             )
             total = sum(sum(b["votes"].values()) for b in buckets) if complete else None
             totals[model] = total if total is not None and total <= 500 else None
-        text = (note.get("info") or {}).get("text")
+        info = note.get("info") or {}
+        text = info.get("text")
+        post_id = info.get("post_id") or note.get("post_id")
         rows.append(
             {
                 "note_id": nid,
+                "post_id": str(post_id) if post_id else None,
+                **note_timing(nid),
                 "status": status,
                 "scoring_access": (note.get("scoring_status") or {}).get("has_access"),
                 "reported_recent_ratings_per_model": totals,
@@ -86,12 +92,24 @@ def public_report(notes):
                 "cited_urls": list(extract(text)[1]) if text is not None else None,
             }
         )
+    citations = [row["cited_urls"] for row in rows if row["cited_urls"] is not None]
+    host_counts = Counter(host for urls in citations for host in {
+        urlsplit(url).hostname.removeprefix("www.") for url in urls
+    })
     return {
         "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "confirmed_notes": len(unique),
         "statuses": dict(counts),
         "notes": rows,
+        "citation_summary": {
+            "notes_with_text": len(citations),
+            "notes_without_text": len(rows) - len(citations),
+            "distinct_urls": len({url for urls in citations for url in urls}),
+            "notes_by_distinct_url_count": dict(sorted(Counter(map(len, citations)).items())),
+            "notes_citing_host": dict(sorted(host_counts.items(), key=lambda item: (-item[1], item[0]))),
+        },
         "rating_scope": "Up to the most recent 500 ratings per note. Totals require all counts in all three rater buckets of one model. Different models can include the same ratings.",
+        "archive_time_scope": "X retains a 48-hour release lag for Notes and ratings. These are earliest possible release times for the Note and each complete rating-age window. Dated releases can appear later.",
         "note_factor": "X returns rater buckets here. A Note's model-specific factor and intercept require scoring model output, such as coreNoteFactor1 and coreNoteIntercept in a dated scored_notes.tsv reconstruction.",
     }
 
@@ -150,6 +168,8 @@ if __name__ == "__main__":
         type=date.fromisoformat,
         help="Join formal receipts to a dated X public download, YYYY-MM-DD (UTC).",
     )
+    parser.add_argument("--age-reference", type=Path,
+                        help="Compare pending public Notes with an aggregate from public_rating_landmarks.py. With --history-db, its sibling public-rating-landmarks.json is used if available.")
     parser.add_argument(
         "--archive-root",
         type=Path,
@@ -169,6 +189,8 @@ if __name__ == "__main__":
         help="Cache an official shard, e.g. noteRatings/ratings-00008.zip. Repeat for additional files.",
     )
     args = parser.parse_args()
+    if args.age_reference and not args.public:
+        parser.error("--age-reference requires --public")
     if args.history_db and not args.public:
         parser.error("--history-db requires --public")
     if args.fetch_archive and not args.rating_snapshot:
@@ -211,6 +233,19 @@ if __name__ == "__main__":
                     db.close()
             except sqlite3.Error as exc:
                 parser.exit(1, f"Could not read the writer's status history: {exc}\n")
+        reference = args.age_reference
+        if reference is None and args.history_db:
+            sibling = args.history_db.with_name("public-rating-landmarks.json")
+            if sibling.is_file():
+                reference = sibling
+        if reference:
+            from public_rating_landmarks import add_reference
+            try:
+                add_reference(report, json.loads(reference.read_text()))
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                if args.age_reference:
+                    parser.exit(1, f"Could not read the historical rating reference: {exc}\n")
+                report["historical_reference_error"] = type(exc).__name__
         if args.rating_snapshot:
             report["public_archive"] = scan_snapshot(
                 [n["note_id"] for n in report["notes"]],
