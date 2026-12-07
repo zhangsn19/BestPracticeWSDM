@@ -12,13 +12,14 @@ from hashlib import file_digest
 from itertools import groupby
 from pathlib import Path
 
+from public_length_pairs import extract
 from quality import rating_label
 from rating_lag import enrolled_writers, statuses, tables
 
 HOUR = 3_600_000
 
 
-def first_votes(prefix):
+def first_votes(prefix, *, rating_times=None):
     """Read complete interior note groups in a prefix of a deflated, ordered ratings shard."""
     data = prefix.read_bytes()
     signature, _, flags, method, _, _, _, _, _, name_len, extra_len = (
@@ -40,9 +41,13 @@ def first_votes(prefix):
                 "Unordered note IDs prevent identifying complete interior groups"
             )
         earliest = None
+        raters = {}
         for row in group:
             rows_read += 1
             at = int(row["createdAtMillis"])
+            if rating_times is not None:
+                rater = row["raterParticipantId"]
+                raters[rater] = min(at, raters.get(rater, at))
             if earliest is None or at < earliest[0]:
                 tags = [
                     k
@@ -57,14 +62,42 @@ def first_votes(prefix):
                 earliest = at, "ambiguous", []
         if previous is not None:
             votes[str(note_id)] = earliest
+            if rating_times is not None:
+                rating_times[str(note_id)] = (
+                    tuple(raters.values()) if all(raters) else None
+                )
         previous = note_id
     votes.pop(str(previous), None)
+    if rating_times is not None:
+        rating_times.pop(str(previous), None)
     return votes, rows_read
 
 
-def summarize(votes, notes, history, api_writers, snapshot, cutoff):
+def record_eight_hour_outcome(group, times, created, status_at, good, summary):
+    if status_at is not None and status_at <= created + 8 * HOUR:
+        group["already_decisive_by_8h"] += 1
+        return
+    if times is None or any(at < created for at in times):
+        group["missing_or_invalid_ratings"] += 1
+        return
+    count = sum(at <= created + 8 * HOUR for at in times)
+    band = "0" if count == 0 else "1_to_4" if count < 5 else "5_plus"
+    prose_length, urls = extract(summary or "")
+    if not urls and not prose_length:
+        citations = "unknown"
+    else:
+        citations = str(len(urls)) if len(urls) < 2 else "2_plus"
+    group["eligible_notes"] += 1
+    cell = group["by_eight_hour_raters"].setdefault(band, {})
+    for key in ("all", citations):
+        cell.setdefault(key, Counter()).update(notes=1, first_crh_by_72h=good)
+
+
+def summarize(
+    votes, notes, history, api_writers, snapshot, cutoff, *, rating_times=None
+):
     eligible = {
-        row["noteId"]
+        row["noteId"]: row.get("summary")
         for row in notes
         if row["noteId"] in votes
         and row["noteAuthorParticipantId"] in api_writers
@@ -78,6 +111,15 @@ def summarize(votes, notes, history, api_writers, snapshot, cutoff):
         k: {"counts": Counter(), "first_vote": {}, "reasons": {}}
         for k in ("earlier", "later")
     }
+    exposure = {
+        period: {
+            "eligible_notes": 0,
+            "already_decisive_by_8h": 0,
+            "missing_or_invalid_ratings": 0,
+            "by_eight_hour_raters": {},
+        }
+        for period in cohorts
+    }
     matched = set()
     for row in history:
         note_id = row["noteId"]
@@ -88,7 +130,8 @@ def summarize(votes, notes, history, api_writers, snapshot, cutoff):
         if created > followup:
             continue
         day = datetime.fromtimestamp(created / 1000, UTC).date()
-        cohort = cohorts["earlier" if day < cutoff else "later"]
+        period = "earlier" if day < cutoff else "later"
+        cohort = cohorts[period]
         counts = cohort["counts"]
         counts["mature_rated_notes"] += 1
         first_status = rating_label(row["firstNonNMRStatus"])
@@ -101,6 +144,20 @@ def summarize(votes, notes, history, api_writers, snapshot, cutoff):
         ):
             counts["invalid_status_time"] += 1
             continue
+        good = int(
+            first_status == "CRH"
+            and status_at is not None
+            and status_at <= created + 72 * HOUR
+        )
+        if rating_times is not None:
+            record_eight_hour_outcome(
+                exposure[period],
+                rating_times.get(note_id),
+                created,
+                status_at,
+                good,
+                eligible[note_id],
+            )
         vote_at, level, tags = votes[note_id]
         if not 0 <= vote_at - created < 6 * HOUR:
             counts["first_vote_outside_6h"] += 1
@@ -112,11 +169,6 @@ def summarize(votes, notes, history, api_writers, snapshot, cutoff):
             counts["unknown_or_tied_first_vote"] += 1
             continue
         counts["included_first_votes"] += 1
-        good = int(
-            first_status == "CRH"
-            and status_at is not None
-            and status_at <= created + 72 * HOUR
-        )
         cohort["first_vote"].setdefault(level, Counter()).update(
             notes=1, first_crh_by_72h=good
         )
@@ -124,7 +176,7 @@ def summarize(votes, notes, history, api_writers, snapshot, cutoff):
             cohort["reasons"].setdefault(level, {}).setdefault(tag, Counter()).update(
                 notes=1, first_crh_by_72h=good
             )
-    return {
+    report = {
         "rated_notes_with_complete_interior_groups": len(votes),
         "eligible_api_writer_notes": len(eligible),
         "eligible_with_status_history": len(matched),
@@ -134,6 +186,15 @@ def summarize(votes, notes, history, api_writers, snapshot, cutoff):
         "endpoint": "First non-NMR status is CRH by 72 hours after note creation.",
         "limits": "Consecutive rated notes in one shard slice. An individual vote can mark multiple reasons and can itself contribute to status. Reason frequencies use the number of first votes at that helpfulness level. Comparisons are descriptive.",
     }
+
+    if rating_times is not None:
+        report["ratings_at_eight_hours"] = {
+            "cohorts": exposure,
+            "population": "Mature API-writer notes in interior groups of this rated-note slice, still without a first decisive status at eight hours. Each rater is counted once using the earliest recorded timestamp.",
+            "endpoint": "First decisive status is CRH after eight hours and by 72 hours. Cells contain notes and successes, overall and by distinct cited URL count.",
+            "limits": "All included notes eventually received a rating in this snapshot. Zero at eight hours means no rating yet observed for that note by that age. Visibility and subject matter can affect both votes and status. Vote counts measure participation and do not estimate Note Factor.",
+        }
+    return report
 
 
 if __name__ == "__main__":
@@ -146,14 +207,19 @@ if __name__ == "__main__":
     parser.add_argument("--snapshot", type=date.fromisoformat, required=True)
     parser.add_argument("--split", type=date.fromisoformat, required=True)
     args = parser.parse_args()
-    votes, rows = first_votes(args.ratings_prefix)
+    rating_times = {}
+    votes, rows = first_votes(args.ratings_prefix, rating_times=rating_times)
     report = summarize(
         votes,
-        tables(args.notes, {"noteId", "noteAuthorParticipantId", "classification"}),
+        tables(
+            args.notes,
+            {"noteId", "noteAuthorParticipantId", "classification", "summary"},
+        ),
         statuses(args.status),
         enrolled_writers(args.enrollment),
         args.snapshot,
         args.split,
+        rating_times=rating_times,
     )
     with args.ratings_prefix.open("rb") as source:
         digest = file_digest(source, "sha256").hexdigest()

@@ -76,3 +76,73 @@ class EarlyReaderReasonsTests(TestCase):
             later["reasons"]["NOT_HELPFUL"]["notHelpfulNoteNotNeeded"]["notes"], 1
         )
         self.assertEqual(later["counts"]["included_first_votes"], 1)
+
+    def test_rater_volume_at_eight_hours_precedes_outcome_and_deduplicates_people(self):
+        created = int(datetime(2026, 7, 20, tzinfo=UTC).timestamp() * 1000)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "slice.zip"
+            # Notes 1 and 6 straddle the edges. Note 2 has a repeated participant.
+            rows = [
+                (1, "z", 0),
+                (2, "a", 7),
+                (2, "a", 8),
+                (2, "b", 8),
+                (2, "c", 9),
+                (3, "a", 9),
+                (4, "a", 8),
+                (5, "", 1),
+                (6, "z", 1),
+            ]
+            with ZipFile(path, "w", ZIP_DEFLATED) as archive:
+                archive.writestr(
+                    "ratings.tsv",
+                    "noteId\traterParticipantId\tcreatedAtMillis\thelpfulnessLevel\n"
+                    + "".join(
+                        f"{n}\t{r}\t{created + h * HOUR}\tHELPFUL\n" for n, r, h in rows
+                    ),
+                )
+            times = {}
+            votes, _ = first_votes(path, rating_times=times)
+        self.assertEqual(set(times), {"2", "3", "4", "5"})
+        self.assertEqual(sorted(times["2"]), [created + h * HOUR for h in (7, 8, 9)])
+        notes = [
+            {
+                "noteId": n,
+                "noteAuthorParticipantId": "writer",
+                "classification": "MISINFORMED_OR_POTENTIALLY_MISLEADING",
+                "summary": "Record https://a.example/1 https://a.example/1 https://a.example/2",
+            }
+            for n in times
+        ]
+        history = [
+            {
+                "noteId": n,
+                "createdAtMillis": created,
+                "firstNonNMRStatus": "CURRENTLY_RATED_HELPFUL",
+                "timestampMillisOfFirstNonNMRStatus": created + h * HOUR,
+            }
+            for n, h in [("2", 72), ("3", 73), ("4", 8), ("5", 50)]
+        ]
+        report = summarize(
+            votes,
+            notes,
+            history + history,
+            {"writer"},
+            date(2026, 8, 1),
+            date(2026, 7, 20),
+            rating_times=times,
+        )
+        group = report["ratings_at_eight_hours"]["cohorts"]["later"]
+        self.assertEqual(
+            (
+                group["eligible_notes"],
+                group["already_decisive_by_8h"],
+                group["missing_or_invalid_ratings"],
+            ),
+            (2, 1, 1),
+        )
+        counts = group["by_eight_hour_raters"]
+        self.assertEqual(
+            counts["1_to_4"]["2_plus"], {"notes": 1, "first_crh_by_72h": 1}
+        )
+        self.assertEqual(counts["0"]["all"], {"notes": 1, "first_crh_by_72h": 0})

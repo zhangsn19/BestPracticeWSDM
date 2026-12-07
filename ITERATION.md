@@ -33,6 +33,12 @@ uv run --locked python src/check_scores.py
 
 `uv run --locked python src/iterate.py --evaluate` 读取资格赛 feed，交替测试配置的模型，并把帖子 ID、草稿和每项判断追加到 .run/quality.jsonl。至少一条草稿通过格式与证据核验后结束本轮。使用 --evaluate 时，还要求该草稿的 X claim-opinion 分数大于零。这个入口不发布注释。每轮从当前 feed 取样，日志保留在本地。
 
+## 正式 Note 的评分与引用
+
+`uv run src/check_scores.py --public` 按正式 Note ID 去重，列出最新评级和已提交正文中的链接。账号有权限且同一评分模型的三个评分者因子组都有完整票数时，才给出该模型报告的票数。X 最多返回最近 500 票。Note 自身的 Factor 在这个接口中不可见。[X API 说明](https://github.com/twitter/communitynotes/blob/main/documentation/api/overview.md)
+
+`src/early_rating_reasons.py` 从公开评分快照计算 `ratings_at_eight_hours`。限于八小时时尚未获得明确评级、且在样本中最终有评分的 API writer Note。按八小时内不同评分者人数和正文中的不同 URL 数分组，观察到七十二小时首次明确评级为 CRH 的条数。RSI 分别读取前后两个时段的计数，用于设计后续对照；策略晋级仍取决于本队的同龄正式结果。
+
 ## 早期资格赛入口
 
 `uv run --locked python src/iterate.py --submit-test --models gpt-5.4,gpt-6.2-astra --posts 24 --workers 8 --rounds 24 --log .run/qualification.jsonl` 向 X 测试模式提交通过来源核验且 X 草稿评分为正的 Note。提交成功后记录 Note ID，每轮读取已有测试注释及评估进度。支持用 --seed-log 恢复此前有正分记录的草稿。本入口始终显式提交 test_mode=true。X 发放公开写入权限后，公开提交流程走官方 starter 的非测试路径。

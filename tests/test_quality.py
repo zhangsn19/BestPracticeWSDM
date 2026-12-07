@@ -110,6 +110,52 @@ class QualityTests(TestCase):
             self.assertEqual(g["not_helpful_tag_counts"], {"argumentative": 1})
             self.assertEqual(g["notes_reporting_bucket"], 1)
 
+    def test_public_receipt_report_keeps_incomplete_and_separate_model_totals(self):
+        from check_scores import public_report
+
+        votes = {
+            "helpful_count": 1,
+            "somewhat_helpful_count": 0,
+            "not_helpful_count": 0,
+        }
+        full = {
+            name + "_factor_bucket_counts": votes
+            for name in ("negative", "neutral", "positive")
+        }
+        models = [
+            {"model_name": "core", "value": full},
+            {"model_name": "group", "value": full},
+            {"model_name": "partial", "value": {"neutral_factor_bucket_counts": votes}},
+        ]
+        note = {
+            "id": "101",
+            "status": "needs_more_ratings",
+            "scoring_status": {"has_access": True, "rating_counts_per_model": models},
+            "info": {"text": "Context https://example.org/a https://example.org/a"},
+        }
+        unavailable = {
+            "id": "102",
+            "status": "needs_more_ratings",
+            "scoring_status": {"has_access": False},
+        }
+        result = public_report([note, unavailable, note])
+        self.assertEqual(result["statuses"], {"NMR": 2})
+        new, old = result["notes"]
+        self.assertEqual(new["reported_recent_ratings_per_model"], {})
+        self.assertIsNone(new["cited_urls"])
+        self.assertEqual(
+            old["reported_recent_ratings_per_model"],
+            {"core": 3, "group": 3, "partial": None},
+        )
+        self.assertEqual(old["cited_urls"], ["https://example.org/a"])
+        votes["helpful_count"] = 0
+        self.assertEqual(
+            public_report([note])["notes"][0]["reported_recent_ratings_per_model"][
+                "core"
+            ],
+            0,
+        )
+
     def test_rewrites_and_local_overlaps_have_distinct_denominators(self):
         with TemporaryDirectory() as tmp:
             folder = Path(tmp)

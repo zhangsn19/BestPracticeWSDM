@@ -318,6 +318,8 @@ def operational(directory, mode):
                     "snapshot_date", "split_at_utc", "eligible_api_writer_notes", "population", "endpoint", "limits", "cohorts"
                 )
             }
+            if "ratings_at_eight_hours" in observed:
+                feedback["external_early_reader_feedback"]["ratings_at_eight_hours"] = observed["ratings_at_eight_hours"]
         except (ValueError, KeyError, TypeError):
             pass
     if wording.is_file():
