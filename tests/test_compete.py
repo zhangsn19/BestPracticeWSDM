@@ -240,6 +240,35 @@ class CompetitionTests(TestCase):
         )
         self.assertEqual(followup["seven_day_crh"]["rate"], 1)
 
+    @patch("compete.get_notes_written")
+    def test_public_history_keeps_transient_decisive_statuses_by_note_id(self, fetch):
+        first = {"id": "101", "info": {"post_id": "shared"}, "status": "NMR"}
+        other = {"id": "102", "info": {"post_id": "shared", "rating_status": "CRNH"}}
+        fetch.return_value = [first, other, other]
+        with patch("compete.time.time", return_value=100):
+            compete.sync(self.db, self.log, "test")
+            self.assertEqual(quality.public_status_history(self.db)["notes_with_known_observations"], 0)
+            compete.sync(self.db, self.log, "public")
+        for at, labels in ((110, ["CRNH", "CRH"]), (120, ["CRNH", "CRNH"]), (130, ["unknown"]),
+                           (140, ["CRH"]), (150, ["NMR"]), (160, ["needs_more_ratings"])):
+            fetch.return_value = [dict(first, status=label) for label in labels]
+            with patch("compete.time.time", return_value=at):
+                final = compete.sync(self.db, self.log, "public")
+        # The historical denominator includes the author's other ID on the same post,
+        # even when that ID disappears from the latest API result.
+        self.assertEqual(final["observed_status_history"]["ever_observed_non_nmr"], 2)
+        self.assertEqual(final["observed_status_history"]["ever_observed_crh"], 1)
+        self.assertEqual(final["observed_status_history"]["ever_observed_crnh"], 2)
+        reopened = rsi.connect(self.root / "test.db")
+        self.addCleanup(reopened.close)
+        compete.initialize(reopened)
+        history = quality.public_status_history(reopened, include_notes=True)["histories_with_non_nmr"]
+        self.assertEqual(history["101"], [
+            {"rating": status, "observed_utc": datetime.fromtimestamp(at, UTC).isoformat()}
+            for at, status in ((100, "NMR"), (120, "CRNH"), (140, "CRH"), (150, "NMR"))
+        ])
+        self.assertEqual([r["rating"] for r in history["102"]], ["CRNH"])
+
     def test_weekly_prize_activity_uses_six_separate_weeks_of_confirmed_formal_ids(self):
         start, end = compete.START, compete.END
         week = 7 * 86400

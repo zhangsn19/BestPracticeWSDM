@@ -130,10 +130,61 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS first_public_crh (
             note_id TEXT PRIMARY KEY, observed_age REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS public_status_changes (
+            sequence INTEGER PRIMARY KEY, note_id TEXT NOT NULL, rating TEXT NOT NULL, observed_at REAL NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS public_status_changes_by_note ON public_status_changes(note_id,sequence);
         CREATE TABLE IF NOT EXISTS public_week_quality (
             post TEXT PRIMARY KEY, rating TEXT NOT NULL, observed_age REAL NOT NULL
         );
     """)
+
+
+def record_public_status_changes(db, notes, observed_at):
+    """Keep successive known X statuses for each formal Note ID, including pre-scoring notes."""
+    ratings = defaultdict(set)
+    for note in notes:
+        rating = rating_label(receipt_status(note))
+        if note.get("id") and rating:
+            ratings[str(note["id"])].add(rating)
+    # Overlapping pages may repeat a note. Conflicting known statuses within one
+    # fetch have no reliable chronology. Wait for an unambiguous observation.
+    for note_id, labels in ratings.items():
+        if len(labels) == 1:
+            rating, = labels
+            db.execute("""
+                INSERT INTO public_status_changes(note_id,rating,observed_at)
+                SELECT ?,?,? WHERE (
+                    SELECT rating FROM public_status_changes WHERE note_id=? ORDER BY sequence DESC LIMIT 1
+                ) IS NOT ?
+            """, (note_id, rating, observed_at, note_id, rating))
+
+
+def public_status_history(db, *, include_notes=False):
+    first, tracked, decisive, helpful, unhelpful = db.execute("""
+        SELECT min(observed_at),count(DISTINCT note_id),
+               count(DISTINCT CASE WHEN rating IN ('CRH','CRNH') THEN note_id END),
+               count(DISTINCT CASE WHEN rating='CRH' THEN note_id END),
+               count(DISTINCT CASE WHEN rating='CRNH' THEN note_id END)
+        FROM public_status_changes
+    """).fetchone()
+    summary = {
+        "first_observation_utc": datetime.fromtimestamp(first, UTC).isoformat() if first is not None else None,
+        "notes_with_known_observations": tracked,
+        "ever_observed_non_nmr": decisive,
+        "ever_observed_crh": helpful,
+        "ever_observed_crnh": unhelpful,
+    }
+    if include_notes:
+        changes = defaultdict(list)
+        for note_id, rating, at in db.execute("""
+            SELECT note_id,rating,observed_at FROM public_status_changes
+            WHERE note_id IN (SELECT note_id FROM public_status_changes WHERE rating IN ('CRH','CRNH'))
+            ORDER BY note_id,sequence
+        """):
+            changes[note_id].append({"rating": rating, "observed_utc": datetime.fromtimestamp(at, UTC).isoformat()})
+        summary["histories_with_non_nmr"] = dict(changes)
+    return summary
 
 
 def restore_trial_digests(db, events):

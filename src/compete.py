@@ -194,6 +194,8 @@ def sync(db, log, mode):
     conflicting_ids = 0
     unmatched_unconfirmed = 0
     with db:
+        if mode == "public":
+            quality.record_public_status_changes(db, notes, time.time())
         if mode == "test" and log.is_file() and not setting(db, "test_trial_digests_checked", False):
             recovered = quality.restore_trial_digests(db, read_events(log))
             db.execute("INSERT OR REPLACE INTO state VALUES('test_trial_digests_checked','true')")
@@ -299,6 +301,7 @@ def sync(db, log, mode):
             [quality.triple_high(n) for n in recent]
         )
     if mode == "public":
+        metrics["observed_status_history"] = quality.public_status_history(db)
         metrics["public_media_yield"] = public_media.summarize(db, log, START, END, time.time())
         if media_replays := rsi_feedback.public_media_replays(log.parent):
             metrics["public_media_replays"] = media_replays

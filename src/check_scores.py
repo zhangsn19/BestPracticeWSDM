@@ -7,6 +7,7 @@ uv run src/check_scores.py --public
 
 import argparse
 import json
+import sqlite3
 import subprocess
 import sys
 from collections import Counter, defaultdict
@@ -16,7 +17,7 @@ from pathlib import Path
 import dotenv
 
 from cnapi.xurl_util import check_xurl_ready, run_xurl
-from quality import rating_label, rating_reasons, receipt_status
+from quality import public_status_history, rating_label, rating_reasons, receipt_status
 
 
 def get_all_test_notes_written() -> list[dict]:
@@ -140,6 +141,11 @@ if __name__ == "__main__":
         "--json", action="store_true", help="Print the raw notes as JSON"
     )
     parser.add_argument(
+        "--history-db",
+        type=Path,
+        help="Include status changes observed by this account's formal writer from its competition database.",
+    )
+    parser.add_argument(
         "--rating-snapshot",
         type=date.fromisoformat,
         help="Join formal receipts to a dated X public download, YYYY-MM-DD (UTC).",
@@ -163,6 +169,8 @@ if __name__ == "__main__":
         help="Cache an official shard, e.g. noteRatings/ratings-00008.zip. Repeat for additional files.",
     )
     args = parser.parse_args()
+    if args.history_db and not args.public:
+        parser.error("--history-db requires --public")
     if args.fetch_archive and not args.rating_snapshot:
         parser.error("--fetch-archive requires --rating-snapshot")
     if args.rating_snapshot and not args.public:
@@ -194,6 +202,15 @@ if __name__ == "__main__":
         )
     if args.public:
         report = public_report(notes)
+        if args.history_db:
+            try:
+                db = sqlite3.connect(args.history_db.resolve().as_uri() + "?mode=ro", uri=True)
+                try:
+                    report["writer_status_history"] = public_status_history(db, include_notes=True)
+                finally:
+                    db.close()
+            except sqlite3.Error as exc:
+                parser.exit(1, f"Could not read the writer's status history: {exc}\n")
         if args.rating_snapshot:
             report["public_archive"] = scan_snapshot(
                 [n["note_id"] for n in report["notes"]],
