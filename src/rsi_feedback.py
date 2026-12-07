@@ -370,6 +370,18 @@ def operational(directory, mode):
         except (ValueError, TypeError, KeyError):
             pass
     if mode == "public":
+        web_queries = completed_replays(
+            directory, "web-query-validation-*.jsonl", "web_query_result",
+            ("at", "model", "snapshot", "periods_utc", "population", "endpoint", "limits", "groups"),
+        )
+        if web_queries:
+            feedback["human_citation_web_queries"] = web_queries
+        query_support = completed_replays(
+            directory, "web-query-support-*.jsonl", "web_query_support_result",
+            ("at", "model", "snapshot", "periods_utc", "parent_trace", "endpoint", "limits", "groups"),
+        )
+        if query_support:
+            feedback["retrieved_page_support"] = query_support
         traits = completed_replays(
             directory, "public-revision-traits-*.jsonl", "public_revision_trait_result",
             ("at", "model", "snapshot", "period_bounds_ms", "method", "limits", "endpoint",

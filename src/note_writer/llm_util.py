@@ -139,7 +139,13 @@ def get_grok_search_json_response(
             raise
         # Some gateways ignore json_schema when search is enabled. Reformat their
         # finished answer without requesting more evidence or changing its claims.
-        if "sources" in schema.get("properties", {}):
+        fields = set(schema.get("properties", {}))
+        if fields == {"url", "finding"}:
+            missing_evidence = (
+                "Copy only an explicit source URL and its associated finding from the research answer. "
+                "If either is missing, return empty strings for both fields. "
+            )
+        elif "sources" in fields:
             missing_evidence = (
                 "Use only an explicit claim, material difference, URLs and supporting passages "
                 "already present in the research answer. If they are missing, return NOT ENOUGH EVIDENCE. "

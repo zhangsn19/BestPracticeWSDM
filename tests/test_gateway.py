@@ -24,6 +24,16 @@ class GatewayTest(TestCase):
             with self.assertRaises(expected):
                 get_grok_search_json_response("verify",{})
             self.assertEqual(post.call_count,len(errors))
+    @patch.dict("os.environ", {"NOTE_MODEL_BASE_URL":"https://example.org/v1"})
+    @patch("note_writer.llm_util._make_request")
+    def test_unstructured_search_lead_uses_its_own_schema(self, request):
+        request.side_effect = ["no attributable source", '{"url":"","finding":""}']
+        schema = {"properties": {"url": {}, "finding": {}}}
+        self.assertEqual(get_grok_search_json_response("Find a source", schema), {"url":"","finding":""})
+        formatting = request.call_args.args[0]
+        self.assertIn("empty strings for both fields", formatting["input"][0]["content"])
+        self.assertNotIn("tools", formatting)
+
     @patch.dict("os.environ", {
         "NOTE_MODEL_BASE_URL": "https://example.org/v1",
         "NOTE_MODEL_NAME": "default-verifier",

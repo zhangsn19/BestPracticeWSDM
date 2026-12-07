@@ -160,7 +160,7 @@ class WriterSmokeTest(TestCase):
         leads = []
         counts = {}
         result = research_post_and_write_note(self.post, search_recipe="Look for dated schedules.", research_urls=leads, query_counts=counts)
-        self.assertEqual(counts, {"planned": 2, "completed": 2})
+        self.assertEqual(counts, {"planned": 2, "completed": 2, "returned_urls_with_page_action": 0})
         self.assertEqual(leads, ["https://example.org/archive"])
         self.assertEqual(result.refusal, "DRAFT FAILED EVIDENCE CHECK")
         plan, lookup1, lookup2, write, verify = self.search.call_args_list
