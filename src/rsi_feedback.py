@@ -382,6 +382,12 @@ def operational(directory, mode):
         )
         if query_support:
             feedback["retrieved_page_support"] = query_support
+        cited_excerpts = completed_replays(
+            directory, "cited-excerpts-*.jsonl", "cited_excerpt_result",
+            ("at", "model", "snapshot", "periods_utc", "endpoint", "controls", "limits", "groups"),
+        )
+        if cited_excerpts:
+            feedback["cited_x_excerpt_checks"] = cited_excerpts
         traits = completed_replays(
             directory, "public-revision-traits-*.jsonl", "public_revision_trait_result",
             ("at", "model", "snapshot", "period_bounds_ms", "method", "limits", "endpoint",
@@ -601,6 +607,7 @@ DIMENSIONS = (
     "separate_research",
     "open_citations",
     "reader_query",
+    "use_cited_excerpts",
 )
 
 
@@ -640,6 +647,8 @@ def design(
         "reader_query adds untrusted reader clues to preliminary query planning on posts with suggestions. "
         "Use this option to test retrieval of primary records. Only the retrieved leads go to the writer "
         "unless the separate use_request_suggestions option is already enabled. "
+        "use_cited_excerpts supplies ID-matched public text from external X statuses cited in a draft only to its verifier. "
+        "Use the paired citation and substitution results when proposing this test. "
         "open_citations explicitly asks verification to inspect each cited URL. Tool actions and "
         "re-review decisions describe verification behavior; evaluate its helpful yield in fresh trials. "
         "Avoid rewording a previously unsuccessful idea. Prefer an untested mechanism when prior "
@@ -687,6 +696,7 @@ def describe_policy(encoded):
     for key, label in (
         ("use_request_suggestions", "Use reader search leads."),
         ("reader_query", "Use reader clues when planning searches for primary records."),
+        ("use_cited_excerpts", "Read public excerpts of cited X posts during verification."),
         ("use_attached_media", "Inspect labeled attachments."),
         ("separate_research", "Compose from a source record."),
         (

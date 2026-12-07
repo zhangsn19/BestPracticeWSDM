@@ -136,6 +136,7 @@ class ResearchStrategy:
     search_recipe: str = ""
     open_citations: bool = False
     reader_query: bool = False
+    use_cited_excerpts: bool = False
 
     @classmethod
     def decode(cls, policy):
@@ -155,6 +156,7 @@ class ResearchStrategy:
                     else "",
                     value.get("open_citations") is True,
                     value.get("reader_query") is True,
+                    value.get("use_cited_excerpts") is True,
                 )
         return cls(policy)
 
@@ -168,6 +170,8 @@ class ResearchStrategy:
             del data["open_citations"]
         if not self.reader_query:
             del data["reader_query"]
+        if not self.use_cited_excerpts:
+            del data["use_cited_excerpts"]
         return json.dumps(data, ensure_ascii=False)
 
 

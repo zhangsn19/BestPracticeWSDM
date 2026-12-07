@@ -80,6 +80,37 @@ class WriterSmokeTest(TestCase):
         self.assertNotIn("open the full cited URL",write.args[0])
         self.assertIn("open the full cited URL",verify.args[0])
 
+    @patch("note_writer.reader_sources.fetch_excerpt")
+    def test_cited_status_text_only_reaches_enabled_verifier(self, fetch):
+        from rsi import ResearchStrategy
+        from rsi_feedback import design
+
+        base = ResearchStrategy("Trace the claim.", open_citations=True)
+        self.assertNotIn("use_cited_excerpts", base.encode())
+        with patch("rsi_feedback.get_grok_search_json_response", return_value={
+            "dimension": "use_cited_excerpts", "change": "on", "hypothesis": "Check attribution."
+        }):
+            encoded, _, _ = design(base, {base}, [], {}, {}, [])
+        self.assertEqual(
+            ResearchStrategy.decode(encoded),
+            ResearchStrategy("Trace the claim.", open_citations=True, use_cited_excerpts=True),
+        )
+        url = "https://x.com/author/status/123"
+        draft = dict(self.draft, note_text="The library calendar lists Tuesday. " + url)
+        fetch.return_value = {"source_post": url, "excerpt": "Official reading room schedule."}
+        self.search.side_effect = [draft, {"supported": True}, draft, {"supported": False}]
+
+        self.assertIsNotNone(research_post_and_write_note(self.post).note)
+        fetch.assert_not_called()
+        counts = {}
+        result = research_post_and_write_note(self.post, use_cited_excerpts=True, excerpt_counts=counts)
+        fetch.assert_called_once_with(url, verify_status_id=True)
+        self.assertEqual(result.refusal, "DRAFT FAILED EVIDENCE CHECK")
+        self.assertEqual(counts, {"eligible": 1, "requested": 1, "returned": 1, "errors": 0})
+        prompts = [call.args[0] for call in self.search.call_args_list]
+        self.assertTrue(all("Official reading room schedule." not in prompt for prompt in prompts[:-1]))
+        self.assertIn("Official reading room schedule.", prompts[-1])
+
     def test_unsupported_note_is_skipped(self):
         self.search.side_effect = [self.draft, {"supported": False}]
         self.assertEqual(

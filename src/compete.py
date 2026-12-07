@@ -463,6 +463,7 @@ def assess(
     page_actions = []
     research_urls = []
     query_counts = {}
+    excerpt_counts = {}
     result = research_post_and_write_note(
         post,
         research_hint=strategy.instruction
@@ -484,6 +485,8 @@ def assess(
         research_urls=research_urls,
         query_counts=query_counts,
         open_citations=strategy.open_citations,
+        use_cited_excerpts=strategy.use_cited_excerpts,
+        excerpt_counts=excerpt_counts,
         research_model=research_model,
         revision_hint=revision_hint,
         revision_source_scope=revision_source_scope,
@@ -540,6 +543,7 @@ def assess(
         **({"preliminary_source_urls": len(set(research_urls))}
            if (strategy.search_recipe or strategy.reader_query and reader_suggestions(post)) and rejected is None else {}),
         **({"preliminary_queries": query_counts} if query_counts else {}),
+        **({"cited_x_excerpt_coverage": excerpt_counts} if excerpt_counts else {}),
         score=score,
         **verification,
     )
