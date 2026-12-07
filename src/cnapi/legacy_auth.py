@@ -49,15 +49,16 @@ def _header(method: str, url: str, credentials: tuple[str, str, str, str]) -> st
 
 
 def request(args: list[str]) -> dict:
-    # Support the two command shapes used by the starter's feed, scores and submit clients.
+    # Support read-only API lookups and the starter's note submission client.
     if len(args) == 1:
         method, path, body = "GET", args[0], None
     elif len(args) == 5 and args[:2] == ["-X", "POST"] and args[3] == "-d":
         method, path, body = "POST", args[2], args[4]
     else:
         raise ValueError("Unsupported X API command")
-    if path != "/2/notes" and not path.startswith(("/2/notes/", "/2/notes?")):
-        raise ValueError("Expected an X Community Notes API path")
+    post_lookup = method == "GET" and path.startswith("/2/tweets?")
+    if not post_lookup and path != "/2/notes" and not path.startswith(("/2/notes/", "/2/notes?")):
+        raise ValueError("Expected an X Community Notes request or a read-only post lookup")
 
     credentials = tuple(os.environ[key] for key in ENV_KEYS)
     url = "https://api.x.com" + path

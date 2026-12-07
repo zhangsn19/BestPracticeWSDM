@@ -98,29 +98,42 @@ def check(pair):
     row["shared_returned"] = len(shared)
     if not shared:
         return row
+    row["verdicts"] = judge_drafts(
+        pair,
+        description(pid, post["excerpt"]),
+        ARMS,
+        lambda nid, arm: {"excerpts": evidence[nid] if arm == "cited_excerpts" else ()},
+        "reader-verifier-v1",
+    )
+    return row
+
+
+def description(pid, excerpt):
     at = datetime.fromtimestamp(((int(pid) >> 22) + 1288834974657) / 1000, UTC)
-    description = (
+    return (
         "Assess the original post as of its publication. Use the cited source records as evidence. "
         "Exclude later Community Notes and reader ratings as sources. The original post is supplied "
         "as a possibly truncated public text excerpt.\n"
         + json.dumps(
-            {"post_id": pid, "posted_utc": at.isoformat(), "excerpt": post["excerpt"]},
+            {"post_id": pid, "posted_utc": at.isoformat(), "excerpt": excerpt},
             ensure_ascii=False,
         )
     )
+
+
+def judge_drafts(pair, description, arms, inputs, seed):
+    texts = {n.note: n.summary for n in pair}
     verdicts = {nid: {} for nid in texts}
     calls = sorted(
-        ((nid, arm) for nid in texts for arm in ARMS),
-        key=lambda key: sha256(
-            ("/".join(key) + "/reader-verifier-v1").encode()
-        ).digest(),
+        ((nid, arm) for nid in texts for arm in arms),
+        key=lambda key: sha256(("/".join(key) + "/" + seed).encode()).digest(),
     )
     for nid, arm in calls:
         try:
             verdicts[nid][arm] = _verify_note(
                 description,
                 texts[nid],
-                excerpts=evidence[nid] if arm == "cited_excerpts" else (),
+                **inputs(nid, arm),
             )
         except (
             requests.RequestException,
@@ -130,13 +143,10 @@ def check(pair):
             ValueError,
         ) as exc:
             verdicts[nid][arm] = type(exc).__name__
-    row["verdicts"] = {
-        "first_crh" if n.helpful else "other": verdicts[n.note] for n in pair
-    }
-    return row
+    return {"first_crh" if n.helpful else "other": verdicts[n.note] for n in pair}
 
 
-def summarize(rows):
+def summarize_verdicts(rows, arms):
     paired = [
         r["verdicts"]
         for r in rows
@@ -146,7 +156,7 @@ def summarize(rows):
         )
     ]
     tally = {}
-    for arm in ARMS:
+    for arm in arms:
         outcomes = Counter(
             (pair["first_crh"][arm], pair["other"][arm]) for pair in paired
         )
@@ -157,7 +167,7 @@ def summarize(rows):
             "accepted_neither": outcomes[False, False],
         }
     changes = {}
-    for arm in ARMS[1:]:
+    for arm in arms[1:]:
         changes[arm] = {}
         for label in ("first_crh", "other"):
             outcomes = Counter((p[label]["standard"], p[label][arm]) for p in paired)
@@ -168,13 +178,19 @@ def summarize(rows):
     return {
         "selected": len(rows),
         "target_excerpt": dict(Counter(r["context"] for r in rows)),
-        "both_received_a_shared_excerpt": sum(
-            bool(r.get("shared_returned")) for r in rows
-        ),
         "incomplete_verifier_pairs": sum("verdicts" in r for r in rows) - len(paired),
         "complete_six_check_pairs": len(paired),
         "acceptance": tally,
         "changes_vs_standard": changes,
+    }
+
+
+def summarize(rows):
+    return {
+        **summarize_verdicts(rows, ARMS),
+        "both_received_a_shared_excerpt": sum(
+            bool(r.get("shared_returned")) for r in rows
+        ),
     }
 
 

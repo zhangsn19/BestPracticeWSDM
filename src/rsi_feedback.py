@@ -395,6 +395,24 @@ def operational(directory, mode):
         )
         if reader_verifier:
             feedback["reader_rated_verification"] = reader_verifier
+        reader_media = completed_replays(
+            directory, "reader-media-*.jsonl", "reader_media_result",
+            ("at", "model", "snapshot", "parent", "endpoint", "method", "limits", "groups"),
+        )
+        if reader_media:
+            feedback["reader_rated_visual_verification"] = reader_media
+        media_diagnoses = completed_replays(
+            directory, "reader-media-diagnosis-*.jsonl", "reader_media_diagnosis_result",
+            ("at", "model", "snapshot", "media_run", "method", "limits", "posts", "groups"),
+        )
+        if media_diagnoses:
+            feedback["reader_rated_verification_gaps"] = media_diagnoses
+        source_access = completed_replays(
+            directory, "reader-media-source-access-*.jsonl", "reader_media_source_access_result",
+            ("at", "media_run", "diagnosis_run", "method", "limits", "source_access", "image_control"),
+        )
+        if source_access:
+            feedback["reader_rated_source_availability"] = source_access
         traits = completed_replays(
             directory, "public-revision-traits-*.jsonl", "public_revision_trait_result",
             ("at", "model", "snapshot", "period_bounds_ms", "method", "limits", "endpoint",
