@@ -12,9 +12,9 @@ import requests
 from iterate import record
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.write_note import VERIFICATION_SCHEMA
-from public_source_index import citation_urls
 from quality import rating_label
 from rating_lag import enrolled_writers, statuses, tables
+from replay_related_sources import urls
 from retry_yield import read_events
 from source_history import URL
 from validate_public_sources import HOUR
@@ -22,7 +22,7 @@ from validate_web_queries import RECIPES
 
 
 def reference_notes(cases, notes, history, writers):
-    # Select one historically successful, single-citation Note per post before examining retrieved URLs.
+    # Select one historically successful Note per post before examining retrieved URLs.
     candidates = {}
     ids = set(cases)
     for r in notes:
@@ -36,21 +36,21 @@ def reference_notes(cases, notes, history, writers):
         pid, nid, at = r["tweetId"], r["noteId"], int(r["createdAtMillis"])
         if not 0 <= at - ((int(pid) >> 22) + 1288834974657) < 8 * HOUR:
             continue
-        links = citation_urls(text)
-        if len(links) == 1 and len(URL.findall(text)) == 1:
-            candidates[nid] = pid, at, URL.sub(" ", text).strip(), links[0]
+        links = urls(text)
+        if links:
+            candidates[nid] = pid, at, URL.sub(" ", text).strip(), links
     chosen = {}
     for r in history:
         nid = r["noteId"]
         if nid not in candidates or rating_label(r["firstNonNMRStatus"]) != "CRH":
             continue
-        pid, at, prose, url = candidates[nid]
+        pid, at, prose, links = candidates[nid]
         stamp = r["timestampMillisOfFirstNonNMRStatus"]
         if prose and stamp.isdigit() and 0 <= int(stamp) - at <= 72 * HOUR:
             order = (at, int(nid))
             if pid not in chosen or order < chosen[pid][0]:
-                chosen[pid] = order, prose, url
-    return {pid: (prose, url) for pid, (_, prose, url) in chosen.items()}
+                chosen[pid] = order, prose, links
+    return {pid: (prose, links) for pid, (_, prose, links) in chosen.items()}
 
 
 def verify(prose, links, model):
@@ -78,7 +78,7 @@ def verify(prose, links, model):
 def contrast(case, reference, model):
     prose, original = reference
     arms = {
-        "reference": [original],
+        "reference": original,
         **{arm: case["arms"][arm]["returned"] for arm in RECIPES},
     }
     checked, results = {}, {}
@@ -147,6 +147,7 @@ def run(args):
     report = {
         "model": args.model,
         "parent_trace": args.retrieval.name,
+        "reference_selection": "Earliest qualifying Note per post, using all its cited URLs together.",
         "snapshot": parent["snapshot"],
         "periods_utc": parent["periods_utc"],
         "groups": {},
@@ -178,7 +179,10 @@ def run(args):
             report["groups"][group] = {
                 "sampled": len(pids),
                 "complete_retrieval_pairs": sum(pid in complete for pid in pids),
-                "single_reference_cases": len(rows),
+                "reference_cases": len(rows),
+                "reference_url_counts": dict(
+                    Counter(len(refs[pid][1]) for pid in eligible)
+                ),
                 "complete_checks": len(measured),
                 "claim_only_supported": sum(
                     r["claim_terms"]["verdict"] == "supported"

@@ -135,7 +135,7 @@ class WebQueryTests(TestCase):
             },
         }
         with patch("validate_query_support.verify", side_effect=ValueError()) as verify:
-            result = contrast(case, ("Correction", url), "model")
+            result = contrast(case, ("Correction", [url]), "model")
         verify.assert_called_once()
         self.assertEqual(result["reference"], result["claim_terms"])
         self.assertEqual(result["reference"]["verdict"], "error")
@@ -172,5 +172,10 @@ class WebQueryTests(TestCase):
         ]
         self.assertEqual(
             reference_notes([pid], notes, history, {"api"}),
-            {pid: ("First", "https://example.org/record")},
+            {
+                pid: (
+                    "First",
+                    ["https://example.org/record", "https://example.org/other"],
+                )
+            },
         )

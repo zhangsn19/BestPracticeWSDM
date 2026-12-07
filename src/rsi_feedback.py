@@ -378,7 +378,7 @@ def operational(directory, mode):
             feedback["human_citation_web_queries"] = web_queries
         query_support = completed_replays(
             directory, "web-query-support-*.jsonl", "web_query_support_result",
-            ("at", "model", "snapshot", "periods_utc", "parent_trace", "endpoint", "limits", "groups"),
+            ("at", "model", "snapshot", "periods_utc", "parent_trace", "reference_selection", "endpoint", "limits", "groups"),
         )
         if query_support:
             feedback["retrieved_page_support"] = query_support
