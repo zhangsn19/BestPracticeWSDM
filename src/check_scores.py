@@ -10,7 +10,8 @@ import json
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from pathlib import Path
 
 import dotenv
 
@@ -138,7 +139,47 @@ if __name__ == "__main__":
     parser.add_argument(
         "--json", action="store_true", help="Print the raw notes as JSON"
     )
+    parser.add_argument(
+        "--rating-snapshot",
+        type=date.fromisoformat,
+        help="Join formal receipts to a dated X public download, YYYY-MM-DD (UTC).",
+    )
+    parser.add_argument(
+        "--archive-root",
+        type=Path,
+        default=Path(".run/x-public-data"),
+        help="Root containing YYYY/MM/DD/{noteRatings,notes} directories.",
+    )
+    parser.add_argument(
+        "--published-rating-shards",
+        type=int,
+        help="Number of ratings ZIPs on X's download list for that release. Omit if unknown.",
+    )
+    parser.add_argument(
+        "--fetch-archive",
+        action="append",
+        default=[],
+        metavar="RELATIVE_ZIP",
+        help="Cache an official shard, e.g. noteRatings/ratings-00008.zip. Repeat for additional files.",
+    )
     args = parser.parse_args()
+    if args.fetch_archive and not args.rating_snapshot:
+        parser.error("--fetch-archive requires --rating-snapshot")
+    if args.rating_snapshot and not args.public:
+        parser.error("--rating-snapshot requires --public")
+    if args.published_rating_shards is not None and (
+        not args.rating_snapshot or args.published_rating_shards < 1
+    ):
+        parser.error(
+            "--published-rating-shards requires a snapshot and a positive count"
+        )
+    if args.rating_snapshot:
+        from public_rating_snapshot import ARCHIVE_NAME, scan_snapshot
+
+        if any(not ARCHIVE_NAME.fullmatch(name) for name in args.fetch_archive):
+            parser.error(
+                "--fetch-archive requires noteRatings/ratings-NNNNN.zip or notes/notes-NNNNN.zip"
+            )
     xurl_problem = check_xurl_ready()
     if xurl_problem:
         sys.exit(xurl_problem)
@@ -152,7 +193,16 @@ if __name__ == "__main__":
             "enrolled as an AI Note Writer (README step 2.2)."
         )
     if args.public:
-        print(json.dumps(public_report(notes), indent=2))
+        report = public_report(notes)
+        if args.rating_snapshot:
+            report["public_archive"] = scan_snapshot(
+                [n["note_id"] for n in report["notes"]],
+                args.archive_root,
+                args.rating_snapshot,
+                args.published_rating_shards,
+                fetch=args.fetch_archive,
+            )
+        print(json.dumps(report, indent=2))
     elif args.json:
         print(json.dumps(notes, indent=2))
     else:
