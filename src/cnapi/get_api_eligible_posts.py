@@ -9,7 +9,7 @@ from data_models import Media, Post, PostWithContext, UnavailableReference
 
 def _fetch_posts_eligible_for_notes(
     max_results: int = 2, test_mode: bool = True, pagination_token: str | None = None,
-    *, include_authors: bool = False,
+    *, include_authors: bool = False, include_link_entities: bool = False,
 ) -> dict:
     """
     Fetch posts eligible for notes by calling the Community Notes API.
@@ -28,6 +28,7 @@ def _fetch_posts_eligible_for_notes(
         f"?test_mode={'true' if test_mode else 'false'}"
         f"&max_results={max_results}"
         "&tweet.fields=author_id,created_at,public_metrics,referenced_tweets,media_metadata,note_tweet,note_request_suggestions,suggested_source_links_with_counts"
+        f"{',entities' if include_link_entities else ''}"
         f"&expansions={expansions}"
         "&media.fields=alt_text,duration_ms,height,media_key,preview_image_url,public_metrics,type,url,width,variants"
     )

@@ -376,6 +376,13 @@ def operational(directory, mode):
         )
         if self_links:
             feedback["reader_self_link_comparisons"] = self_links
+        authored = completed_replays(
+            directory, "formal-authored-link-*.jsonl", "authored_link_result",
+            ("at", "model", "parent_generation", "population", "endpoint", "feed_posts", "groups",
+             "repeated_cohort", "previously_selected_in_repeat"),
+        )
+        if authored:
+            feedback["authored_link_comparisons"] = authored
         citations = directory / "historical-self-citations.json"
         if citations.is_file():
             try:
