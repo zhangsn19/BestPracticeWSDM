@@ -388,6 +388,13 @@ def operational(directory, mode):
         )
         if cited_excerpts:
             feedback["cited_x_excerpt_checks"] = cited_excerpts
+        reader_verifier = completed_replays(
+            directory, "reader-verifier-*.jsonl", "reader_verifier_result",
+            ("at", "model", "snapshot", "period_bounds_ms", "prior_sample_excluded",
+             "endpoint", "method", "limits", "groups"),
+        )
+        if reader_verifier:
+            feedback["reader_rated_verification"] = reader_verifier
         traits = completed_replays(
             directory, "public-revision-traits-*.jsonl", "public_revision_trait_result",
             ("at", "model", "snapshot", "period_bounds_ms", "method", "limits", "endpoint",
@@ -648,7 +655,8 @@ def design(
         "Use this option to test retrieval of primary records. Only the retrieved leads go to the writer "
         "unless the separate use_request_suggestions option is already enabled. "
         "use_cited_excerpts supplies ID-matched public text from external X statuses cited in a draft only to its verifier. "
-        "Use the paired citation and substitution results when proposing this test. "
+        "Compare the paired citation substitutions and reader-rated verification results. Check how often "
+        "the identical standard verifier changed its own verdict in the repeated control. "
         "open_citations explicitly asks verification to inspect each cited URL. Tool actions and "
         "re-review decisions describe verification behavior; evaluate its helpful yield in fresh trials. "
         "Avoid rewording a previously unsuccessful idea. Prefer an untested mechanism when prior "
