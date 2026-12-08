@@ -86,6 +86,25 @@ def sample(rows, bounds, limit):
     return groups
 
 
+def archive_sample(note_paths, status_paths, enrollment_paths, bounds, limit):
+    writers = enrolled_writers(enrollment_paths)
+    fields = {
+        "classification",
+        "noteId",
+        "tweetId",
+        "createdAtMillis",
+        "noteAuthorParticipantId",
+        "summary",
+    }
+    notes = (
+        r for r in tables(note_paths, fields) if r["noteAuthorParticipantId"] in writers
+    )
+    rows, _, _ = read_notes(
+        notes, statuses(status_paths), bounds[0], bounds[-1], include_missing=True
+    )
+    return sample(rows, bounds, limit)
+
+
 def original_inputs(ids):
     inputs = {}
     for offset in range(0, len(ids), 100):
@@ -187,23 +206,9 @@ def main():
     if issue := check_xurl_ready():
         cli.error(issue)
     bounds = periods(args.snapshot)
-    writers = enrolled_writers(args.enrollment)
-    fields = {
-        "classification",
-        "noteId",
-        "tweetId",
-        "createdAtMillis",
-        "noteAuthorParticipantId",
-        "summary",
-    }
-    notes = (
-        r for r in tables(args.notes, fields) if r["noteAuthorParticipantId"] in writers
-    )
-    rows, _, _ = read_notes(
-        notes, statuses(args.status), bounds[0], bounds[-1], include_missing=True
-    )
+    count = args.per_period + (args.semantic_posts if args.semantic_model else 0)
+    groups = archive_sample(args.notes, args.status, args.enrollment, bounds, count)
     if args.compare_ties:
-        groups = sample(rows, bounds, args.per_period + args.semantic_posts)
         result = {
             "rule": PRIORITY_RULE,
             "model": args.semantic_model,
@@ -225,11 +230,9 @@ def main():
         args.output.write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result["groups"]))
         return
-    train, holdout = sample(rows, bounds, args.per_period)
+    train, holdout = (group[: args.per_period] for group in groups)
     if args.semantic_model:
-        extra = sample(rows, bounds, args.per_period + args.semantic_posts)[1][
-            args.per_period :
-        ]
+        extra = groups[1][args.per_period :]
         inputs = original_inputs([r.post for r in extra])
         ids = [r.post for r in extra if r.post in inputs]
 

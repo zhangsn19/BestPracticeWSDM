@@ -29,6 +29,7 @@ import public_post_priority
 import public_priority_ties
 import public_record_shadow
 import public_revision_trial
+import public_type_shadow
 import qualification_gate
 import quality
 import replay_recheck
@@ -72,6 +73,7 @@ def initialize(db):
     public_evidence_retry.initialize(db)
     public_media.initialize(db)
     public_post_priority.initialize(db)
+    public_type_shadow.initialize(db)
     public_record_shadow.initialize(db)
     public_revision_trial.initialize(db)
     revision_pilot.initialize(db)
@@ -312,6 +314,7 @@ def sync(db, log, mode):
             [quality.triple_high(n) for n in recent]
         )
     if mode == "public":
+        metrics["public_type_shadow"] = public_type_shadow.metrics(db, START, END, time.time())
         metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
@@ -922,7 +925,7 @@ def flush(db, log, mode):
     )
 
 
-def capture_public_head(db, posts, observed_at, *, priority_model=None):
+def capture_public_head(db, posts, observed_at, *, priority_model=None, type_fit=None):
     """Save this response before another feed, receipt or model call can fail."""
     contexts = {p.post.post_id: p for p in posts}
     first_audit = setting(db, "public_head_audit_since") is None
@@ -961,6 +964,8 @@ def capture_public_head(db, posts, observed_at, *, priority_model=None):
                 )
                 if priority_model:
                     public_post_priority.capture(db, context, priority_model)
+                if type_fit:
+                    public_type_shadow.capture(db, context, type_fit)
 
 
 def recover_deferred_public_posts(db, args, head, cursor, page_size):
@@ -1055,7 +1060,18 @@ def fetch(db, args):
                 record(args.log, event="public_scan_size_changed", previous=previous_size,
                        current=page_size, snapshot_tail=len(baseline))
             priority_model = args.model if getattr(args, "public_post_priority", False) and not args.public_corpus else None
-            capture_public_head(db, posts, observed_at, priority_model=priority_model)
+            fit = getattr(args, "public_type_fit", None)
+            capture_public_head(db, posts, observed_at, priority_model=priority_model, type_fit=fit)
+            if fit:
+                job = args.type_shadow_job
+                if job is not None and job.done():
+                    try:
+                        job.result()
+                    except Exception as exc:  # noqa: BLE001 -- optional shadow computation
+                        record(args.log, event="public_type_shadow_error", error=type(exc).__name__)
+                    args.type_shadow_job = None
+                if args.type_shadow_job is None and public_type_shadow.pending(db):
+                    args.type_shadow_job = args.record_shadow_pool.submit(public_type_shadow.score_one, args.db, args.log)
             if admitted:
                 posts = recover_deferred_public_posts(db, args, posts, public_cursor, page_size)
             return "public", posts, None
@@ -1770,6 +1786,13 @@ def run(args):
     args.log.parent.mkdir(parents=True, exist_ok=True)
     args.db.parent.mkdir(parents=True, exist_ok=True)
     with args.db.with_suffix(".lock").open("a") as lock, ThreadPoolExecutor(max_workers=1) as shadow_pool:
+        args.public_type_fit = None
+        args.type_shadow_job = None
+        if (fit_path := getattr(args, "public_type_study", None)) and args.publish_when_admitted and not args.public_corpus:
+            try:
+                args.public_type_fit = public_type_shadow.load_fit(fit_path, args.model)
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                record(args.log, event="public_type_study_unavailable", error=type(exc).__name__)
         args.record_shadow_pool = shadow_pool
         args.record_shadow_job = None
         try:
@@ -1853,6 +1876,7 @@ def run(args):
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
             public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
             public_quality_image_retry=getattr(args,"public_quality_image_retry",False),
+            public_type_fit=args.public_type_fit[0] if args.public_type_fit else None,
             public_post_priority=getattr(args, "public_post_priority", False),
             public_priority_tiebreak=getattr(args, "public_priority_tiebreak", False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
@@ -1940,6 +1964,7 @@ if __name__ == "__main__":
         action="store_true",
         help="Trial a verified source record before composition",
     )
+    parser.add_argument("--public-type-study", type=Path, help="Record frozen claim-type forecasts on new public posts in shadow.")
     parser.add_argument("--public-priority-tiebreak", action="store_true",
                         help="Enable post priority and compare two-order tie breaking with FIFO on spare searches.")
     parser.add_argument("--public-post-priority", action="store_true",

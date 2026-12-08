@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +8,7 @@ from unittest.mock import patch
 
 import compete
 import public_post_priority as priority
+import public_type_shadow as type_shadow
 import rsi
 from data_models import Post, PostWithContext, ProposedMisleadingNote
 
@@ -155,10 +157,17 @@ class PriorityTests(TestCase):
             ][arm]
 
         self.assertEqual(result()["mature_unknown"], 1)
+        for metric in (
+            "crh_per_mature_slot_bounds",
+            "crh_per_mature_drafted_post_bounds",
+            "crh_per_mature_confirmed_note_bounds",
+        ):
+            self.assertEqual(result()[metric], [0, 1])
         self.db.execute(
             "UPDATE submissions SET receipt_digest=draft_digest WHERE post=?", (pid,)
         )
         self.assertEqual(result()["mature_crh"], 1)
+        self.assertEqual(result()["crh_per_mature_confirmed_note_bounds"], [1, 1])
         self.assertEqual(
             0,
             priority.metrics(self.db, compete.START, compete.END, self.now)[0][
@@ -248,6 +257,7 @@ class PriorityTests(TestCase):
         )
         self.assertEqual(group["crh_fraction_of_observed_notes"], 0.5)
         self.assertEqual(group["crh_per_mature_attempt_bounds"], [1 / 5, 3 / 5])
+        self.assertEqual(group["crh_per_mature_drafted_post_bounds"], [1 / 4, 3 / 4])
         self.assertIsNone(data["unscored"]["crh_fraction_of_observed_notes"])
 
     def test_new_tie_arms_balance_separately_and_resume_before_reranking(self):
@@ -320,6 +330,77 @@ class PriorityTests(TestCase):
         self.assertIn(
             seen[2][1], {"post_priority_extra/fifo", "post_priority_extra/ranked"}
         )
+
+    def test_type_forecasts_use_frozen_inputs_and_observed_outcomes(self):
+        scores = {tag: {"score": 0.1} for tag in type_shadow.TYPES}
+        scores["media"]["score"] = 0.2
+        study = self.root / "study.json"
+        study.write_text(
+            json.dumps(
+                {
+                    "snapshot": "2026-12-06",
+                    "offset": 1800,
+                    "rule": type_shadow.RULE,
+                    "model": "test",
+                    "frozen_type_scores": scores,
+                }
+            )
+        )
+        fit = type_shadow.load_fit(study, "test")
+        posts = [
+            PostWithContext(
+                post=Post(
+                    post_id=pid,
+                    author_id="a",
+                    text=pid,
+                    media=[],
+                    created_at=datetime.fromtimestamp(self.now - 60, UTC),
+                )
+            )
+            for pid in ("a", "b", "c", "d")
+        ]
+        compete.capture_public_head(self.db, posts, self.now, type_fit=fit)
+        posts[0].post.text = "edited"
+        compete.capture_public_head(
+            self.db, posts, self.now + 1, type_fit=("changed", *fit[1:])
+        )
+        with (
+            patch("public_type_shadow.time.time", return_value=self.now + 2),
+            patch(
+                "public_type_shadow.classify",
+                return_value=["event", "media", "event", "media"],
+            ) as judge,
+        ):
+            type_shadow.score_one(self.root / "test.db", self.args.log)
+            self.assertEqual(
+                [p["text"] for p in judge.call_args.args[0]], ["a", "b", "c", "d"]
+            )
+        self.assertFalse(type_shadow.pending(self.db))
+        self.assertEqual(
+            self.db.execute(
+                "SELECT count(*) FROM public_type_shadow WHERE original IS NOT NULL"
+            ).fetchone()[0],
+            0,
+        )
+        for pid, at in (("b", self.now + 10), ("d", self.now + 1)):
+            self.db.execute(
+                "INSERT INTO submissions(mode,post,stage,at) VALUES('public',?,'confirmed',?)",
+                (pid, at),
+            )
+            self.db.execute("INSERT INTO public_attempts VALUES(0,?,1)", (pid,))
+            self.db.execute(
+                "INSERT INTO official_quality VALUES('public',?,1,'CRH',?)",
+                (pid, 72 * 3600),
+            )
+        data = type_shadow.metrics(
+            self.db, compete.START, compete.END, self.now + 93 * 3600
+        )[0]
+        self.assertEqual(
+            (data["switched"], data["previous_submission_or_unknown_time"]), (1, 1)
+        )
+        self.assertEqual(data["mature_selections"]["ranked"]["crh"], 1)
+        self.assertEqual(data["mature_selections"]["fifo"]["crh"], 0)
+        self.assertEqual(data["mature_selections"]["ranked"]["slots"], 2)
 
     def test_migrate_existing_extra_trial_preserves_assignment(self):
         self.db.execute("ALTER TABLE public_priority_trials DROP COLUMN tie_verdict")

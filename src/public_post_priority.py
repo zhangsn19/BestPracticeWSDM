@@ -270,6 +270,31 @@ def finish(db, pid, draft):
     )
 
 
+def crh_bounds(good, unknown, total):
+    return [good / total, (good + unknown) / total] if total else None
+
+
+def extra_report(counts):
+    if not counts:
+        return {}
+    return {
+        **counts,
+        "crh_per_mature_slot_bounds": crh_bounds(
+            counts["mature_crh"], counts["mature_unknown"], counts["mature_assigned"]
+        ),
+        "crh_per_mature_drafted_post_bounds": crh_bounds(
+            counts["mature_drafted_crh"],
+            counts["mature_drafted_unknown"],
+            counts["mature_drafted"],
+        ),
+        "crh_per_mature_confirmed_note_bounds": crh_bounds(
+            counts["mature_crh"],
+            counts["mature_confirmed_unknown"],
+            counts["mature_confirmed"],
+        ),
+    }
+
+
 def level_report(counts):
     n = counts["mature_attempts"]
     good = counts["crh_from_mature_attempts"]
@@ -279,9 +304,12 @@ def level_report(counts):
         "crh_fraction_of_observed_notes": counts["CRH"] / counts["observed_72h"]
         if counts["observed_72h"]
         else None,
-        "crh_per_mature_attempt_bounds": [good / n, (good + unknown) / n]
-        if n
-        else None,
+        "crh_per_mature_attempt_bounds": crh_bounds(good, unknown, n),
+        "crh_per_mature_drafted_post_bounds": crh_bounds(
+            counts["mature_drafted_crh"],
+            counts["mature_drafted_unknown"],
+            counts["mature_drafted"],
+        ),
     }
 
 
@@ -334,11 +362,15 @@ def metrics(db, start, end, now):
                 totals[rating] += 1
         # At a common age, even a note written at the last opportunity had a full observation window.
         if attempted and now >= min(end, created + 8 * 3600) + PUBLIC_AGE + 12 * 3600:
-            totals["mature_attempts"] += 1
+            totals.update(mature_attempts=1, mature_drafted=int(drafted))
             if stage in ("sending", "ready") or confirmed and rating is None:
-                totals["unknown_mature_attempts"] += 1
+                totals.update(
+                    unknown_mature_attempts=1, mature_drafted_unknown=int(drafted)
+                )
             elif confirmed and rating == "CRH":
-                totals["crh_from_mature_attempts"] += 1
+                totals.update(
+                    crh_from_mature_attempts=1, mature_drafted_crh=int(drafted)
+                )
     shadows = {}
     for (model, rule, scoring), group in groups.items():
         shadow = Counter(
@@ -424,13 +456,22 @@ def metrics(db, start, end, now):
             mature_nmr=0,
         )
         if now >= min(end, created + 8 * 3600) + 84 * 3600:
-            c.update(mature_assigned=1, mature_confirmed=int(confirmed))
+            c.update(
+                mature_assigned=1,
+                mature_drafted=drafted,
+                mature_confirmed=int(confirmed),
+            )
             if (confirmed and (not exact or rating is None)) or stage in (
                 "sending",
                 "ready",
             ):
-                c["mature_unknown"] += 1
+                c.update(
+                    mature_unknown=1,
+                    mature_confirmed_unknown=int(confirmed),
+                    mature_drafted_unknown=drafted,
+                )
             elif confirmed:
+                c["mature_drafted_crh"] += int(rating == "CRH" and drafted)
                 c[
                     {"CRH": "mature_crh", "CRNH": "mature_crnh", "NMR": "mature_nmr"}[
                         rating
@@ -450,7 +491,7 @@ def metrics(db, start, end, now):
             },
             "shadow_half_budget": shadows.get((model, rule, scoring), {}),
             "extra_search": {
-                arm: dict(live[model, rule, scoring, arm])
+                arm: extra_report(live[model, rule, scoring, arm])
                 for arm in ("fifo", "ranked", "tie_fifo", "tie_ranked")
             },
         }

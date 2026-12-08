@@ -370,6 +370,22 @@ def operational(directory, mode):
         except (ValueError, TypeError, KeyError):
             pass
     if mode == "public":
+        type_study = directory / "public-post-priority-types.json"
+        if type_study.is_file():
+            try:
+                data = json.loads(type_study.read_text())
+                feedback["archived_post_priority_types"] = {
+                    k: data[k] for k in ("rule", "model", "snapshot", "offset", "endpoint", "limits")
+                } | {
+                    "holdout_halves": [
+                        {k: group[k] for k in ("pairs", "both_choices_known", "fifo_crh", "ranked_crh",
+                                               "gains", "losses", "net_crh_bounds_all_pairs",
+                                               "brier_classified_known", "brier_pooled_same_posts")}
+                        for group in data["holdout_halves"]
+                    ]
+                }
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
         tie_study = directory / "public-post-priority-ties.json"
         if tie_study.is_file():
             try:
