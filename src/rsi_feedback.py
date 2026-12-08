@@ -428,6 +428,7 @@ def operational(directory, mode):
             ("public-quote-gap-research", ("at", "generation", "groups", "method")),
             ("public-record-resolution", ("release", "model", "groups", "endpoint", "limits")),
             ("public-record-resolution-followup", ("cohort", "snapshot", "groups", "limits")),
+            ("public-priority-replication", ("source_release", "status_release", "model", "fit", "fresh_sampled", "fresh_matched_at_seven_days", "limits")),
             ("claim-resolution-rewrite", ("selected", "young_at_selection", "pairs", "hint")),
         ):
             path = directory / (name + ".json")
