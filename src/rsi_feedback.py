@@ -440,6 +440,20 @@ def operational(directory, mode):
                     feedback[name.replace("-", "_")] = {k: data[k] for k in fields}
                 except (OSError, KeyError, TypeError, ValueError):
                     pass
+        for split in ("discovery", "holdout"):
+            path = directory / f"missed-source-{split}.json"
+            if path.is_file():
+                try:
+                    data = json.loads(path.read_text())
+                    if data["split"] == split:
+                        fields = (
+                            "mode", "snapshot", "model", "coverage", "by_stage", "selected",
+                            "unavailable_original", "complete_pairs", "arms", "paired_support",
+                            "published_citations_verdicts_on_same_pairs", "limits",
+                        )
+                        feedback[f"missed_source_{split}"] = {k: data[k] for k in fields}
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
         for name in ("public-priority-followup", "public-quote-priority-followup"):
             path = directory / (name + ".json")
             if path.is_file():

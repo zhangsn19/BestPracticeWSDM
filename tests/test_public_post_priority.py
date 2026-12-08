@@ -143,6 +143,57 @@ class PriorityTests(TestCase):
                 ["a", "b", "c"],
             )
 
+    def test_publication_counts_only_reach_observed_before_the_note(self):
+        created = self.now - 20
+        for pid, seconds, initial, crossing in (
+            ("early", 60, 100000, None),
+            ("crossed", 90, 100, 80),
+            ("later", 120, 100, 130),
+            ("boundary", 4 * 3600, 100000, None),
+            ("missing", None, 100, None),
+        ):
+            self.arrive(pid)
+            self.db.execute(
+                "UPDATE public_feed_impressions SET impressions=? WHERE post=?",
+                (initial, pid),
+            )
+            if crossing is not None:
+                self.db.execute(
+                    "INSERT INTO public_early_reach VALUES(?,?,100000)",
+                    (pid, created + crossing),
+                )
+            nid = (
+                str((int((created + seconds) * 1000) - 1288834974657) << 22)
+                if seconds is not None
+                else None
+            )
+            self.db.execute(
+                "INSERT INTO submissions(mode,post,stage,at,note_id) VALUES('public',?,'confirmed',?,?)",
+                (pid, self.now, nid),
+            )
+        groups = reach.metrics(self.db, compete.START, compete.END, self.now + 14400)[
+            "by_first_observation"
+        ]["before_scoring"]
+        low = groups["under_4h/under_100k"]
+        high = groups["under_4h/100k_plus"]
+        self.assertEqual(
+            (
+                low["confirmed"],
+                low["confirmed_before_4h"],
+                low["confirmed_before_4h_with_observed_100k"],
+            ),
+            (3, 2, 1),
+        )
+        self.assertEqual(low["confirmed_missing_publication_age"], 1)
+        self.assertEqual(
+            (
+                high["confirmed"],
+                high["confirmed_before_4h"],
+                high["confirmed_before_4h_with_observed_100k"],
+            ),
+            (2, 1, 1),
+        )
+
     def test_later_reach_crossing_allocation_and_receipts(self):
         posts = [self.arrive(str(i), 2) for i in range(4)]
         self.args.public_fresh_reach = True

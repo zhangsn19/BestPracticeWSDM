@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 
 from public_evidence_retry import OUTCOMES
-from quality import PUBLIC_AGE, PUBLIC_WEEK
+from quality import PUBLIC_AGE, PUBLIC_WEEK, snowflake_timestamp
 
 FRESH = 4 * 3600
 HIGH = 100_000
@@ -111,9 +111,19 @@ def metrics(db, start, end, now):
     ).fetchone()
     since = float(first_poll[0]) if first_poll else None
     intake = defaultdict(lambda: defaultdict(Counter))
-    for seen, age, impressions, crossed, drafted, stage, early, week in db.execute(
+    for (
+        seen,
+        created,
+        impressions,
+        crossed,
+        drafted,
+        stage,
+        note_id,
+        early,
+        week,
+    ) in db.execute(
         """
-        SELECT i.seen_at,i.seen_at-i.created,i.impressions,h.observed,a.drafted,s.stage,r.rating,w.rating
+        SELECT i.seen_at,i.created,i.impressions,h.observed,a.drafted,s.stage,s.note_id,r.rating,w.rating
         FROM public_feed_impressions i LEFT JOIN public_early_reach h USING(post)
         LEFT JOIN (SELECT post,max(drafted) drafted FROM public_attempts GROUP BY post) a USING(post)
         LEFT JOIN submissions s ON s.post=i.post AND s.mode='public'
@@ -123,6 +133,7 @@ def metrics(db, start, end, now):
         (end,),
     ):
         period = "before_scoring" if seen < start else "scoring_window"
+        age = seen - created
         age_band = (
             "under_4h"
             if 0 <= age < FRESH
@@ -138,12 +149,31 @@ def metrics(db, start, end, now):
             else "under_100k"
         )
         c = intake[period][age_band + "/" + reach]
+        published = None
+        if stage == "confirmed" and str(note_id).isascii() and str(note_id).isdecimal():
+            published = snowflake_timestamp(note_id)
+        published_early = published is not None and 0 <= published - created < FRESH
         c.update(
             arrivals=1,
             arrivals_since_monitoring=int(since is not None and seen >= since),
             attempted=int(drafted is not None),
             drafted=int(bool(drafted)),
             confirmed=int(stage == "confirmed"),
+            confirmed_missing_publication_age=int(
+                stage == "confirmed" and published is None
+            ),
+            confirmed_before_4h=int(published_early),
+            confirmed_before_4h_with_observed_100k=int(
+                published_early
+                and (
+                    (
+                        seen <= published
+                        and impressions is not None
+                        and impressions >= HIGH
+                    )
+                    or (crossed is not None and crossed <= published)
+                )
+            ),
             observed_later_at_100k_before_4h=int(
                 crossed is not None
                 and crossed > seen
