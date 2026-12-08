@@ -1,0 +1,107 @@
+{
+  "rule": "original-claim-type-v1",
+  "model": "gpt-6.2-astra",
+  "snapshot": "2026-12-06",
+  "offset": 1800,
+  "endpoint": "First non-NMR of the earliest eligible sourced API Note was CRH by 72 hours.",
+  "training_posts": 1200,
+  "training_readable": 874,
+  "training_pooled": {
+    "submitted": 874,
+    "resolved": 782,
+    "pending_or_unknown": 92,
+    "successful": 104,
+    "rate": 0.1329923273657289,
+    "wilson95": [
+      0.111,
+      0.1586
+    ]
+  },
+  "frozen_type_scores": {
+    "media": {
+      "submitted": 124,
+      "resolved": 110,
+      "pending_or_unknown": 14,
+      "successful": 16,
+      "rate": 0.14545454545454545,
+      "wilson95": [
+        0.0916,
+        0.2233
+      ],
+      "score": 0.14353728113318906
+    },
+    "attribution": {
+      "submitted": 164,
+      "resolved": 152,
+      "pending_or_unknown": 12,
+      "successful": 13,
+      "rate": 0.08552631578947369,
+      "wilson95": [
+        0.0507,
+        0.1408
+      ],
+      "score": 0.09104561946113128
+    },
+    "quantity": {
+      "submitted": 137,
+      "resolved": 124,
+      "pending_or_unknown": 13,
+      "successful": 15,
+      "rate": 0.12096774193548387,
+      "wilson95": [
+        0.0747,
+        0.19
+      ],
+      "score": 0.12263782324524014
+    },
+    "rule": {
+      "submitted": 37,
+      "resolved": 35,
+      "pending_or_unknown": 2,
+      "successful": 6,
+      "rate": 0.17142857142857143,
+      "wilson95": [
+        0.081,
+        0.3268
+      ],
+      "score": 0.15745175540571962
+    },
+    "event": {
+      "submitted": 218,
+      "resolved": 195,
+      "pending_or_unknown": 23,
+      "successful": 26,
+      "rate": 0.13333333333333333,
+      "wilson95": [
+        0.0926,
+        0.1882
+      ],
+      "score": 0.1333016118479748
+    },
+    "other_claim": {
+      "submitted": 73,
+      "resolved": 65,
+      "pending_or_unknown": 8,
+      "successful": 9,
+      "rate": 0.13846153846153847,
+      "wilson95": [
+        0.0746,
+        0.2427
+      ],
+      "score": 0.13717466526252448
+    },
+    "no_claim": {
+      "submitted": 121,
+      "resolved": 101,
+      "pending_or_unknown": 20,
+      "successful": 19,
+      "rate": 0.18811881188118812,
+      "wilson95": [
+        0.1239,
+        0.2752
+      ],
+      "score": 0.17900699625879818
+    }
+  },
+  "limits": "Other API writers had already chosen these posts for Notes. Estimates condition on known statuses in that population. Archived human ratings and present-day reads of original posts cannot establish this team's prospective CRH yield."
+}

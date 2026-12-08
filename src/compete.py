@@ -1357,11 +1357,13 @@ def run_priority_search(db, args, posts, assess_draft):
     serving = rsi.latest_trial(db, args.model, "public")
     if not serving or not visible:
         return 0
+    fit = getattr(args, "public_type_fit", None)
     trial = public_post_priority.next_trial(
         db, args.model, visible, now, START, serving.generation,
         public_evidence_retry.policy_for(serving.serving_policy, "targeted"),
         break_tie=public_priority_ties.live_choice if getattr(args, "public_priority_tiebreak", False) else None,
         compare_quotes=getattr(args, "public_quote_priority", False),
+        reader_fit=fit[0] if fit and getattr(args, "public_reader_priority", False) else None,
     )
     if trial is None:
         return 0
@@ -1921,6 +1923,7 @@ def run(args):
             public_post_priority=getattr(args, "public_post_priority", False),
             public_priority_tiebreak=getattr(args, "public_priority_tiebreak", False),
             public_quote_priority=getattr(args, "public_quote_priority", False),
+            public_reader_priority=bool(args.public_type_fit and getattr(args, "public_reader_priority", False)),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             public_record_shadow=getattr(args,"public_record_shadow",False),
             image_query_recheck_candidates=len(args.image_query_cases),
@@ -2009,6 +2012,8 @@ if __name__ == "__main__":
     parser.add_argument("--public-scope-publisher", action="append", metavar="HOST",
                         help="Test deleting an unsupported opening on withheld retries using directly retrieved cited X posts and these HTTPS publisher hosts.")
     parser.add_argument("--public-type-study", type=Path, help="Record frozen claim-type forecasts on new public posts in shadow.")
+    parser.add_argument("--public-reader-priority", action="store_true",
+                        help="Compare historical reader scores with arrival order when they favor different posts for one spare search. Requires --public-type-study.")
     parser.add_argument("--public-quote-priority", action="store_true",
                         help="Compare original-only and quote-aware selection for one spare research slot on two unresolved quote posts.")
     parser.add_argument("--public-priority-tiebreak", action="store_true",
@@ -2074,7 +2079,9 @@ if __name__ == "__main__":
     parser.add_argument("--once", action="store_true")
     os.umask(0o077)
     args = parser.parse_args()
-    args.public_post_priority |= args.public_priority_tiebreak or args.public_quote_priority
+    if args.public_reader_priority and not args.public_type_study:
+        parser.error("--public-reader-priority requires --public-type-study")
+    args.public_post_priority |= args.public_priority_tiebreak or args.public_quote_priority or args.public_reader_priority
     if args.public_corpus:
         args.model = "fullfact-local-v1"
     run(args)

@@ -331,6 +331,59 @@ class PriorityTests(TestCase):
             seen[2][1], {"post_priority_extra/fifo", "post_priority_extra/ranked"}
         )
 
+    def test_reader_disagreements_use_the_frozen_score_and_balance_by_fit(self):
+        posts = [self.arrive(str(i), 2) for i in range(8)]
+        visible = {p.post.post_id: p for p in posts}
+        for i in range(8):
+            self.db.execute(
+                """INSERT INTO public_type_shadow(post,fit,model,weights,status,score,judged)
+                   VALUES(?,?,'test','{}','scored',?,?)""",
+                (
+                    str(i),
+                    "other" if i == 4 else "fit",
+                    0.1 + 0.1 * (i % 2),
+                    self.now + int(i == 7),
+                ),
+            )
+
+        def reserve(fit):
+            return priority.next_trial(
+                self.db,
+                "test",
+                visible,
+                self.now,
+                compete.START,
+                1,
+                "frozen",
+                reader_fit=fit,
+            )
+
+        arms = set()
+        for i in (0, 2):
+            first = reserve("fit")
+            _, pid, arm, _, _ = first
+            arms.add(arm)
+            self.assertEqual(pid, str(i + (arm == "reader_ranked")))
+            self.assertEqual(first, reserve("newer_fit"))
+            priority.finish(self.db, pid, compete.Draft("NOT ENOUGH EVIDENCE"))
+        self.assertEqual(arms, {"reader_fifo", "reader_ranked"})
+        for _ in range(2):
+            _, pid, arm, _, _ = reserve("fit")
+            self.assertIn(arm, {"fifo", "ranked"})
+            priority.finish(self.db, pid, compete.Draft("NOT ENOUGH EVIDENCE"))
+        data = next(
+            row["extra_search"]
+            for row in priority.metrics(
+                self.db, compete.START, compete.END, self.now + 93 * 3600
+            )
+            if row["rule"] == "reader-claim-type/fit"
+        )
+        for arm in arms:
+            self.assertEqual(data[arm]["same_choice"], 0)
+            self.assertEqual(data[arm]["mature_assigned"], 1)
+            self.assertEqual(data[arm]["crh_per_mature_slot_bounds"], [0, 0])
+            self.assertIsNone(data[arm]["crh_per_mature_confirmed_note_bounds"])
+
     def test_quote_slot_uses_two_views_and_persists_the_assigned_choice(self):
         posts = [self.arrive(str(i), 2) for i in range(5)]
         for p in posts[1:]:

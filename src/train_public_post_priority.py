@@ -105,7 +105,13 @@ def archive_sample(note_paths, status_paths, enrollment_paths, bounds, limit):
     return sample(rows, bounds, limit)
 
 
-def original_inputs(ids, *, include_reference_ids=False, include_quote_text=False):
+def original_inputs(
+    ids,
+    *,
+    include_reference_ids=False,
+    include_quote_text=False,
+    include_language=False,
+):
     inputs = {}
     for offset in range(0, len(ids), 100):
         batch = ids[offset : offset + 100]
@@ -113,6 +119,8 @@ def original_inputs(ids, *, include_reference_ids=False, include_quote_text=Fals
             "ids": ",".join(batch),
             "tweet.fields": "attachments,referenced_tweets,note_tweet,edit_history_tweet_ids,withheld",
         }
+        if include_language:
+            params["tweet.fields"] += ",lang"
         if include_quote_text:
             params["expansions"] = "referenced_tweets.id"
         query = urlencode(params)
@@ -136,6 +144,8 @@ def original_inputs(ids, *, include_reference_ids=False, include_quote_text=Fals
                 "quoted" in refs,
                 "replied_to" in refs,
             )
+            if include_language:
+                inputs[pid]["x_language"] = post.get("lang")
             if include_quote_text and "quoted" in refs:
                 quotes = [
                     r["id"] for r in post["referenced_tweets"] if r["type"] == "quoted"

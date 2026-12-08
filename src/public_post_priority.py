@@ -215,6 +215,19 @@ def quote_choice(pair, visible, model, fallback):
     return "quote_scored", picks["original"], picks["with_quote"]
 
 
+def reader_prefers_second(db, pair, model, fit, now):
+    """Use the two original-post forecasts already available when the slot opens."""
+    scores = dict(
+        db.execute(
+            """SELECT post,score FROM public_type_shadow
+           WHERE post IN (?,?) AND model=? AND fit=? AND status='scored'
+             AND judged<=? AND score BETWEEN 0 AND 1""",
+            (*pair, model, fit, now),
+        )
+    )
+    return len(scores) == 2 and scores[pair[1]] > scores[pair[0]]
+
+
 def next_trial(
     db,
     model,
@@ -226,12 +239,14 @@ def next_trial(
     *,
     break_tie=None,
     compare_quotes=False,
+    reader_fit=None,
 ):
     """Reserve one extra search across two still-listed unresolved posts; persist both before inference."""
     common = (model, PRIORITY_RULE, now - 8 * 3600, now)
     waiting = db.execute(
         """SELECT t.id,t.pick,t.arm,t.generation,t.policy FROM public_priority_trials t
-        JOIN public_feed_impressions i ON i.post=t.pick WHERE t.model=? AND t.rule=? AND i.created>?
+        JOIN public_feed_impressions i ON i.post=t.pick WHERE t.model=?
+        AND (t.rule=? OR t.arm IN ('reader_fifo','reader_ranked')) AND i.created>?
         AND i.created<=? AND t.outcome IS NULL
         AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=t.pick)
         ORDER BY t.id""",
@@ -269,25 +284,29 @@ def next_trial(
     if len(choices) < 2:
         return None
     fifo, ranked = choices[0][0], max(choices, key=lambda x: x[1])[0]
+    pair = (fifo, choices[1][0])
+    rule = PRIORITY_RULE
     arms = ("fifo", "ranked")
     verdict = None
     control = fifo
     if quote_trial:
-        verdict, control, ranked = quote_choice(
-            (fifo, choices[1][0]), visible, model, ranked
-        )
+        verdict, control, ranked = quote_choice(pair, visible, model, ranked)
         arms = ("quote_original", "quote_context")
+    elif reader_fit and reader_prefers_second(db, pair, model, reader_fit, now):
+        # Enroll only disagreements. Split slots by frozen fit and competition period.
+        ranked = pair[1]
+        arms = ("reader_fifo", "reader_ranked")
+        rule = f"reader-claim-type/{reader_fit}"
     elif break_tie and choices[0][1] == choices[1][1]:
-        pair = (fifo, choices[1][0])
         verdict, ranked = break_tie(pair, visible, model)
         arms = ("tie_fifo", "tie_ranked")
     with db:
         n = db.execute(
             """SELECT count(*) FROM public_priority_trials WHERE model=? AND rule=?
                         AND (at>=?)=? AND arm IN (?,?)""",
-            (model, PRIORITY_RULE, start, now >= start, *arms),
+            (model, rule, start, now >= start, *arms),
         ).fetchone()[0]
-        seed = f"{PRIORITY_RULE}/{model}/{now >= start}/{n // 2}"
+        seed = f"{rule}/{model}/{now >= start}/{n // 2}"
         if quote_trial:
             seed += "/quote_context"
         elif verdict is not None:
@@ -299,7 +318,7 @@ def next_trial(
             VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 model,
-                PRIORITY_RULE,
+                rule,
                 arm,
                 fifo,
                 ranked,
@@ -554,6 +573,8 @@ def metrics(db, start, end, now):
                     "tie_ranked",
                     "quote_original",
                     "quote_context",
+                    "reader_fifo",
+                    "reader_ranked",
                 )
             },
         }
