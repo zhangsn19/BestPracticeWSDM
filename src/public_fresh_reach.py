@@ -20,6 +20,12 @@ def initialize(db):
             policy TEXT NOT NULL, at REAL NOT NULL, arm TEXT NOT NULL,
             outcome TEXT, drafted INTEGER NOT NULL DEFAULT 0);
     """)
+    if "entry" not in {
+        r[1] for r in db.execute("PRAGMA table_info(public_reach_trials)")
+    }:
+        db.execute(
+            "ALTER TABLE public_reach_trials ADD COLUMN entry TEXT NOT NULL DEFAULT 'ordinary'"
+        )
 
 
 def fresh_high(post, at):
@@ -49,50 +55,71 @@ def observe(db, posts, at):
         )
 
 
+def pending_searches(db, model, now):
+    return db.execute(
+        """SELECT t.post,t.generation,t.policy FROM public_reach_trials t
+        JOIN public_feed_impressions i USING(post)
+        WHERE t.model=? AND t.arm='search' AND t.outcome IS NULL
+        AND i.created>? AND i.created<=?
+        AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=t.post)
+        ORDER BY t.at,t.post""",
+        (model, now - FRESH, now),
+    )
+
+
+def candidates(db, model, now):
+    """A completed comparison can release a post that did not receive its research slot."""
+    return db.execute(
+        """SELECT p.post,CASE WHEN t.id IS NOT NULL THEN 'unchosen_in_completed_pair'
+                  WHEN EXISTS(SELECT 1 FROM quality_assignments q WHERE q.mode='public' AND q.post=p.post)
+                  THEN 'skipped_quality' ELSE 'ordinary' END AS entry
+        FROM public_post_priority p
+        JOIN public_feed_impressions i USING(post)
+        JOIN public_early_reach h USING(post)
+        JOIN work w ON w.post=p.post AND w.mode='public/'||p.model AND w.retry_at IS NULL
+        LEFT JOIN public_evidence_retry e ON e.post=p.post
+        LEFT JOIN public_priority_trials t ON t.id=p.trial_id AND t.model=p.model
+        WHERE p.model=? AND i.created>? AND i.created<=? AND p.level>=1 AND h.observed<=?
+          AND (p.trial_id IS NULL OR (t.pick!=p.post AND t.outcome IS NOT NULL))
+          AND p.first_outcome IN (?,?, 'nonpositive')
+          AND (e.post IS NULL OR e.outcome IN (?,?,'nonpositive'))
+          AND NOT EXISTS(SELECT 1 FROM public_shadow_rechecks c WHERE c.post=p.post AND
+                         (c.outcome IS NULL OR c.outcome NOT IN (?,?,'nonpositive')))
+          AND NOT EXISTS(SELECT 1 FROM public_revision_cases c WHERE c.post=p.post
+                         AND c.original IS NOT NULL AND (c.outcome IS NULL OR c.outcome='error'))
+          AND NOT EXISTS(SELECT 1 FROM quality_assignments q WHERE q.post=p.post
+                         AND q.mode='public' AND q.outcome IS NOT 'skipped')
+          AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.post=p.post AND s.mode='public')
+          AND NOT EXISTS(SELECT 1 FROM public_reach_trials t WHERE t.post=p.post)
+        ORDER BY h.observed,p.seq""",
+        (model, now - FRESH, now, now, *OUTCOMES, *OUTCOMES, *OUTCOMES),
+    )
+
+
 def extra_trial(db, model, visible, now, start, generation, policy):
     """Assign a fresh high-reach post once. A control continues receiving ordinary service."""
     active = {pid for pid, context in visible.items() if fresh_high(context.post, now)}
     if not active:
         return None
-    rows = db.execute(
-        """SELECT t.post,t.generation,t.policy FROM public_reach_trials t
-        WHERE t.model=? AND t.arm='search' AND t.outcome IS NULL
-        AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=t.post)
-        ORDER BY t.at,t.post""",
-        (model,),
-    )
-    for pid, gen, saved in rows:
+    for pid, gen, saved in pending_searches(db, model, now):
         if pid in active:
             return pid, "search", gen, saved
-    candidates = db.execute(
-        """SELECT p.post FROM public_post_priority p
-        JOIN public_early_reach h USING(post)
-        JOIN work w ON w.post=p.post AND w.mode='public/'||p.model AND w.retry_at IS NULL
-        LEFT JOIN public_evidence_retry e ON e.post=p.post
-        WHERE p.model=? AND p.trial_id IS NULL AND p.level>=1 AND h.observed<=?
-          AND p.first_outcome IN (?,?, 'nonpositive')
-          AND (e.post IS NULL OR e.outcome IN (?,?,'nonpositive'))
-          AND NOT EXISTS(SELECT 1 FROM public_shadow_rechecks c WHERE c.post=p.post AND
-                         (c.outcome IS NULL OR c.outcome NOT IN (?,?,'nonpositive')))
-          AND NOT EXISTS(SELECT 1 FROM quality_assignments q WHERE q.post=p.post AND q.mode='public')
-          AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.post=p.post AND s.mode='public')
-          AND NOT EXISTS(SELECT 1 FROM public_reach_trials t WHERE t.post=p.post)
-        ORDER BY h.observed,p.seq""",
-        (model, now, *OUTCOMES, *OUTCOMES, *OUTCOMES),
-    )
-    pid = next((row[0] for row in candidates if row[0] in active), None)
-    if pid is None:
+    candidate = next((r for r in candidates(db, model, now) if r[0] in active), None)
+    if candidate is None:
         return None
+    pid, entry = candidate
     with db:
         n = db.execute(
-            "SELECT count(*) FROM public_reach_trials WHERE model=? AND (at>=?)=?",
-            (model, start, now >= start),
+            "SELECT count(*) FROM public_reach_trials WHERE model=? AND (at>=?)=? AND entry=?",
+            (model, start, now >= start, entry),
         ).fetchone()[0]
         seed = f"{PHASE}/{model}/{now >= start}/{n // 2}"
+        if entry != "ordinary":
+            seed += "/" + entry
         arm = ("usual", "search")[(sha256(seed.encode()).digest()[0] + n) % 2]
         db.execute(
-            "INSERT INTO public_reach_trials(post,model,generation,policy,at,arm) VALUES(?,?,?,?,?,?)",
-            (pid, model, generation, policy, now, arm),
+            "INSERT INTO public_reach_trials(post,model,generation,policy,at,arm,entry) VALUES(?,?,?,?,?,?,?)",
+            (pid, model, generation, policy, now, arm, entry),
         )
     return pid, arm, generation, policy
 
@@ -186,10 +213,14 @@ def metrics(db, start, end, now):
             crh_168h=int(week == "CRH"),
         )
     arms = defaultdict(Counter)
+    # Read-only reports can use archives taken before the new entry groups existed.
+    columns = {r[1] for r in db.execute("PRAGMA table_info(public_reach_trials)")}
+    entry_column = "t.entry" if "entry" in columns else "'ordinary'"
     for (
         model,
         at,
         arm,
+        entry,
         result,
         drafted,
         created,
@@ -198,13 +229,15 @@ def metrics(db, start, end, now):
         submitted,
         early,
         week,
-    ) in db.execute("""
-        SELECT t.model,t.at,t.arm,t.outcome,t.drafted,i.created,s.stage,s.arm,s.at,r.rating,w.rating
+    ) in db.execute(f"""
+        SELECT t.model,t.at,t.arm,{entry_column},t.outcome,t.drafted,i.created,s.stage,s.arm,s.at,r.rating,w.rating
         FROM public_reach_trials t JOIN public_feed_impressions i USING(post)
         LEFT JOIN submissions s ON s.post=t.post AND s.mode='public'
         LEFT JOIN public_rating_receipts r ON r.note_id=s.note_id AND r.post=s.post AND r.digest=s.draft_digest AND r.age_hours=72
         LEFT JOIN public_rating_receipts w ON w.note_id=s.note_id AND w.post=s.post AND w.digest=s.draft_digest AND w.age_hours=168"""):
-        c = arms[model, "before_scoring" if at < start else "scoring_window", arm]
+        c = arms[
+            model, "before_scoring" if at < start else "scoring_window", arm, entry
+        ]
         confirmed = stage == "confirmed" and submitted is not None and submitted >= at
         c.update(
             assigned=1,
@@ -234,11 +267,17 @@ def metrics(db, start, end, now):
                 c[f"missing_{hours}h"] += 1
             else:
                 c[f"no_submission_{hours}h"] += 1
+    totals = defaultdict(Counter)
+    by_entry = defaultdict(dict)
+    for (model, period, arm, entry), counts in arms.items():
+        key = (model, period, arm)
+        totals[key].update(counts)
+        by_entry[key][entry] = counts
     return {
         "early_reach_polling_since": since,
         "by_first_observation": dict(intake),
         "trial": [
-            {"model": m, "period": p, "arm": a, **c}
-            for (m, p, a), c in sorted(arms.items())
+            {"model": m, "period": p, "arm": a, **c, "by_entry": by_entry[m, p, a]}
+            for (m, p, a), c in sorted(totals.items())
         ],
     }

@@ -194,6 +194,107 @@ class PriorityTests(TestCase):
             (2, 1, 1),
         )
 
+    def test_legacy_reach_receipts_remain_readable_before_and_after_migration(self):
+        self.arrive("archived")
+        self.db.execute("ALTER TABLE public_reach_trials DROP COLUMN entry")
+        self.db.execute(
+            """INSERT INTO public_reach_trials(post,model,generation,policy,at,arm)
+               VALUES('archived','test',1,'old',?,'usual')""",
+            (self.now,),
+        )
+        before = reach.metrics(self.db, compete.START, compete.END, self.now)["trial"]
+        self.assertEqual(before[0]["by_entry"]["ordinary"]["assigned"], 1)
+        reach.initialize(self.db)
+        self.assertEqual(
+            before,
+            reach.metrics(self.db, compete.START, compete.END, self.now)["trial"],
+        )
+
+    def test_recover_hot_unchosen_post_after_pair_closes(self):
+        self.args.public_fresh_reach = True
+        self.args.public_corpus = False
+        posts = {
+            pid: self.arrive(pid, 2)
+            for pid in ("picked", "other", "quality", "pending")
+        }
+        for pid, context in posts.items():
+            context.post.impression_count = reach.HIGH
+            priority.remember_first_outcome(self.db, "test", pid, "nonpositive")
+            self.db.execute("INSERT INTO public_attempts VALUES(0,?,1)", (pid,))
+            self.db.execute(
+                "INSERT INTO quality_assignments(generation,mode,post,arm,outcome) VALUES(1,'public',?,'incumbent',?)",
+                (pid, None if pid == "pending" else "skipped"),
+            )
+        reach.observe(self.db, list(posts.values()), self.now)
+        tid = self.db.execute(
+            """INSERT INTO public_priority_trials(model,rule,arm,fifo,ranked,pick,at,generation,policy)
+               VALUES('test','rule','fifo','picked','other','picked',?,1,'old')""",
+            (self.now,),
+        ).lastrowid
+        self.db.execute(
+            "UPDATE public_post_priority SET trial_id=? WHERE post IN ('other','picked')",
+            (tid,),
+        )
+        self.assertEqual(
+            dict(reach.candidates(self.db, "test", self.now)),
+            {"quality": "skipped_quality"},
+        )
+        self.db.execute(
+            "UPDATE public_priority_trials SET outcome='nonpositive' WHERE id=?", (tid,)
+        )
+        self.assertEqual(
+            dict(reach.candidates(self.db, "test", self.now)),
+            {"quality": "skipped_quality", "other": "unchosen_in_completed_pair"},
+        )
+        self.assertFalse(
+            list(reach.candidates(self.db, "test", self.now + reach.FRESH))
+        )
+        with (
+            patch("compete.time.time", return_value=self.now + 2),
+            patch(
+                "compete.get_public_page", return_value=([posts["other"]], None)
+            ) as lookup,
+        ):
+            self.assertEqual(
+                compete.recover_deferred_public_posts(
+                    self.db, self.args, [], "next", 100
+                ),
+                [posts["other"]],
+            )
+            lookup.assert_called_once_with(100, "next")
+        context = posts["other"]
+        context.post.impression_count = reach.HIGH - 1
+        self.assertIsNone(
+            reach.extra_trial(
+                self.db,
+                "test",
+                {"other": context},
+                self.now + 2,
+                compete.START,
+                1,
+                "new",
+            )
+        )
+        context.post.impression_count = reach.HIGH
+        pid, arm, _, _ = reach.extra_trial(
+            self.db, "test", {"other": context}, self.now + 2, compete.START, 1, "new"
+        )
+        self.assertEqual(pid, "other")
+        row = reach.metrics(self.db, compete.START, compete.END, self.now + 3)["trial"][
+            0
+        ]
+        self.assertEqual(row["by_entry"]["unchosen_in_completed_pair"]["assigned"], 1)
+        self.assertEqual(row["arm"], arm)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT pick,outcome FROM public_priority_trials WHERE id=?", (tid,)
+            ).fetchone()[:],
+            ("picked", "nonpositive"),
+        )
+        self.assertEqual(
+            quality.summary(self.db, 1, "public")["incumbent"]["reserved"], 0
+        )
+
     def test_later_reach_crossing_allocation_and_receipts(self):
         posts = [self.arrive(str(i), 2) for i in range(4)]
         self.args.public_fresh_reach = True

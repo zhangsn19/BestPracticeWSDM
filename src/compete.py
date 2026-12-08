@@ -1017,6 +1017,9 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
             if (public_post_priority.has_research_pair(candidates)
                     and not public_post_priority.has_research_pair([c for c in candidates if c.post in listed])):
                 missing.update(c.post for c in candidates if public_post_priority.usable(c))
+    if getattr(args, "public_fresh_reach", False) and not args.public_corpus and now < END:
+        missing.update(r[0] for r in public_fresh_reach.pending_searches(db, args.model, now))
+        missing.update(r[0] for r in public_fresh_reach.candidates(db, args.model, now))
     missing.update(replay_recheck.pending_public_revisions(
         db, args.model, getattr(args, "public_revision_inputs", {}), now))
     if trait := getattr(args, "public_revision_criterion", None):

@@ -1078,6 +1078,12 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                     f"{row.get('missing_72h',0)} missing. Seven days: {row.get('CRH_168h',0)} CRH in "
                     f"{row.get('mature_168h',0)} mature assignments."
                 )
+                for entry, counts in row.get("by_entry", {}).items():
+                    lines.append(
+                        f"  {entry} contributed {counts['assigned']} assignments and {counts['confirmed']} "
+                        f"confirmed Notes, with {counts.get('CRH_72h', 0)} CRH across "
+                        f"{counts.get('mature_72h', 0)} mature slots at 72h."
+                    )
         for row in receipts.get("public_reader_allocation", []):
             if row["model"] == model:
                 lines.append(
