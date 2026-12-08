@@ -105,19 +105,21 @@ def archive_sample(note_paths, status_paths, enrollment_paths, bounds, limit):
     return sample(rows, bounds, limit)
 
 
-def original_inputs(ids, *, include_reference_ids=False):
+def original_inputs(ids, *, include_reference_ids=False, include_quote_text=False):
     inputs = {}
     for offset in range(0, len(ids), 100):
         batch = ids[offset : offset + 100]
-        query = urlencode(
-            {
-                "ids": ",".join(batch),
-                "tweet.fields": "attachments,referenced_tweets,note_tweet,edit_history_tweet_ids,withheld",
-            }
-        )
+        params = {
+            "ids": ",".join(batch),
+            "tweet.fields": "attachments,referenced_tweets,note_tweet,edit_history_tweet_ids,withheld",
+        }
+        if include_quote_text:
+            params["expansions"] = "referenced_tweets.id"
+        query = urlencode(params)
         page = run_xurl(["xurl", "/2/tweets?" + query])
         if not (page.get("data") or page.get("errors")):
             raise ValueError("Unexpected response to X post lookup")
+        parents = {r["id"]: r for r in (page.get("includes") or {}).get("tweets", [])}
         for post in page.get("data", []):
             pid = post["id"]
             if pid not in batch or pid in inputs:
@@ -134,6 +136,22 @@ def original_inputs(ids, *, include_reference_ids=False):
                 "quoted" in refs,
                 "replied_to" in refs,
             )
+            if include_quote_text and "quoted" in refs:
+                quotes = [
+                    r["id"] for r in post["referenced_tweets"] if r["type"] == "quoted"
+                ]
+                parent = parents.get(quotes[0]) if len(quotes) == 1 else None
+                if (
+                    parent
+                    and int(parent["id"]) < int(pid)
+                    and not parent.get("withheld")
+                    and parent.get("edit_history_tweet_ids") == [parent["id"]]
+                ):
+                    quote = (parent.get("note_tweet") or {}).get("text") or parent.get(
+                        "text"
+                    )
+                    if quote:
+                        inputs[pid]["quoted_post_text"] = quote[:3000]
             if include_reference_ids:
                 inputs[pid]["reference_ids"] = [
                     ref["id"] for ref in post.get("referenced_tweets", [])

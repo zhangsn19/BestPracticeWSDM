@@ -71,6 +71,8 @@ def initialize(db):
     columns = {
         row[1] for row in db.execute("PRAGMA table_info(public_priority_trials)")
     }
+    if "quote_control" not in columns:
+        db.execute("ALTER TABLE public_priority_trials ADD COLUMN quote_control TEXT")
     if "tie_verdict" not in columns:
         db.execute("ALTER TABLE public_priority_trials ADD COLUMN tie_verdict TEXT")
 
@@ -191,7 +193,40 @@ def batch_order(db, candidates, budget, workers, model, now, log):
     return {p: candidates[p] for p in order[:budget]}
 
 
-def next_trial(db, model, visible, now, start, generation, policy, *, break_tie=None):
+def quote_choice(pair, visible, model, fallback):
+    """Use two fresh judgments on the same originals. Only one view includes linked quote text."""
+    reverse = sha256(("quote-position/" + pair[0]).encode()).digest()[0] < 128
+    order = pair[::-1] if reverse else pair
+    base = [context_input(visible[p]) for p in order]
+    rich = [
+        v | {"quoted_post_text": visible[p].quoted_post.text[:3000]}
+        for p, v in zip(order, base, strict=True)
+    ]
+    arms = [("original", base), ("with_quote", rich)]
+    if sha256(("quote-call/" + pair[0]).encode()).digest()[0] < 128:
+        arms.reverse()
+    picks = {}
+    try:
+        for arm, inputs in arms:
+            levels = dict(zip(order, triage(inputs, model), strict=True))
+            picks[arm] = max(pair, key=levels.__getitem__)
+    except (RuntimeError, KeyError, ValueError, TypeError, requests.RequestException):
+        return "quote_unavailable", fallback, fallback
+    return "quote_scored", picks["original"], picks["with_quote"]
+
+
+def next_trial(
+    db,
+    model,
+    visible,
+    now,
+    start,
+    generation,
+    policy,
+    *,
+    break_tie=None,
+    compare_quotes=False,
+):
     """Reserve one extra search across two still-listed unresolved posts; persist both before inference."""
     common = (model, PRIORITY_RULE, now - 8 * 3600, now)
     waiting = db.execute(
@@ -219,13 +254,30 @@ def next_trial(db, model, visible, now, start, generation, policy, *, break_tie=
         ORDER BY p.seq""",
         common,
     )
-    choices = [r for r in candidates if r[0] in visible][:2]
+    available = [r for r in candidates if r[0] in visible]
+    quotes = (
+        [
+            r
+            for r in available
+            if visible[r[0]].quoted_post and visible[r[0]].quoted_post.text
+        ]
+        if compare_quotes
+        else []
+    )
+    quote_trial = len(quotes) >= 2
+    choices = (quotes if quote_trial else available)[:2]
     if len(choices) < 2:
         return None
     fifo, ranked = choices[0][0], max(choices, key=lambda x: x[1])[0]
     arms = ("fifo", "ranked")
     verdict = None
-    if break_tie and choices[0][1] == choices[1][1]:
+    control = fifo
+    if quote_trial:
+        verdict, control, ranked = quote_choice(
+            (fifo, choices[1][0]), visible, model, ranked
+        )
+        arms = ("quote_original", "quote_context")
+    elif break_tie and choices[0][1] == choices[1][1]:
         pair = (fifo, choices[1][0])
         verdict, ranked = break_tie(pair, visible, model)
         arms = ("tie_fifo", "tie_ranked")
@@ -236,13 +288,15 @@ def next_trial(db, model, visible, now, start, generation, policy, *, break_tie=
             (model, PRIORITY_RULE, start, now >= start, *arms),
         ).fetchone()[0]
         seed = f"{PRIORITY_RULE}/{model}/{now >= start}/{n // 2}"
-        if verdict is not None:
+        if quote_trial:
+            seed += "/quote_context"
+        elif verdict is not None:
             seed += "/two_orders"
         arm = arms[(sha256(seed.encode()).digest()[0] + n) % 2]
-        pick = ranked if arm == arms[1] else fifo
+        pick = ranked if arm == arms[1] else control
         ident = db.execute(
-            """INSERT INTO public_priority_trials(model,rule,arm,fifo,ranked,pick,at,generation,policy,tie_verdict)
-            VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO public_priority_trials(model,rule,arm,fifo,ranked,pick,at,generation,policy,tie_verdict,quote_control)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 model,
                 PRIORITY_RULE,
@@ -254,6 +308,7 @@ def next_trial(db, model, visible, now, start, generation, policy, *, break_tie=
                 generation,
                 policy,
                 verdict,
+                control if quote_trial else None,
             ),
         ).lastrowid
         db.executemany(
@@ -432,7 +487,7 @@ def metrics(db, start, end, now):
         exact,
         rating,
     ) in db.execute("""
-        SELECT t.arm,t.model,t.rule,t.at,t.fifo=t.ranked,t.tie_verdict,i.created,t.outcome,t.drafted,s.stage,
+        SELECT t.arm,t.model,t.rule,t.at,coalesce(t.quote_control,t.fifo)=t.ranked,t.tie_verdict,i.created,t.outcome,t.drafted,s.stage,
                s.draft_digest=s.receipt_digest,q.rating FROM public_priority_trials t
         JOIN public_feed_impressions i ON i.post=t.pick LEFT JOIN submissions s ON s.post=t.pick AND s.mode='public'
             AND s.generation=t.generation AND s.arm='post_priority_extra/'||t.arm
@@ -492,7 +547,14 @@ def metrics(db, start, end, now):
             "shadow_half_budget": shadows.get((model, rule, scoring), {}),
             "extra_search": {
                 arm: extra_report(live[model, rule, scoring, arm])
-                for arm in ("fifo", "ranked", "tie_fifo", "tie_ranked")
+                for arm in (
+                    "fifo",
+                    "ranked",
+                    "tie_fifo",
+                    "tie_ranked",
+                    "quote_original",
+                    "quote_context",
+                )
             },
         }
         for model, rule, scoring in sorted(keys)

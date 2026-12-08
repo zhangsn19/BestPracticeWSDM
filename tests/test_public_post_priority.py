@@ -331,6 +331,82 @@ class PriorityTests(TestCase):
             seen[2][1], {"post_priority_extra/fifo", "post_priority_extra/ranked"}
         )
 
+    def test_quote_slot_uses_two_views_and_persists_the_assigned_choice(self):
+        posts = [self.arrive(str(i), 2) for i in range(5)]
+        for p in posts[1:]:
+            p.quoted_post = p.post.model_copy(
+                update={"text": "source " + p.post.post_id}
+            )
+        visible = {p.post.post_id: p for p in posts}
+        self.args.public_quote_priority = True
+
+        def grade(rows, model):
+            return [
+                3
+                if int(row["text"].split()[-1]) % 2 == int("quoted_post_text" in row)
+                else 1
+                for row in rows
+            ]
+
+        def research(post, log, policy, **kwargs):
+            return compete.Draft("NOT ENOUGH EVIDENCE")
+
+        with patch.object(priority, "triage", side_effect=grade) as judge:
+            first = priority.next_trial(
+                self.db,
+                "test",
+                visible,
+                self.now,
+                compete.START,
+                1,
+                "frozen",
+                compare_quotes=True,
+            )
+            self.assertEqual(judge.call_count, 2)
+            self.assertEqual(
+                first,
+                priority.next_trial(
+                    self.db,
+                    "test",
+                    visible,
+                    self.now,
+                    compete.START,
+                    2,
+                    "next",
+                    compare_quotes=True,
+                ),
+            )
+            with patch("compete.time.time", return_value=self.now):
+                for _ in range(2):
+                    self.assertEqual(
+                        compete.run_priority_search(
+                            self.db, self.args, posts, research
+                        ),
+                        1,
+                    )
+            self.assertEqual(judge.call_count, 4)
+        trials = list(
+            self.db.execute(
+                "SELECT arm,pick,fifo,quote_control,ranked,outcome FROM public_priority_trials ORDER BY id"
+            )
+        )
+        self.assertEqual({r[0] for r in trials}, {"quote_original", "quote_context"})
+        for arm, pick, fifo, control, ranked, outcome in trials:
+            self.assertNotEqual(control, ranked)
+            self.assertEqual(fifo, ranked)
+            self.assertEqual(pick, ranked if arm == "quote_context" else control)
+            self.assertEqual(outcome, "NOT ENOUGH EVIDENCE")
+        metrics = priority.metrics(self.db, compete.START, compete.END, self.now)[0][
+            "extra_search"
+        ]
+        self.assertEqual(metrics["quote_original"]["same_choice"], 0)
+        self.assertEqual(metrics["quote_context"]["assigned"], 1)
+        with patch.object(priority, "triage", side_effect=ValueError):
+            self.assertEqual(
+                priority.quote_choice(("1", "2"), visible, "test", "2"),
+                ("quote_unavailable", "2", "2"),
+            )
+
     def test_type_forecasts_use_frozen_inputs_and_observed_outcomes(self):
         scores = {tag: {"score": 0.1} for tag in type_shadow.TYPES}
         scores["media"]["score"] = 0.2

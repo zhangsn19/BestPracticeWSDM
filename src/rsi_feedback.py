@@ -416,6 +416,19 @@ def operational(directory, mode):
                     feedback[name.replace("-", "_")] = {k: data[k] for k in fields}
                 except (OSError, KeyError, TypeError, ValueError):
                     pass
+        for name, fields in (
+            ("public-quote-priority", ("snapshot", "offset", "quote_posts", "slices", "method", "limits")),
+            ("public-quote-additions", ("snapshot", "selected_posts", "slices", "method", "limits")),
+            ("public-quote-priority-team", ("checked_at", "arrivals", "quote_posts", "arms", "limits")),
+            ("public-quote-gap-research", ("at", "generation", "groups", "method")),
+        ):
+            path = directory / (name + ".json")
+            if path.is_file():
+                try:
+                    data = json.loads(path.read_text())
+                    feedback[name.replace("-", "_")] = {k: data[k] for k in fields}
+                except (OSError, KeyError, TypeError, ValueError):
+                    pass
         slot_holdout = directory / "public-slot-priority-holdout.json"
         if slot_holdout.is_file():
             try:
@@ -1006,11 +1019,11 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                     f"{data.get('mature_attempts',0)} mature attempts, {data.get('unknown_mature_attempts',0)} "
                     "outcomes remain unknown."
                 )
-            for arm in ("tie_fifo", "tie_ranked"):
+            for arm in ("tie_fifo", "tie_ranked", "quote_original", "quote_context"):
                 count = cohort.get("extra_search", {}).get(arm, {})
                 if count.get("assigned"):
                     lines.append(
-                        f"Equal-level extra searches ({cohort['period']}, {arm}) used {count['attempted']} "
+                        f"Extra searches ({cohort['period']}, {arm}) used {count['attempted']} "
                         f"of {count['assigned']} reserved slots. Both selectors chose the same post in "
                         f"{count['same_choice']}. Confirmed Notes: {count['confirmed']}. "
                         f"Mature CRH: {count['mature_crh']} in {count['mature_assigned']} slots, "
