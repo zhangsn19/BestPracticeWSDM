@@ -134,6 +134,10 @@ def initialize(db):
             sequence INTEGER PRIMARY KEY, note_id TEXT NOT NULL, rating TEXT NOT NULL, observed_at REAL NOT NULL
         );
         CREATE INDEX IF NOT EXISTS public_status_changes_by_note ON public_status_changes(note_id,sequence);
+        CREATE TABLE IF NOT EXISTS public_rating_receipts (
+            note_id TEXT NOT NULL, post TEXT NOT NULL, digest TEXT NOT NULL, age_hours INTEGER NOT NULL,
+            rating TEXT NOT NULL, observed_age REAL NOT NULL, PRIMARY KEY(note_id,digest,age_hours)
+        );
         CREATE TABLE IF NOT EXISTS public_week_quality (
             post TEXT PRIMARY KEY, rating TEXT NOT NULL, observed_age REAL NOT NULL
         );
@@ -265,6 +269,13 @@ def observe_receipt(db, note, mode, post, age, *, digest=None):
                 "INSERT OR IGNORE INTO first_public_crh VALUES(?,?)",
                 (str(note["id"]), max(0.0, age)),
             )
+        if rating and digest and note.get("id"):
+            for landmark in (PUBLIC_AGE, PUBLIC_WEEK):
+                if landmark <= age < landmark + 12 * 3600:
+                    db.execute(
+                        "INSERT OR IGNORE INTO public_rating_receipts VALUES(?,?,?,?,?,?)",
+                        (str(note["id"]),post,digest,landmark // 3600,rating,age),
+                    )
         if rating and PUBLIC_WEEK <= age < PUBLIC_WEEK + 12 * 3600:
             db.execute(
                 "INSERT OR IGNORE INTO public_week_quality VALUES(?,?,?)",

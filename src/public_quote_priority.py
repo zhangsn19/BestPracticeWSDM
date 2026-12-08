@@ -37,6 +37,7 @@ def freeze(snapshot, offset, limit, notes, history, enrollment):
     quotes = [
         {
             "post": r.post,
+            "note": r.note,
             "at": r.at,
             "label": labels.get(r.note),
             "original": originals[r.post],
@@ -55,7 +56,7 @@ def freeze(snapshot, offset, limit, notes, history, enrollment):
     }
 
 
-def score(originals, model, cache):
+def score(originals, model, cache, *, cached_only=False):
     cache.execute(
         "CREATE TABLE IF NOT EXISTS grades(digest TEXT PRIMARY KEY,level INTEGER NOT NULL)"
     )
@@ -74,7 +75,7 @@ def score(originals, model, cache):
                 json.dumps([PROMPT, model, arm, pid, payload], sort_keys=True).encode()
             ).hexdigest()
             keys[pid] = key
-            if key not in known:
+            if key not in known and not cached_only:
                 jobs[arm].append((key, payload))
     # Separate the arms for one post across calls so its control cannot see its quote.
     batches = []
@@ -105,6 +106,17 @@ def score(originals, model, cache):
     }
 
 
+def quote_choices(a, b, grades):
+    picks = {"fifo": a}
+    missing = []
+    for arm, levels in grades.items():
+        x, y = levels[a["post"]], levels[b["post"]]
+        if x is None or y is None:
+            missing.append(arm)
+        picks[arm] = b if x is not None and y is not None and y > x else a
+    return picks, missing
+
+
 def compare(rows, grades):
     rows = sorted(rows, key=lambda r: int(r["post"]))
     counts = Counter(
@@ -131,12 +143,9 @@ def compare(rows, grades):
                 counts[arm + "_judge_comparisons"] += 1
                 counts[arm + "_level_changes"] += int(original != level)
     for a, b in zip(rows[::2], rows[1::2]):
-        picks = {"fifo": a}
-        for arm, levels in grades.items():
-            x, y = levels[a["post"]], levels[b["post"]]
-            if x is None or y is None:
-                counts[arm + "_fallback_missing_judge"] += 1
-            picks[arm] = b if x is not None and y is not None and y > x else a
+        picks, missing = quote_choices(a, b, grades)
+        for arm in missing:
+            counts[arm + "_fallback_missing_judge"] += 1
         if all(r["label"] is not None for r in picks.values()):
             common["pairs"] += 1
             for arm, row in picks.items():

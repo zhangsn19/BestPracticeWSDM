@@ -9,6 +9,7 @@ from unittest.mock import patch
 import compete
 import public_post_priority as priority
 import public_type_shadow as type_shadow
+import quality
 import rsi
 from data_models import Post, PostWithContext, ProposedMisleadingNote
 
@@ -174,6 +175,44 @@ class PriorityTests(TestCase):
                 "extra_search"
             ][arm]["mature_assigned"],
         )
+
+        digest = self.db.execute(
+            "SELECT draft_digest FROM submissions WHERE post=?", (pid,)
+        ).fetchone()[0]
+        self.db.execute(
+            "UPDATE public_feed_impressions SET created=? WHERE post=?",
+            (self.now - 7 * 3600, pid),
+        )
+
+        def observe(nid, text_digest, rating, hours):
+            quality.observe_receipt(
+                self.db,
+                {"id": nid, "status": rating},
+                "public",
+                pid,
+                hours * 3600,
+                digest=text_digest,
+            )
+
+        def week(hours):
+            cohorts = priority.metrics(
+                self.db, compete.START, compete.END, self.now + hours * 3600
+            )
+            return cohorts[0]["extra_search"][arm]["at_seven_days"]
+
+        observe("other", digest, "CRH", 168)
+        observe("100", "other digest", "CRH", 168)
+        observe("100", digest, "CRH", 180)
+        self.assertEqual(week(189)["unknown"], 1)
+        self.assertEqual(week(189)["crh_rate_bounds"]["confirmed_note"], [0, 1])
+        observe("100", digest, "CRH", 72)
+        observe("100", digest, "NMR", 168)
+        observe("100", digest, "CRH", 169)
+        self.assertEqual(week(183)["awaiting_maturity"], 1)
+        self.assertEqual(week(183)["exact_receipts"], 1)
+        self.assertEqual(week(189)["nmr"], 1)
+        self.assertEqual(week(189)["from_72h"], {"CRH_to_NMR": 1})
+        self.assertEqual(week(189)["crh_rate_bounds"]["slot"], [0, 0])
 
     def test_shadow_missing_rating_and_no_double_count_across_phases(self):
         self.arrive("A", 0)

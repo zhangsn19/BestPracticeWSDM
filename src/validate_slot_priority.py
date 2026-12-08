@@ -22,6 +22,15 @@ from source_history import periods
 from train_public_post_priority import archive_sample
 
 
+def ranked_choices(earlier, later, earlier_type, later_type, scores):
+    if earlier_type is None or later_type is None:
+        return earlier, earlier
+    x, y = scores[earlier_type], scores[later_type]
+    reader = later if y["external_crh_score"] > x["external_crh_score"] else earlier
+    slot = later if y["slot_score"] > x["slot_score"] else earlier
+    return reader, slot
+
+
 def compare(rows, tags, scores):
     ordered = sorted(rows, key=lambda row: int(row.post))
     known = Counter()
@@ -36,14 +45,8 @@ def compare(rows, tags, scores):
         for name in ("reader_vs_fifo", "two_stage_vs_fifo", "two_stage_vs_reader")
     }
     for a, b in zip(ordered[::2], ordered[1::2]):
-        reader = slot = a
-        if a.post in tags and b.post in tags:
-            x, y = scores[tags[a.post]], scores[tags[b.post]]
-            if y["external_crh_score"] > x["external_crh_score"]:
-                reader = b
-            if y["slot_score"] > x["slot_score"]:
-                slot = b
-        else:
+        reader, slot = ranked_choices(a, b, tags.get(a.post), tags.get(b.post), scores)
+        if a.post not in tags or b.post not in tags:
             coverage["fallback_missing_original_or_type"] += 1
         if all(row.helpful is not None for row in (a, reader, slot)):
             known.update(

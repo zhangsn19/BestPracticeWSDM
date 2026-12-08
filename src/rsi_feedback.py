@@ -434,6 +434,30 @@ def operational(directory, mode):
                     feedback[name.replace("-", "_")] = {k: data[k] for k in fields}
                 except (OSError, KeyError, TypeError, ValueError):
                     pass
+        for name in ("public-priority-followup", "public-quote-priority-followup"):
+            path = directory / (name + ".json")
+            if path.is_file():
+                try:
+                    study = json.loads(path.read_text())
+                    release = max(study["releases"])
+                    fields = (
+                        "same_pairs_all_endpoints", "crh_on_same_pairs",
+                        "same_pairs_early_and_release", "crh_on_early_and_release_pairs",
+                        "treatment_vs_control",
+                    )
+                    feedback[name.replace("-", "_")] = {
+                        "cohort_snapshot": study["cohort_snapshot"],
+                        "release": release,
+                        "control": study["control"],
+                        "treatment": study["treatment"],
+                        "limits": study["limits"],
+                        "groups": {
+                            period: {field: group[field] for field in fields}
+                            for period, group in study["releases"][release]["groups"].items()
+                        },
+                    }
+                except (OSError, KeyError, TypeError, ValueError):
+                    pass
         slot_holdout = directory / "public-slot-priority-holdout.json"
         if slot_holdout.is_file():
             try:
@@ -1024,7 +1048,7 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                     f"{data.get('mature_attempts',0)} mature attempts, {data.get('unknown_mature_attempts',0)} "
                     "outcomes remain unknown."
                 )
-            for arm in ("tie_fifo", "tie_ranked", "quote_original", "quote_context"):
+            for arm in ("tie_fifo", "tie_ranked", "quote_original", "quote_context", "reader_fifo", "reader_ranked"):
                 count = cohort.get("extra_search", {}).get(arm, {})
                 if count.get("assigned"):
                     lines.append(
@@ -1034,6 +1058,12 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                         f"Mature CRH: {count['mature_crh']} in {count['mature_assigned']} slots, "
                         f"with {count['mature_unknown']} unresolved."
                     )
+                    week = count.get("at_seven_days", {})
+                    if week.get("mature_slots"):
+                        lines.append(
+                            f"At 168–180h, {arm} had {week['crh']} CRH in {week['mature_slots']} mature slots, "
+                            f"including {week['mature_confirmed']} confirmed Notes and {week['unknown']} unresolved slot outcomes."
+                        )
         for comparison in receipts.get("reader_query_replays", []):
             if comparison["model"] != model:
                 continue

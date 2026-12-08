@@ -8,7 +8,7 @@ import requests
 
 from iterate import record
 from note_writer.llm_util import get_grok_search_json_response
-from quality import PUBLIC_AGE
+from quality import PUBLIC_AGE, PUBLIC_WEEK
 
 PRIORITY_RULE = "material-correction-v1"
 LEVEL = {"no_claim": 0, "checkable": 1, "specific_record": 2, "material_discrepancy": 3}
@@ -348,24 +348,70 @@ def crh_bounds(good, unknown, total):
     return [good / total, (good + unknown) / total] if total else None
 
 
+def slot_outcome(stage, exact, rating, drafted):
+    confirmed = stage == "confirmed"
+    counts = Counter(assigned=1, drafted=drafted, confirmed=int(confirmed))
+    if stage in ("ready", "sending") or (confirmed and (not exact or rating is None)):
+        counts.update(
+            unknown=1, confirmed_unknown=int(confirmed), drafted_unknown=drafted
+        )
+    elif confirmed:
+        counts[rating.lower()] += 1
+        counts["drafted_crh"] += int(rating == "CRH" and drafted)
+    return counts
+
+
+def outcome_bounds(counts):
+    return {
+        "slot": crh_bounds(counts["crh"], counts["unknown"], counts["assigned"]),
+        "drafted_post": crh_bounds(
+            counts["drafted_crh"], counts["drafted_unknown"], counts["drafted"]
+        ),
+        "confirmed_note": crh_bounds(
+            counts["crh"], counts["confirmed_unknown"], counts["confirmed"]
+        ),
+    }
+
+
 def extra_report(counts):
     if not counts:
         return {}
+    early = Counter(
+        {
+            k.removeprefix("mature_"): v
+            for k, v in counts.items()
+            if k.startswith("mature_")
+        }
+    )
+    week = Counter(
+        {k.removeprefix("week_"): v for k, v in counts.items() if k.startswith("week_")}
+    )
     return {
-        **counts,
-        "crh_per_mature_slot_bounds": crh_bounds(
-            counts["mature_crh"], counts["mature_unknown"], counts["mature_assigned"]
-        ),
-        "crh_per_mature_drafted_post_bounds": crh_bounds(
-            counts["mature_drafted_crh"],
-            counts["mature_drafted_unknown"],
-            counts["mature_drafted"],
-        ),
-        "crh_per_mature_confirmed_note_bounds": crh_bounds(
-            counts["mature_crh"],
-            counts["mature_confirmed_unknown"],
-            counts["mature_confirmed"],
-        ),
+        **{k: v for k, v in counts.items() if not k.startswith("week_")},
+        **{
+            f"crh_per_mature_{unit}_bounds": bounds
+            for unit, bounds in outcome_bounds(early).items()
+        },
+        "at_seven_days": {
+            "mature_slots": week["assigned"],
+            "mature_drafted": week["drafted"],
+            "mature_confirmed": week["confirmed"],
+            "crh": week["crh"],
+            "crnh": week["crnh"],
+            "nmr": week["nmr"],
+            "unknown": week["unknown"],
+            "awaiting_maturity": counts["assigned"]
+            - week["assigned"]
+            - week["pair_clock_unknown"],
+            "unknown_pair_deadline": week["pair_clock_unknown"],
+            "exact_receipts": week["observed"],
+            "crh_rate_bounds": outcome_bounds(week),
+            "from_72h": {
+                k.removeprefix("transition_"): v
+                for k, v in week.items()
+                if k.startswith("transition_")
+            },
+        },
     }
 
 
@@ -508,15 +554,26 @@ def metrics(db, start, end, now):
         rating,
         ranked_type,
         ranked_media,
+        pair_created,
+        early_exact_rating,
+        week_rating,
     ) in db.execute("""
         SELECT t.arm,t.model,t.rule,t.at,coalesce(t.quote_control,t.fifo)=t.ranked,t.tie_verdict,i.created,t.outcome,t.drafted,s.stage,
-               s.draft_digest=s.receipt_digest,q.rating, forecast.tag, media.has_original FROM public_priority_trials t
+               s.draft_digest=s.receipt_digest,q.rating, forecast.tag, media.has_original, pair.created, e72.rating, w.rating
+        FROM public_priority_trials t
         JOIN public_feed_impressions i ON i.post=t.pick LEFT JOIN submissions s ON s.post=t.pick AND s.mode='public'
             AND s.generation=t.generation AND s.arm='post_priority_extra/'||t.arm
         LEFT JOIN official_quality q ON q.mode='public' AND q.post=s.post
         LEFT JOIN public_type_shadow forecast ON forecast.post=t.ranked AND forecast.model=t.model
             AND t.rule='reader-claim-type/'||forecast.fit AND forecast.status='scored' AND forecast.judged<=t.at
-        LEFT JOIN public_media_posts media ON media.post=t.ranked AND media.recorded<=t.at"""):
+        LEFT JOIN public_media_posts media ON media.post=t.ranked AND media.recorded<=t.at
+        LEFT JOIN (SELECT p.trial_id,max(i.created) created FROM public_post_priority p
+                   JOIN public_feed_impressions i USING(post) WHERE p.trial_id IS NOT NULL
+                   GROUP BY p.trial_id HAVING count(*)=2) pair ON pair.trial_id=t.id
+        LEFT JOIN public_rating_receipts e72 ON e72.note_id=s.note_id AND e72.post=s.post
+                   AND e72.digest=s.draft_digest AND e72.age_hours=72
+        LEFT JOIN public_rating_receipts w ON w.note_id=s.note_id AND w.post=s.post
+                   AND w.digest=s.draft_digest AND w.age_hours=168"""):
         c = Counter()
         confirmed = stage == "confirmed"
         if verdict:
@@ -537,26 +594,27 @@ def metrics(db, start, end, now):
         )
         if now >= min(end, created + 8 * 3600) + 84 * 3600:
             c.update(
-                mature_assigned=1,
-                mature_drafted=drafted,
-                mature_confirmed=int(confirmed),
+                {
+                    "mature_" + k: v
+                    for k, v in slot_outcome(stage, exact, rating, drafted).items()
+                }
             )
-            if (confirmed and (not exact or rating is None)) or stage in (
-                "sending",
-                "ready",
-            ):
-                c.update(
-                    mature_unknown=1,
-                    mature_confirmed_unknown=int(confirmed),
-                    mature_drafted_unknown=drafted,
-                )
-            elif confirmed:
-                c["mature_drafted_crh"] += int(rating == "CRH" and drafted)
-                c[
-                    {"CRH": "mature_crh", "CRNH": "mature_crnh", "NMR": "mature_nmr"}[
-                        rating
-                    ]
-                ] += 1
+        if confirmed and week_rating:
+            c["week_observed"] += 1
+        # Apply one maturity deadline to either randomized choice in a pair.
+        if pair_created is None:
+            c["week_pair_clock_unknown"] += 1
+        elif now >= min(end, pair_created + 8 * 3600) + PUBLIC_WEEK + 12 * 3600:
+            c.update(
+                {
+                    "week_" + k: v
+                    for k, v in slot_outcome(
+                        stage, week_rating is not None, week_rating, drafted
+                    ).items()
+                }
+            )
+            if confirmed and week_rating and early_exact_rating:
+                c[f"week_transition_{early_exact_rating}_to_{week_rating}"] += 1
         key = (model, rule, chosen >= start)
         live[*key, arm].update(c)
         if arm in ("reader_fifo", "reader_ranked"):
