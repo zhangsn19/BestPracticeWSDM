@@ -103,6 +103,9 @@ def run(args):
         )
     policies = policies_for(trial.serving_policy)
     page, _ = get_public_page(100)
+    requested = set(getattr(args, "only_post", ()))
+    if requested:
+        page = [p for p in page if p.post.post_id in requested]
     now = time.time()
     groups, counts, first = select(
         page, read_events(args.writer_log), completed, previous, now, args.per_group
@@ -118,6 +121,7 @@ def run(args):
             a: sha256(p.encode()).hexdigest()[:12] for a, p in policies.items()
         },
         eligible_visible=counts,
+        restricted_to_posts=sorted(requested),
         selected_posts={
             name: [x.post.post_id for x in items] for name, items in groups.items()
         },
@@ -153,7 +157,12 @@ def run(args):
         parent_generation=trial.generation,
         groups=report,
         excluded_posts=len(previous),
-        method="Visible, previously processed, unsubmitted arrivals whose first public assessment lacked evidence or failed verification. Both arms supply the same images to writing and verification and use the same primary-record search recipe. The image arm also supplies the labeled attachments and visual-clue instructions to query planning. Counterbalance call order within each age group.",
+        method=(
+            f"Caller restricted the replay to {len(requested)} specified post(s). "
+            if requested
+            else ""
+        )
+        + "Visible, previously processed, unsubmitted arrivals whose first public assessment lacked evidence or failed verification. Both arms supply the same images to writing and verification and use the same primary-record search recipe. The image arm also supplies the labeled attachments and visual-clue instructions to query planning. Counterbalance call order within each age group.",
         limits="A repeat attempt can produce a different draft. Source return and X prechecks are proxies. Older posts at selection are outside the writer's publishing window.",
     )
     return report
@@ -166,6 +175,12 @@ if __name__ == "__main__":
     cli.add_argument("--log", type=Path, required=True)
     cli.add_argument("--model", required=True)
     cli.add_argument("--exclude", type=Path, action="append", default=[])
+    cli.add_argument(
+        "--only-post",
+        action="append",
+        default=[],
+        help="Restrict both arms to a previously identified post. Repeat for several posts.",
+    )
     cli.add_argument("--per-group", type=int, choices=range(1, 101), default=8)
     cli.add_argument("--workers", type=int, choices=range(1, 17), default=3)
     args = cli.parse_args()

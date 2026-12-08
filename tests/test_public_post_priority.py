@@ -371,13 +371,29 @@ class PriorityTests(TestCase):
             _, pid, arm, _, _ = reserve("fit")
             self.assertIn(arm, {"fifo", "ranked"})
             priority.finish(self.db, pid, compete.Draft("NOT ENOUGH EVIDENCE"))
-        data = next(
-            row["extra_search"]
+        self.db.execute(
+            "UPDATE public_type_shadow SET tag='no_claim' WHERE post IN ('1','3')"
+        )
+        for pid, at in (("1", self.now), ("3", self.now + 1)):
+            self.db.execute(
+                "INSERT OR REPLACE INTO public_media_posts VALUES(?,1,1,?)", (pid, at)
+            )
+        row = next(
+            row
             for row in priority.metrics(
                 self.db, compete.START, compete.END, self.now + 93 * 3600
             )
             if row["rule"] == "reader-claim-type/fit"
         )
+        strata = row["reader_by_ranked_alternative"]
+        self.assertEqual(
+            set(strata), {"no_claim/original_attachment", "no_claim/unknown_attachment"}
+        )
+        for subgroup in strata.values():
+            self.assertEqual(
+                sum(arm.get("assigned", 0) for arm in subgroup.values()), 1
+            )
+        data = row["extra_search"]
         for arm in arms:
             self.assertEqual(data[arm]["same_choice"], 0)
             self.assertEqual(data[arm]["mature_assigned"], 1)

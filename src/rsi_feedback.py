@@ -418,6 +418,9 @@ def operational(directory, mode):
                     pass
         for name, fields in (
             ("public-quote-priority", ("snapshot", "offset", "quote_posts", "slices", "method", "limits")),
+            ("public-reader-context", ("snapshot", "reader_disagreements", "later_no_claim", "groups", "limits")),
+            ("public-reader-context-team", ("at", "intake", "no_claim_by_context", "limits")),
+            ("public-reader-context-research", ("at", "selected", "arms", "method")),
             ("public-note-language-review", ("snapshot", "model", "counts", "confirmed_outcomes", "method")),
             ("public-note-language-team", ("at", "official_notes", "latest_statuses", "language_alignment", "intake_by_language", "limits")),
             ("public-quote-additions", ("snapshot", "selected_posts", "slices", "method", "limits")),

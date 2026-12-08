@@ -492,6 +492,7 @@ def metrics(db, start, end, now):
             )
         shadows[model, rule, scoring] = dict(shadow)
     live = defaultdict(Counter)
+    reader_groups = defaultdict(lambda: defaultdict(lambda: defaultdict(Counter)))
     for (
         arm,
         model,
@@ -505,13 +506,18 @@ def metrics(db, start, end, now):
         stage,
         exact,
         rating,
+        ranked_type,
+        ranked_media,
     ) in db.execute("""
         SELECT t.arm,t.model,t.rule,t.at,coalesce(t.quote_control,t.fifo)=t.ranked,t.tie_verdict,i.created,t.outcome,t.drafted,s.stage,
-               s.draft_digest=s.receipt_digest,q.rating FROM public_priority_trials t
+               s.draft_digest=s.receipt_digest,q.rating, forecast.tag, media.has_original FROM public_priority_trials t
         JOIN public_feed_impressions i ON i.post=t.pick LEFT JOIN submissions s ON s.post=t.pick AND s.mode='public'
             AND s.generation=t.generation AND s.arm='post_priority_extra/'||t.arm
-        LEFT JOIN official_quality q ON q.mode='public' AND q.post=s.post"""):
-        c = live[model, rule, chosen >= start, arm]
+        LEFT JOIN official_quality q ON q.mode='public' AND q.post=s.post
+        LEFT JOIN public_type_shadow forecast ON forecast.post=t.ranked AND forecast.model=t.model
+            AND t.rule='reader-claim-type/'||forecast.fit AND forecast.status='scored' AND forecast.judged<=t.at
+        LEFT JOIN public_media_posts media ON media.post=t.ranked AND media.recorded<=t.at"""):
+        c = Counter()
         confirmed = stage == "confirmed"
         if verdict:
             c["comparison_" + verdict] += 1
@@ -551,6 +557,20 @@ def metrics(db, start, end, now):
                         rating
                     ]
                 ] += 1
+        key = (model, rule, chosen >= start)
+        live[*key, arm].update(c)
+        if arm in ("reader_fifo", "reader_ranked"):
+            group = "explicit_claim" if ranked_type else "unknown_type"
+            if ranked_type == "no_claim":
+                group = (
+                    "no_claim/"
+                    + {
+                        1: "original_attachment",
+                        0: "no_original_attachment",
+                        None: "unknown_attachment",
+                    }[ranked_media]
+                )
+            reader_groups[key][group][arm].update(c)
     keys = set(shadows) | {key[:3] for key in live}
     return [
         {
@@ -564,6 +584,13 @@ def metrics(db, start, end, now):
                 for name, counts in by_level[model, rule, scoring].items()
             },
             "shadow_half_budget": shadows.get((model, rule, scoring), {}),
+            "reader_by_ranked_alternative": {
+                name: {
+                    arm: extra_report(cells[arm])
+                    for arm in ("reader_fifo", "reader_ranked")
+                }
+                for name, cells in reader_groups[model, rule, scoring].items()
+            },
             "extra_search": {
                 arm: extra_report(live[model, rule, scoring, arm])
                 for arm in (

@@ -12,10 +12,12 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from public_priority_types import RULE
 from public_rating_landmarks import archived_transitions
 from public_slot_priority import claim_types
 from public_type_shadow import load_fit
 from rating_lag import statuses
+from research_plan import save_plan
 from source_history import periods
 from train_public_post_priority import archive_sample
 
@@ -83,6 +85,16 @@ def main():
         parser.add_argument("--" + name, required=True, type=Path, nargs="+")
     for name in ("plan", "type-study", "tag-cache", "output"):
         parser.add_argument("--" + name, required=True, type=Path)
+    parser.add_argument(
+        "--save-cohort",
+        type=Path,
+        help="Freeze the private post-level validation rows for a reader-context audit.",
+    )
+    parser.add_argument(
+        "--cached-tags-only",
+        action="store_true",
+        help="Use existing classifications, leaving cache misses unclassified.",
+    )
     parser.add_argument("--offset", required=True, type=int)
     parser.add_argument("--posts", required=True, type=int)
     args = parser.parse_args()
@@ -115,9 +127,40 @@ def main():
         label = None if status == "unknown" else status == "CRH" and hours <= 72
         strict.append(replace(row, helpful=label))
     selected = strict
-    with closing(sqlite3.connect(args.tag_cache)) as cache:
-        tags = claim_types({r.post for r in selected}, cache, plan["model"])
+    if args.cached_tags_only:
+        with closing(
+            sqlite3.connect(args.tag_cache.resolve().as_uri() + "?mode=ro", uri=True)
+        ) as cache:
+            tags = dict(
+                cache.execute(
+                    "SELECT post,tag FROM tags WHERE model=? AND rule=?",
+                    (plan["model"], RULE),
+                )
+            )
+    else:
+        with closing(sqlite3.connect(args.tag_cache)) as cache:
+            tags = claim_types({r.post for r in selected}, cache, plan["model"])
     mid = (bounds[2] + bounds[3]) // 2
+    if args.save_cohort:
+        save_plan(
+            args.save_cohort,
+            {
+                "snapshot": prior_study["snapshot"],
+                "offset": args.offset,
+                "middle": mid,
+                "fit": plan["reader_fit"],
+                "rows": [
+                    {
+                        "post": r.post,
+                        "note": r.note,
+                        "at": r.at,
+                        "tag": tags.get(r.post),
+                        "crh": r.helpful,
+                    }
+                    for r in selected
+                ],
+            },
+        )
     report = {
         "release": prior_study["snapshot"],
         "model": plan["model"],
