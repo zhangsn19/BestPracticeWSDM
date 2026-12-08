@@ -916,6 +916,16 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                     f"{data.get('mature_attempts',0)} mature attempts, {data.get('unknown_mature_attempts',0)} "
                     "outcomes remain unknown."
                 )
+            for arm in ("tie_fifo", "tie_ranked"):
+                count = cohort.get("extra_search", {}).get(arm, {})
+                if count.get("assigned"):
+                    lines.append(
+                        f"Equal-level extra searches ({cohort['period']}, {arm}) used {count['attempted']} "
+                        f"of {count['assigned']} reserved slots. Both selectors chose the same post in "
+                        f"{count['same_choice']}. Confirmed Notes: {count['confirmed']}. "
+                        f"Mature CRH: {count['mature_crh']} in {count['mature_assigned']} slots, "
+                        f"with {count['mature_unknown']} unresolved."
+                    )
         for comparison in receipts.get("reader_query_replays", []):
             if comparison["model"] != model:
                 continue

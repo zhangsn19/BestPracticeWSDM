@@ -68,16 +68,25 @@ def initialize(db):
             at REAL NOT NULL, generation INTEGER NOT NULL, policy TEXT NOT NULL,
             outcome TEXT, drafted INTEGER NOT NULL DEFAULT 0);
     """)
+    columns = {
+        row[1] for row in db.execute("PRAGMA table_info(public_priority_trials)")
+    }
+    if "tie_verdict" not in columns:
+        db.execute("ALTER TABLE public_priority_trials ADD COLUMN tie_verdict TEXT")
 
 
-def capture(db, context, model):
+def context_input(context):
     relations = {r.relation for r in context.unavailable_references}
-    payload = original_input(
+    return original_input(
         context.post.text,
         context.post.attachment_count or context.post.media,
         context.quoted_post is not None or "quoted" in relations,
         context.in_reply_to_post is not None or "replied_to" in relations,
     )
+
+
+def capture(db, context, model):
+    payload = context_input(context)
     db.execute(
         """INSERT OR IGNORE INTO public_post_priority(post,model,rule,frozen_input) VALUES(?,?,?,?)""",
         (
@@ -182,7 +191,7 @@ def batch_order(db, candidates, budget, workers, model, now, log):
     return {p: candidates[p] for p in order[:budget]}
 
 
-def next_trial(db, model, visible, now, start, generation, policy):
+def next_trial(db, model, visible, now, start, generation, policy, *, break_tie=None):
     """Reserve one extra search across two still-listed unresolved posts; persist both before inference."""
     common = (model, PRIORITY_RULE, now - 8 * 3600, now)
     waiting = db.execute(
@@ -214,19 +223,38 @@ def next_trial(db, model, visible, now, start, generation, policy):
     if len(choices) < 2:
         return None
     fifo, ranked = choices[0][0], max(choices, key=lambda x: x[1])[0]
+    arms = ("fifo", "ranked")
+    verdict = None
+    if break_tie and choices[0][1] == choices[1][1]:
+        pair = (fifo, choices[1][0])
+        verdict, ranked = break_tie(pair, visible, model)
+        arms = ("tie_fifo", "tie_ranked")
     with db:
         n = db.execute(
             """SELECT count(*) FROM public_priority_trials WHERE model=? AND rule=?
-                        AND (at>=?)=?""",
-            (model, PRIORITY_RULE, start, now >= start),
+                        AND (at>=?)=? AND arm IN (?,?)""",
+            (model, PRIORITY_RULE, start, now >= start, *arms),
         ).fetchone()[0]
         seed = f"{PRIORITY_RULE}/{model}/{now >= start}/{n // 2}"
-        arm = ("fifo", "ranked")[(sha256(seed.encode()).digest()[0] + n) % 2]
-        pick = ranked if arm == "ranked" else fifo
+        if verdict is not None:
+            seed += "/two_orders"
+        arm = arms[(sha256(seed.encode()).digest()[0] + n) % 2]
+        pick = ranked if arm == arms[1] else fifo
         ident = db.execute(
-            """INSERT INTO public_priority_trials(model,rule,arm,fifo,ranked,pick,at,generation,policy)
-            VALUES(?,?,?,?,?,?,?,?,?)""",
-            (model, PRIORITY_RULE, arm, fifo, ranked, pick, now, generation, policy),
+            """INSERT INTO public_priority_trials(model,rule,arm,fifo,ranked,pick,at,generation,policy,tie_verdict)
+            VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (
+                model,
+                PRIORITY_RULE,
+                arm,
+                fifo,
+                ranked,
+                pick,
+                now,
+                generation,
+                policy,
+                verdict,
+            ),
         ).lastrowid
         db.executemany(
             "UPDATE public_post_priority SET trial_id=? WHERE post=?",
@@ -364,6 +392,7 @@ def metrics(db, start, end, now):
         rule,
         chosen,
         same,
+        verdict,
         created,
         outcome,
         drafted,
@@ -371,17 +400,19 @@ def metrics(db, start, end, now):
         exact,
         rating,
     ) in db.execute("""
-        SELECT t.arm,t.model,t.rule,t.at,t.fifo=t.ranked,i.created,t.outcome,t.drafted,s.stage,
+        SELECT t.arm,t.model,t.rule,t.at,t.fifo=t.ranked,t.tie_verdict,i.created,t.outcome,t.drafted,s.stage,
                s.draft_digest=s.receipt_digest,q.rating FROM public_priority_trials t
         JOIN public_feed_impressions i ON i.post=t.pick LEFT JOIN submissions s ON s.post=t.pick AND s.mode='public'
             AND s.generation=t.generation AND s.arm='post_priority_extra/'||t.arm
         LEFT JOIN official_quality q ON q.mode='public' AND q.post=s.post"""):
         c = live[model, rule, chosen >= start, arm]
         confirmed = stage == "confirmed"
+        if verdict:
+            c["comparison_" + verdict] += 1
         c.update(
             assigned=1,
             same_choice=int(same),
-            attempted=int(outcome is not None),
+            attempted=int(outcome not in (None, "expired_before_search")),
             drafted=drafted,
             positive=int(outcome == "positive"),
             confirmed=int(confirmed),
@@ -419,7 +450,8 @@ def metrics(db, start, end, now):
             },
             "shadow_half_budget": shadows.get((model, rule, scoring), {}),
             "extra_search": {
-                arm: dict(live[model, rule, scoring, arm]) for arm in ("fifo", "ranked")
+                arm: dict(live[model, rule, scoring, arm])
+                for arm in ("fifo", "ranked", "tie_fifo", "tie_ranked")
             },
         }
         for model, rule, scoring in sorted(keys)

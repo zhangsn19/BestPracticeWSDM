@@ -26,6 +26,7 @@ import public_evidence_retry
 import public_image_query
 import public_media
 import public_post_priority
+import public_priority_ties
 import public_record_shadow
 import public_revision_trial
 import qualification_gate
@@ -1306,11 +1307,16 @@ def run_priority_search(db, args, posts, assess_draft):
     trial = public_post_priority.next_trial(
         db, args.model, visible, now, START, serving.generation,
         public_evidence_retry.policy_for(serving.serving_policy, "targeted"),
+        break_tie=public_priority_ties.live_choice if getattr(args, "public_priority_tiebreak", False) else None,
     )
     if trial is None:
         return 0
     _, pid, selection, generation, policy = trial
     post = visible[pid]
+    if time.time() >= min(END, post.post.created_at.timestamp() + 8*3600):
+        with db:
+            public_post_priority.finish(db, pid, Draft("expired_before_search"))
+        return 0
     phase = "post_priority_extra"
     arm = phase + "/" + selection
     try:
@@ -1848,6 +1854,7 @@ def run(args):
             public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
             public_quality_image_retry=getattr(args,"public_quality_image_retry",False),
             public_post_priority=getattr(args, "public_post_priority", False),
+            public_priority_tiebreak=getattr(args, "public_priority_tiebreak", False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             public_record_shadow=getattr(args,"public_record_shadow",False),
             image_query_recheck_candidates=len(args.image_query_cases),
@@ -1933,6 +1940,8 @@ if __name__ == "__main__":
         action="store_true",
         help="Trial a verified source record before composition",
     )
+    parser.add_argument("--public-priority-tiebreak", action="store_true",
+                        help="Enable post priority and compare two-order tie breaking with FIFO on spare searches.")
     parser.add_argument("--public-post-priority", action="store_true",
                         help="Compare evidence-based and first-seen selection for formal research slots.")
     parser.add_argument("--public-evidence-retry", action="store_true",
@@ -1994,6 +2003,7 @@ if __name__ == "__main__":
     parser.add_argument("--once", action="store_true")
     os.umask(0o077)
     args = parser.parse_args()
+    args.public_post_priority |= args.public_priority_tiebreak
     if args.public_corpus:
         args.model = "fullfact-local-v1"
     run(args)

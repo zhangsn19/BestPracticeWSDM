@@ -8,7 +8,7 @@ from hashlib import sha256
 import requests
 
 from note_writer.llm_util import get_grok_search_json_response
-from public_post_priority import triage
+from public_post_priority import context_input, triage
 
 ERRORS = (ValueError, KeyError, TypeError, RuntimeError, requests.RequestException)
 PROMPT = (
@@ -66,6 +66,11 @@ def resolve(pairs, inputs, model):
             state = "both_tie" if f == r == "tie" else "order_unstable"
             outcomes[pair] = state, pair[0]
     return outcomes
+
+
+def live_choice(pair, visible, model):
+    inputs = {pid: context_input(visible[pid]) for pid in pair}
+    return resolve([pair], inputs, model)[pair]
 
 
 def compare(rows, inputs, model):

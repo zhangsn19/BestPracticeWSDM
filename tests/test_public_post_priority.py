@@ -249,3 +249,92 @@ class PriorityTests(TestCase):
         self.assertEqual(group["crh_fraction_of_observed_notes"], 0.5)
         self.assertEqual(group["crh_per_mature_attempt_bounds"], [1 / 5, 3 / 5])
         self.assertIsNone(data["unscored"]["crh_fraction_of_observed_notes"])
+
+    def test_new_tie_arms_balance_separately_and_resume_before_reranking(self):
+        posts = [
+            self.arrive(str(i), level) for i, level in enumerate([2, 2, 2, 2, 1, 3])
+        ]
+        visible = {p.post.post_id: p for p in posts}
+        with patch(
+            "compete.public_priority_ties.live_choice",
+            side_effect=lambda pair, visible, m: ("consistent", pair[1]),
+        ) as judge:
+            self.args.public_priority_tiebreak = True
+            first = priority.next_trial(
+                self.db,
+                "test",
+                visible,
+                self.now,
+                compete.START,
+                1,
+                "frozen",
+                break_tie=judge,
+            )
+            self.assertEqual(
+                first,
+                priority.next_trial(
+                    self.db,
+                    "test",
+                    visible,
+                    self.now,
+                    compete.START,
+                    2,
+                    "new",
+                    break_tie=judge,
+                ),
+            )
+            judge.assert_called_once()
+            seen = []
+
+            def research(post, log, policy, **kwargs):
+                seen.append((post.post.post_id, kwargs["trace_stage"]))
+                return compete.Draft("NOT ENOUGH EVIDENCE")
+
+            with patch("compete.time.time", return_value=self.now):
+                for _ in range(3):
+                    self.assertEqual(
+                        compete.run_priority_search(
+                            self.db, self.args, posts, research
+                        ),
+                        1,
+                    )
+            self.assertEqual(judge.call_count, 2)
+        self.assertEqual(
+            {arm for _, arm in seen[:2]},
+            {"post_priority_extra/tie_fifo", "post_priority_extra/tie_ranked"},
+        )
+        for pid, arm in seen[:2]:
+            self.assertEqual(int(pid) % 2, int(arm.endswith("ranked")))
+        data = priority.metrics(self.db, compete.START, compete.END, self.now)[0][
+            "extra_search"
+        ]
+        for arm in ("tie_fifo", "tie_ranked"):
+            self.assertEqual(
+                (
+                    data[arm]["assigned"],
+                    data[arm]["same_choice"],
+                    data[arm]["comparison_consistent"],
+                ),
+                (1, 0, 1),
+            )
+        self.assertIn(
+            seen[2][1], {"post_priority_extra/fifo", "post_priority_extra/ranked"}
+        )
+
+    def test_migrate_existing_extra_trial_preserves_assignment(self):
+        self.db.execute("ALTER TABLE public_priority_trials DROP COLUMN tie_verdict")
+        self.db.execute(
+            """INSERT INTO public_priority_trials(model,rule,arm,fifo,ranked,pick,at,generation,policy)
+                        VALUES('test',?,'ranked','a','b','b',?,1,'frozen')""",
+            (priority.PRIORITY_RULE, self.now),
+        )
+        priority.initialize(self.db)
+        priority.initialize(self.db)
+        self.assertEqual(
+            tuple(
+                self.db.execute(
+                    "SELECT arm,pick,policy,tie_verdict FROM public_priority_trials"
+                ).fetchone()
+            ),
+            ("ranked", "b", "frozen", None),
+        )
