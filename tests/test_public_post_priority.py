@@ -196,3 +196,56 @@ class PriorityTests(TestCase):
             ),
             (1, 1, 1, 0),
         )
+
+    def test_levels_separate_attempt_yield_from_age_matched_note_quality(self):
+        for i in range(7):
+            self.arrive(str(i), 2 if i < 6 else None)
+            self.db.execute(
+                "INSERT INTO public_attempts VALUES(0,?,?)", (str(i), i < 5)
+            )
+        # Multiple attempts on a post and multiple windows still count once.
+        self.db.execute("INSERT INTO public_attempts VALUES(?,'1',1)", (compete.START,))
+        old = self.now + 95 * 3600
+        for pid, stage, at, official in (
+            ("0", "confirmed", self.now, "CRH"),
+            ("1", "confirmed", self.now, "NMR"),
+            ("2", "confirmed", self.now, None),
+            ("3", "sending", self.now, None),
+            ("4", "confirmed", old - 5 * 3600, None),
+        ):
+            if pid == "4":
+                self.db.execute(
+                    "UPDATE public_feed_impressions SET created=?,seen_at=? WHERE post=?",
+                    (old - 7 * 3600, old - 6 * 3600, pid),
+                )
+            self.db.execute(
+                "INSERT INTO submissions(mode,post,stage,at,note_id) VALUES('public',?,?,?,?)",
+                (pid, stage, at, pid if stage == "confirmed" else None),
+            )
+            if official:
+                self.db.execute(
+                    "INSERT INTO official_quality VALUES('public',?,?,?,?)",
+                    (pid, int(official == "CRH"), official, 72 * 3600),
+                )
+        data = priority.metrics(self.db, compete.START, compete.END, old)[0][
+            "by_priority_level"
+        ]
+        group = data["specific_record"]
+        self.assertEqual(
+            [
+                group[k]
+                for k in (
+                    "arrivals",
+                    "attempted",
+                    "drafted",
+                    "confirmed",
+                    "observed_72h",
+                    "awaiting_72h",
+                    "missed_observation",
+                )
+            ],
+            [6, 6, 5, 4, 2, 1, 1],
+        )
+        self.assertEqual(group["crh_fraction_of_observed_notes"], 0.5)
+        self.assertEqual(group["crh_per_mature_attempt_bounds"], [1 / 5, 3 / 5])
+        self.assertIsNone(data["unscored"]["crh_fraction_of_observed_notes"])

@@ -8,6 +8,7 @@ import requests
 
 from iterate import record
 from note_writer.llm_util import get_grok_search_json_response
+from quality import PUBLIC_AGE
 
 PRIORITY_RULE = "material-correction-v1"
 LEVEL = {"no_claim": 0, "checkable": 1, "specific_record": 2, "material_discrepancy": 3}
@@ -241,16 +242,75 @@ def finish(db, pid, draft):
     )
 
 
+def level_report(counts):
+    n = counts["mature_attempts"]
+    good = counts["crh_from_mature_attempts"]
+    unknown = counts["unknown_mature_attempts"]
+    return {
+        **counts,
+        "crh_fraction_of_observed_notes": counts["CRH"] / counts["observed_72h"]
+        if counts["observed_72h"]
+        else None,
+        "crh_per_mature_attempt_bounds": [good / n, (good + unknown) / n]
+        if n
+        else None,
+    }
+
+
 def metrics(db, start, end, now):
     """Keep outcomes of both shadow picks paired, and attribute live extra searches by exact receipt."""
     rows = db.execute("""SELECT p.model,p.rule,i.seen_at,i.created,p.level,s.stage,q.rating,
-           EXISTS(SELECT 1 FROM public_attempts a WHERE a.post=p.post AND a.drafted=1)
+           a.post IS NOT NULL,coalesce(a.drafted,0),s.at
            FROM public_post_priority p JOIN public_feed_impressions i USING(post)
+           LEFT JOIN (SELECT post,max(drafted) AS drafted FROM public_attempts GROUP BY post) a USING(post)
            LEFT JOIN submissions s ON s.mode='public' AND s.post=p.post
            LEFT JOIN official_quality q ON q.mode='public' AND q.post=p.post ORDER BY p.seq""")
     groups = defaultdict(list)
-    for model, rule, seen, *row in rows:
-        groups[model, rule, seen >= start].append(row)
+    by_level = defaultdict(dict)
+    level_names = {v: k for k, v in LEVEL.items()}
+    for (
+        model,
+        rule,
+        seen,
+        created,
+        level,
+        stage,
+        rating,
+        attempted,
+        drafted,
+        submitted_at,
+    ) in rows:
+        key = (model, rule, seen >= start)
+        groups[key].append((created, level, stage, rating, drafted))
+        band = level_names.get(level, "unscored")
+        totals = by_level[key].setdefault(band, Counter())
+        confirmed = stage == "confirmed"
+        totals.update(
+            arrivals=1,
+            attempted=int(attempted),
+            drafted=int(drafted),
+            confirmed=int(confirmed),
+        )
+        if confirmed:
+            if submitted_at is None:
+                totals["unknown_submission_time"] += 1
+            elif now < submitted_at + PUBLIC_AGE:
+                totals["awaiting_72h"] += 1
+            elif rating is None:
+                window_open = now < submitted_at + PUBLIC_AGE + 12 * 3600
+                totals[
+                    "awaiting_observation" if window_open else "missed_observation"
+                ] += 1
+            else:
+                totals["observed_72h"] += 1
+                totals[rating] += 1
+        # At a common age, even a note written at the last opportunity had a full observation window.
+        if attempted and now >= min(end, created + 8 * 3600) + PUBLIC_AGE + 12 * 3600:
+            totals["mature_attempts"] += 1
+            if stage in ("sending", "ready") or confirmed and rating is None:
+                totals["unknown_mature_attempts"] += 1
+            elif confirmed and rating == "CRH":
+                totals["crh_from_mature_attempts"] += 1
     shadows = {}
     for (model, rule, scoring), group in groups.items():
         shadow = Counter(
@@ -353,6 +413,10 @@ def metrics(db, start, end, now):
             "period": "scoring_window" if scoring else "before_scoring",
             "arrivals": len(groups[model, rule, scoring]),
             "scored": sum(r[1] is not None for r in groups[model, rule, scoring]),
+            "by_priority_level": {
+                name: level_report(counts)
+                for name, counts in by_level[model, rule, scoring].items()
+            },
             "shadow_half_budget": shadows.get((model, rule, scoring), {}),
             "extra_search": {
                 arm: dict(live[model, rule, scoring, arm]) for arm in ("fifo", "ranked")

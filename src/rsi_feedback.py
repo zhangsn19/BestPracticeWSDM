@@ -370,6 +370,16 @@ def operational(directory, mode):
         except (ValueError, TypeError, KeyError):
             pass
     if mode == "public":
+        tie_study = directory / "public-post-priority-ties.json"
+        if tie_study.is_file():
+            try:
+                data = json.loads(tie_study.read_text())
+                feedback["archived_post_priority_ties"] = {
+                    k: data[k] for k in ("rule", "model", "release", "offset_in_each_period",
+                                         "period_bounds_ms", "endpoint", "limits", "groups")
+                }
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
         web_queries = completed_replays(
             directory, "web-query-validation-*.jsonl", "web_query_result",
             ("at", "model", "snapshot", "periods_utc", "population", "endpoint", "limits", "groups"),
@@ -894,6 +904,18 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             ]
     else:
         quality = receipts.get("crh_at_72h", {})
+        for cohort in receipts.get("public_post_priority", []):
+            if cohort["model"] != model:
+                continue
+            for level, data in cohort.get("by_priority_level", {}).items():
+                lines.append(
+                    f"Post priority {cohort['rule']} ({cohort['period']}, {level}) covered "
+                    f"{data['arrivals']} arrivals, {data['attempted']} researched, {data['drafted']} drafted "
+                    f"and {data['confirmed']} confirmed. At 72–84h, {data.get('CRH',0)} of "
+                    f"{data.get('observed_72h',0)} observed Notes were CRH. Across "
+                    f"{data.get('mature_attempts',0)} mature attempts, {data.get('unknown_mature_attempts',0)} "
+                    "outcomes remain unknown."
+                )
         for comparison in receipts.get("reader_query_replays", []):
             if comparison["model"] != model:
                 continue

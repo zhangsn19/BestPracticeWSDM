@@ -16,6 +16,7 @@ import requests
 from cnapi.xurl_util import check_xurl_ready, run_xurl
 from public_length_pairs import LINK, read_notes
 from public_post_priority import PRIORITY_RULE, original_input, triage
+from public_priority_ties import compare as compare_ties
 from rating_lag import enrolled_writers, statuses, tables
 from source_history import periods
 
@@ -172,10 +173,17 @@ def main():
         help="Evaluate the frozen semantic rule on additional held-out posts",
     )
     cli.add_argument("--semantic-posts", type=int, default=200)
+    cli.add_argument(
+        "--compare-ties",
+        action="store_true",
+        help="Check a two-order tie-breaker on unseen posts from each date range",
+    )
     cli.add_argument("--output", type=Path, required=True)
     args = cli.parse_args()
     if args.per_period < 2 or args.semantic_posts < 2:
         cli.error("Need at least two posts per period")
+    if args.compare_ties and not args.semantic_model:
+        cli.error("--compare-ties requires --semantic-model")
     if issue := check_xurl_ready():
         cli.error(issue)
     bounds = periods(args.snapshot)
@@ -194,6 +202,29 @@ def main():
     rows, _, _ = read_notes(
         notes, statuses(args.status), bounds[0], bounds[-1], include_missing=True
     )
+    if args.compare_ties:
+        groups = sample(rows, bounds, args.per_period + args.semantic_posts)
+        result = {
+            "rule": PRIORITY_RULE,
+            "model": args.semantic_model,
+            "release": args.snapshot.isoformat(),
+            "offset_in_each_period": args.per_period,
+            "period_bounds_ms": bounds,
+            "groups": {},
+            "endpoint": "First non-NMR of the earliest eligible sourced API Note per post was CRH by 72 hours.",
+            "method": "Choose one post per pair. Freeze pairs by original post creation before scoring or inspecting ratings. Switch a tied pair only on agreement in both presentation orders.",
+            "limits": "Other API writers previously selected these posts. Original text is available only for accessible unedited versions. The measured historical outcome is conditional on someone having written a Note.",
+        }
+        for name, group in zip(("earlier", "later"), groups, strict=True):
+            selected = group[args.per_period :]
+            result["groups"][name] = compare_ties(
+                selected,
+                original_inputs([r.post for r in selected]),
+                args.semantic_model,
+            )
+        args.output.write_text(json.dumps(result, indent=2) + "\n")
+        print(json.dumps(result["groups"]))
+        return
     train, holdout = sample(rows, bounds, args.per_period)
     if args.semantic_model:
         extra = sample(rows, bounds, args.per_period + args.semantic_posts)[1][
