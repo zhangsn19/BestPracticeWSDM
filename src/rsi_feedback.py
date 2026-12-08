@@ -567,6 +567,12 @@ def operational(directory, mode):
         )
         if priority_queries:
             feedback["formal_priority_query_replays"] = priority_queries
+        priority_passages = completed_replays(
+            directory, "priority-passages-*.jsonl", "priority_passages_result",
+            ("at", "model", "generation", "plan_sha256", "lead_origin", "source_recheck", "groups", "method"),
+        )
+        if priority_passages:
+            feedback["formal_priority_passage_replays"] = priority_passages
         pdf_replays = completed_replays(
             directory, "cited-pdf-*.jsonl", "cited_pdf_result",
             ("at", "model", "cohort", "page_selection", "control", "inputs_screened", "saved_public_drafts",
