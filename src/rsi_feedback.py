@@ -561,6 +561,12 @@ def operational(directory, mode):
         )
         if image_queries:
             feedback["formal_image_query_replays"] = image_queries
+        priority_queries = completed_replays(
+            directory, "priority-query-*.jsonl", "priority_query_replay_result",
+            ("at", "model", "generation", "groups", "method", "recheck_of", "prior_incomplete_count"),
+        )
+        if priority_queries:
+            feedback["formal_priority_query_replays"] = priority_queries
         pdf_replays = completed_replays(
             directory, "cited-pdf-*.jsonl", "cited_pdf_result",
             ("at", "model", "cohort", "page_selection", "control", "inputs_screened", "saved_public_drafts",

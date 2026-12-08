@@ -52,10 +52,10 @@ def select(posts, events, completed, excluded, now, limit):
     return groups, count, first
 
 
-def metrics(pairs):
+def metrics(pairs, arms=ARMS):
     return {
         "selected": len(pairs),
-        **tally([(r[ARMS[0]]["outcome"], r[ARMS[1]]["outcome"]) for r in pairs]),
+        **tally([(r[arms[0]]["outcome"], r[arms[1]]["outcome"]) for r in pairs]),
         "arms": {
             arm: {
                 "drafted": sum(row[arm]["drafted"] for row in pairs),
@@ -65,7 +65,7 @@ def metrics(pairs):
                 ),
                 "outcomes": dict(Counter(row[arm]["outcome"] for row in pairs)),
             }
-            for arm in ARMS
+            for arm in arms
         },
     }
 
