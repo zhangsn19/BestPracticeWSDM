@@ -41,6 +41,15 @@ def fresh_high(post, at):
     )
 
 
+def intake_signal(impressions, age):
+    pace = impressions * FRESH >= HIGH * age
+    volume = impressions >= HIGH / 2
+    return {
+        (True, True): "both", (True, False): "pace_only",
+        (False, True): "volume_only", (False, False): "neither",
+    }[pace, volume]
+
+
 def observe(db, posts, at):
     # Only count competition arrivals. A row is the first *observed* threshold crossing.
     rows = [
@@ -224,6 +233,7 @@ def metrics(db, start, end, now):
     ).fetchone()
     since = float(first_poll[0]) if first_poll else None
     intake = defaultdict(lambda: defaultdict(Counter))
+    by_signal = defaultdict(lambda: defaultdict(Counter))
     for (
         seen,
         created,
@@ -261,22 +271,21 @@ def metrics(db, start, end, now):
             if impressions >= HIGH
             else "under_100k"
         )
-        c = intake[period][age_band + "/" + reach]
         published = None
         if stage == "confirmed" and str(note_id).isascii() and str(note_id).isdecimal():
             published = snowflake_timestamp(note_id)
         published_early = published is not None and 0 <= published - created < FRESH
-        c.update(
-            arrivals=1,
-            arrivals_since_monitoring=int(since is not None and seen >= since),
-            attempted=int(drafted is not None),
-            drafted=int(bool(drafted)),
-            confirmed=int(stage == "confirmed"),
-            confirmed_missing_publication_age=int(
+        counts = {
+            "arrivals": 1,
+            "arrivals_since_monitoring": int(since is not None and seen >= since),
+            "attempted": int(drafted is not None),
+            "drafted": int(bool(drafted)),
+            "confirmed": int(stage == "confirmed"),
+            "confirmed_missing_publication_age": int(
                 stage == "confirmed" and published is None
             ),
-            confirmed_before_4h=int(published_early),
-            confirmed_before_4h_with_observed_100k=int(
+            "confirmed_before_4h": int(published_early),
+            "confirmed_before_4h_with_observed_100k": int(
                 published_early
                 and (
                     (
@@ -287,17 +296,20 @@ def metrics(db, start, end, now):
                     or (crossed is not None and crossed <= published)
                 )
             ),
-            observed_later_at_100k_before_4h=int(
+            "observed_later_at_100k_before_4h": int(
                 crossed is not None
                 and crossed > seen
                 and impressions is not None
                 and impressions < HIGH
             ),
-            rated_72h=int(early is not None),
-            crh_72h=int(early == "CRH"),
-            rated_168h=int(week is not None),
-            crh_168h=int(week == "CRH"),
-        )
+            "rated_72h": int(early is not None),
+            "crh_72h": int(early == "CRH"),
+            "rated_168h": int(week is not None),
+            "crh_168h": int(week == "CRH"),
+        }
+        intake[period][age_band + "/" + reach].update(counts)
+        if 0 < age < FRESH and impressions is not None and 0 <= impressions < HIGH:
+            by_signal[period][intake_signal(impressions, age)].update(counts)
     arms = defaultdict(Counter)
     # Read-only reports can use archives taken before the new entry groups existed.
     columns = {r[1] for r in db.execute("PRAGMA table_info(public_reach_trials)")}
@@ -363,6 +375,7 @@ def metrics(db, start, end, now):
         "early_reach_polling_since": since,
         "after_publication": after_publication(db, start, end, now),
         "by_first_observation": dict(intake),
+        "by_first_observation_signal": dict(by_signal),
         "trial": [
             {"model": m, "period": p, "arm": a, **c, "by_entry": by_entry[m, p, a]}
             for (m, p, a), c in sorted(totals.items())

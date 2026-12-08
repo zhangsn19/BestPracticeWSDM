@@ -13,7 +13,7 @@ from statistics import median
 from urllib.parse import urlencode
 
 from cnapi.xurl_util import check_xurl_ready, run_xurl
-from public_fresh_reach import FRESH, HIGH
+from public_fresh_reach import FRESH, HIGH, intake_signal
 from research_plan import save_plan
 
 HOUR = 3600
@@ -65,7 +65,7 @@ def pair_posts(rows, *, threshold=False):
     return pairs
 
 
-def freeze(db, now, *, threshold=False):
+def freeze(db, now, *, threshold=False, excluded=()):
     rows = [
         dict(r)
         for r in db.execute(
@@ -75,6 +75,7 @@ def freeze(db, now, *, threshold=False):
             (FRESH, threshold, HIGH, now - 8 * HOUR, now - 40 * HOUR),
         )
     ]
+    rows = [r for r in rows if r["post"] not in excluded]
     half = len(rows) // 2
     return {
         "frozen": now,
@@ -133,6 +134,28 @@ def assess(plan, values):
             excluded["counter_decreased"] += 1
         else:
             deltas[pid] = observation["count"] - r["impressions"]
+    # The pace forecast uses only what was known when the post first entered the feed.
+    # Include unmatched posts when measuring exposure per flagged candidate.
+    forecast_groups = {}
+    ordered = plan["rows"]
+    offset = 0
+    if not threshold:
+        for period, size in plan["sizes"].items():
+            cells = defaultdict(Counter)
+            for r in ordered[offset:offset + size]:
+                label = intake_signal(r["impressions"], r["seen_at"] - r["created"])
+                c = cells[label]
+                c["arrivals"] += 1
+                gain = deltas.get(r["post"])
+                if gain is None:
+                    c["missing"] += 1
+                else:
+                    c["observed"] += 1
+                    c["gained_100k"] += gain >= HIGH
+            offset += size
+            forecast_groups[period] = dict(cells)
+        if offset != len(ordered):
+            raise ValueError("Period sizes must cover all frozen arrivals")
     groups = {}
     for name, pairs in plan["pairs"].items():
         c = Counter()
@@ -197,6 +220,10 @@ def assess(plan, values):
         "known_followup": len(deltas),
         "exclusions": dict(excluded),
         "groups": groups,
+        **({
+            "intake_forecast": forecast_groups,
+            "intake_rule": "Among arrivals below 100,000 impressions, pace projects the first count at its lifetime rate to age four hours. Volume flags a first count of at least 50,000. Each cell counts all arrivals and subsequent gains of at least 100,000 by post age 8–40 hours.",
+        } if not threshold else {}),
         "endpoint": "At least 100,000 additional original-post impressions between feed arrival and a lookup at post age 8–40 hours. Each disjoint pair has first-observation times and creation times within one hour.",
         "limits": (
             "Initial post ages differ by at most 30 minutes. One post in each pair already had "
@@ -254,6 +281,7 @@ def forecasts(db, start, end, now):
         return {"monitoring_since": None, "periods": {}}
     groups = defaultdict(Counter)
     cells = defaultdict(lambda: defaultdict(Counter))
+    initial_signals = defaultdict(lambda: defaultdict(Counter))
     for (
         created,
         first,
@@ -283,6 +311,14 @@ def forecasts(db, start, end, now):
         period = "before_scoring" if first < start else "scoring_window"
         c = groups[period]
         c["arrivals"] += 1
+        cell = initial_signals[period][intake_signal(initial, first - created)]
+        cell["arrivals"] += 1
+        if landmark is None:
+            cell["awaiting_four_hours" if now < created + FRESH + 600 else "missing_four_hour_reading"] += 1
+        elif final < initial or (second is not None and not initial <= second <= final):
+            cell["counter_decreased"] += 1
+        else:
+            cell["observed_high" if final >= HIGH else "observed_below"] += 1
         if again is None:
             c[
                 "awaiting_repeat"
@@ -331,7 +367,8 @@ def forecasts(db, start, end, now):
     return {
         "monitoring_since": float(since[0]),
         "periods": {
-            period: {"intake": counts, "forecasts": dict(cells[period])}
+            period: {"intake": counts, "forecasts": dict(cells[period]),
+                     "first_observation_forecasts": dict(initial_signals[period])}
             for period, counts in groups.items()
         },
     }
@@ -343,6 +380,8 @@ def main():
     f = sub.add_parser("freeze")
     f.add_argument("--db", type=Path, default=Path(".run/competition.sqlite3"))
     f.add_argument("--plan", required=True, type=Path)
+    f.add_argument("--exclude-plan", action="append", type=Path, default=[],
+                   help="Exclude original post IDs in earlier frozen plans before splitting the sample")
     f.add_argument(
         "--compare-early-reach",
         action="store_true",
@@ -357,7 +396,8 @@ def main():
             sqlite3.connect(a.db.resolve().as_uri() + "?mode=ro", uri=True)
         ) as db:
             db.row_factory = sqlite3.Row
-            save_plan(a.plan, freeze(db, time.time(), threshold=a.compare_early_reach))
+            excluded = {r["post"] for path in a.exclude_plan for r in json.loads(path.read_text())["rows"]}
+            save_plan(a.plan, freeze(db, time.time(), threshold=a.compare_early_reach, excluded=excluded))
         return
     raw = a.plan.read_bytes()
     plan = json.loads(raw)

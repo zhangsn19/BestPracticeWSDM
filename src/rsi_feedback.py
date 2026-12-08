@@ -523,6 +523,16 @@ def operational(directory, mode):
                 )}
             except (OSError, ValueError, TypeError, KeyError):
                 pass
+        for study in ("public-reach-pace-forecast", "public-reach-pace-forecast-holdout"):
+            path = directory / (study + ".json")
+            if path.is_file():
+                try:
+                    data = json.loads(path.read_text())
+                    feedback[study] = {k: data[k] for k in (
+                        "frozen_utc", "eligible_posts", "known_followup", "intake_rule", "intake_forecast", "endpoint", "limits"
+                    )}
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
         type_study = directory / "public-post-priority-types.json"
         if type_study.is_file():
             try:
@@ -1106,6 +1116,19 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                     f"{row.get('CRH_168h', 0)} CRH across {row.get('mature_assigned_168h', 0)} mature assignments."
                 )
         fresh_reach = receipts.get("public_fresh_reach", {})
+        for period, signals in fresh_reach.get("by_first_observation_signal", {}).items():
+            for label, c in signals.items():
+                lines.append(
+                    f"Below 100,000 initial impressions ({period}, {label}). {c['attempted']} attempted, "
+                    f"{c['drafted']} drafted, {c['confirmed']} confirmed. Same-text CRH at 72h "
+                    f"{c['crh_72h']} of {c['rated_72h']} observed."
+                )
+        for period, data in receipts.get("public_reach_forecasts", {}).get("periods", {}).items():
+            if signals := data.get("first_observation_forecasts"):
+                lines.append(
+                    f"First-feed pace projection and 50,000-impression flag ({period}). "
+                    f"Observed original-post outcomes at age four hours by agreement group {dict(signals)}."
+                )
         for period, data in fresh_reach.get("after_publication", {}).get("periods", {}).items():
             lines.append(
                 f"Original-post impression gain during the first four hours after the Note ({period}). "

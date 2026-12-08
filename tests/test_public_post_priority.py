@@ -185,6 +185,10 @@ class PriorityTests(TestCase):
             (3, 2, 1),
         )
         self.assertEqual(low["confirmed_missing_publication_age"], 1)
+        forecast = reach.metrics(self.db, compete.START, compete.END, self.now + 14400)[
+            "by_first_observation_signal"
+        ]["before_scoring"]["neither"]
+        self.assertEqual((forecast["arrivals"], forecast["confirmed"], forecast["rated_72h"]), (3, 3, 0))
         self.assertEqual(
             (
                 high["confirmed"],

@@ -112,7 +112,13 @@ class ReachPaceTest(TestCase):
             "a": {"at": 36000, "count": 102000},
             "b": {"at": 36000, "count": 4000},
         }
-        group = pace.assess(plan, counts)["groups"]["one"]
+        report = pace.assess(plan, counts)
+        group = report["groups"]["one"]
+        self.assertEqual(report["intake_forecast"]["one"]["neither"],
+                         {"arrivals": 3, "observed": 2, "gained_100k": 1, "missing": 1})
+        self.assertEqual(pace.intake_signal(25000, 3600), "pace_only")
+        self.assertEqual(pace.intake_signal(50000, 7200), "both")
+        self.assertEqual(pace.intake_signal(50000, 7201), "volume_only")
         self.assertEqual(
             (
                 group["known_switches"],
@@ -222,3 +228,7 @@ class ReachPaceTest(TestCase):
         self.assertEqual(
             result["forecasts"]["average_only"]["missing_four_hour_reading"], 1
         )
+        self.assertEqual(result["first_observation_forecasts"]["neither"],
+                         {"arrivals": 3, "observed_high": 1, "missing_four_hour_reading": 2})
+        self.assertEqual(result["first_observation_forecasts"]["pace_only"],
+                         {"arrivals": 1, "missing_four_hour_reading": 1})

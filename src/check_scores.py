@@ -233,17 +233,22 @@ if __name__ == "__main__":
             report["cited_profile_audit"] = audit_cited_profiles(report["notes"])
 
         if args.history_db:
+            from compete import END, START
+
             try:
                 db = sqlite3.connect(args.history_db.resolve().as_uri() + "?mode=ro", uri=True)
                 try:
                     report["writer_status_history"] = public_status_history(db, include_notes=True)
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='published_post_impressions'").fetchone():
-                        from compete import END, START
                         from public_fresh_reach import after_publication
 
                         report["original_post_reach_after_publication"] = after_publication(
                             db, START, END, datetime.now(UTC).timestamp()
                         )
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='public_reach_readings'").fetchone():
+                        from public_reach_pace import forecasts
+
+                        report["original_post_reach_forecasts"] = forecasts(db, START, END, datetime.now(UTC).timestamp())
                 finally:
                     db.close()
             except sqlite3.Error as exc:
