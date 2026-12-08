@@ -30,6 +30,7 @@ import public_priority_ties
 import public_record_shadow
 import public_revision_trial
 import public_scope_revision
+import public_slot_priority
 import public_type_shadow
 import qualification_gate
 import quality
@@ -318,6 +319,14 @@ def sync(db, log, mode):
             [quality.triple_high(n) for n in recent]
         )
     if mode == "public":
+        slot_plan = log.parent / "public-slot-fit.json"
+        if slot_plan.is_file():
+            try:
+                metrics["public_slot_shadow"] = public_slot_priority.prospective(
+                    db, json.loads(slot_plan.read_text()), START, END, time.time()
+                )
+            except (OSError, KeyError, TypeError, ValueError) as exc:
+                metrics["public_slot_shadow"] = {"unavailable": type(exc).__name__}
         metrics["public_type_shadow"] = public_type_shadow.metrics(db, START, END, time.time())
         metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())

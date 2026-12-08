@@ -392,6 +392,24 @@ def operational(directory, mode):
                     ("cohort", "snapshot", "date_evaluated", "per_score_band", "selected", "endpoint")}
             except (OSError, ValueError, KeyError, TypeError):
                 pass
+        slot_holdout = directory / "public-slot-priority-holdout.json"
+        if slot_holdout.is_file():
+            try:
+                data = json.loads(slot_holdout.read_text())
+                feedback["external_slot_priority_holdout"] = {k: data[k] for k in (
+                    "release", "offset", "reader_fit", "frozen_at", "groups", "endpoint", "limits",
+                )}
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
+        slot_study = directory / "public-slot-priority.json"
+        if slot_study.is_file():
+            try:
+                data = json.loads(slot_study.read_text())
+                feedback["team_slot_priority_replay"] = {k: data[k] for k in (
+                    "checked_at", "model", "training_attempted", "training_confirmed", "public", "limits",
+                )}
+            except (OSError, ValueError, TypeError, KeyError):
+                pass
         type_study = directory / "public-post-priority-types.json"
         if type_study.is_file():
             try:
@@ -942,6 +960,16 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             ]
     else:
         quality = receipts.get("crh_at_72h", {})
+        slot_shadow = receipts.get("public_slot_shadow", {})
+        if slot_shadow.get("model") == model:
+            for period, data in slot_shadow["periods"].items():
+                for arm, cell in data["selections"].items():
+                    lines.append(
+                        f"Prospective slot-priority shadow ({period}, {arm}) selected {cell.get('slots', 0)} "
+                        f"slots with {cell.get('attempted', 0)} researched, {cell.get('drafted', 0)} drafted "
+                        f"and {cell.get('confirmed', 0)} confirmed. Mature CRH: {cell.get('mature_crh', 0)} "
+                        f"across {cell.get('mature_slots', 0)} slots, with {cell.get('mature_unknown', 0)} unknown."
+                    )
         for cohort in receipts.get("public_post_priority", []):
             if cohort["model"] != model:
                 continue
