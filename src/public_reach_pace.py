@@ -19,7 +19,7 @@ from research_plan import save_plan
 HOUR = 3600
 
 
-def pair_posts(rows):
+def pair_posts(rows, *, threshold=False):
     """Match without replacement on both creation and first-observation time."""
     remaining = sorted(rows, key=lambda r: (r["created"], r["seen_at"], r["post"]))
     pairs = []
@@ -30,6 +30,13 @@ def pair_posts(rows):
             dc = other["created"] - first["created"]
             if dc > HOUR:
                 break
+            if threshold:
+                age_gap = (other["seen_at"] - first["seen_at"]) - dc
+                same_band = (first["impressions"] >= HIGH) == (
+                    other["impressions"] >= HIGH
+                )
+                if same_band or abs(age_gap) > HOUR / 2:
+                    continue
             ds = abs(other["seen_at"] - first["seen_at"])
             if ds <= HOUR:
                 key = (max(dc, ds), dc + ds, idx)
@@ -39,13 +46,18 @@ def pair_posts(rows):
             continue
         other = remaining.pop(nearest[-1])
         choices = sorted([first, other], key=lambda r: (r["seen_at"], r["post"]))
+        ids = [r["post"] for r in choices]
+        if threshold:
+            low, high = sorted(choices, key=lambda r: r["impressions"])
+            pairs.append({"posts": ids, "below": low["post"], "high": high["post"]})
+            continue
         volume = max(choices, key=lambda r: r["impressions"])
         pace = max(
             choices, key=lambda r: r["impressions"] / (r["seen_at"] - r["created"])
         )
         pairs.append(
             {
-                "posts": [r["post"] for r in choices],
+                "posts": ids,
                 "volume": volume["post"],
                 "pace": pace["post"],
             }
@@ -53,21 +65,25 @@ def pair_posts(rows):
     return pairs
 
 
-def freeze(db, now):
+def freeze(db, now, *, threshold=False):
     rows = [
         dict(r)
         for r in db.execute(
             """SELECT post,created,seen_at,impressions FROM public_feed_impressions
-           WHERE seen_at>created AND seen_at-created<? AND impressions>=0 AND impressions<?
+           WHERE seen_at>created AND seen_at-created<? AND impressions>=0 AND (? OR impressions<?)
            AND created<=? AND created>? ORDER BY created,seen_at,post""",
-            (FRESH, HIGH, now - 8 * HOUR, now - 40 * HOUR),
+            (FRESH, threshold, HIGH, now - 8 * HOUR, now - 40 * HOUR),
         )
     ]
     half = len(rows) // 2
     return {
         "frozen": now,
+        "comparison": "threshold" if threshold else "pace",
         "rows": rows,
-        "pairs": {"earlier": pair_posts(rows[:half]), "later": pair_posts(rows[half:])},
+        "pairs": {
+            "earlier": pair_posts(rows[:half], threshold=threshold),
+            "later": pair_posts(rows[half:], threshold=threshold),
+        },
         "sizes": {"earlier": half, "later": len(rows) - half},
     }
 
@@ -102,6 +118,8 @@ def current_counts(ids):
 
 
 def assess(plan, values):
+    threshold = plan.get("comparison", "pace") == "threshold"
+    baseline, alternative = ("below", "high") if threshold else ("volume", "pace")
     rows = {r["post"]: r for r in plan["rows"]}
     deltas = {}
     excluded = Counter()
@@ -121,7 +139,7 @@ def assess(plan, values):
         changes = []
         lower = upper = 0
         for pair in pairs:
-            a, b = pair["volume"], pair["pace"]
+            a, b = pair[baseline], pair[alternative]
             p, q = pair["posts"]
             aligned = True
             if p in deltas and q in deltas:
@@ -144,13 +162,16 @@ def assess(plan, values):
                 c["incomplete_pairs"] += 1
                 continue
             c["complete_pairs"] += 1
-            c["volume_picks_gaining_100k"] += va >= HIGH
-            c["pace_picks_gaining_100k"] += vb >= HIGH
+            c[f"{baseline}_picks_gaining_100k"] += va >= HIGH
+            c[f"{alternative}_picks_gaining_100k"] += vb >= HIGH
             if a != b:
                 changes.append(vb - va)
-                c["pace_wins_on_gain"] += vb > va
-                c["volume_wins_on_gain"] += va > vb
+                c[f"{alternative}_wins_on_gain"] += vb > va
+                c[f"{baseline}_wins_on_gain"] += va > vb
                 c["ties_on_gain"] += va == vb
+                if threshold:
+                    c["only_high_gained_100k"] += vb >= HIGH > va
+                    c["only_below_gained_100k"] += va >= HIGH > vb
         groups[name] = {
             "eligible": plan["sizes"][name],
             "pairs": len(pairs),
@@ -158,10 +179,10 @@ def assess(plan, values):
             "complete_pairs": 0,
             "incomplete_pairs": 0,
             "switches": 0,
-            "volume_picks_gaining_100k": 0,
-            "pace_picks_gaining_100k": 0,
-            "pace_wins_on_gain": 0,
-            "volume_wins_on_gain": 0,
+            f"{baseline}_picks_gaining_100k": 0,
+            f"{alternative}_picks_gaining_100k": 0,
+            f"{alternative}_wins_on_gain": 0,
+            f"{baseline}_wins_on_gain": 0,
             "ties_on_gain": 0,
             **c,
             "known_switches": len(changes),
@@ -177,7 +198,14 @@ def assess(plan, values):
         "exclusions": dict(excluded),
         "groups": groups,
         "endpoint": "At least 100,000 additional original-post impressions between feed arrival and a lookup at post age 8–40 hours. Each disjoint pair has first-observation times and creation times within one hour.",
-        "limits": "Pairing is retrospective. The initial rate averages exposure since post creation. It cannot measure recent acceleration, predict exactly when 100,000 impressions accrued, or grade a Note.",
+        "limits": (
+            "Initial post ages differ by at most 30 minutes. One post in each pair already had "
+            "100,000 impressions. Matching covers a subset of the feed and leaves content and "
+            "author differences uncontrolled. Additional impressions are on the original post. "
+            "Note visibility, reader participation and CRH require separate observations."
+            if threshold
+            else "Pairing is retrospective. The initial rate averages exposure since post creation. It cannot measure recent acceleration, predict exactly when 100,000 impressions accrued, or grade a Note."
+        ),
     }
 
 
@@ -315,6 +343,11 @@ def main():
     f = sub.add_parser("freeze")
     f.add_argument("--db", type=Path, default=Path(".run/competition.sqlite3"))
     f.add_argument("--plan", required=True, type=Path)
+    f.add_argument(
+        "--compare-early-reach",
+        action="store_true",
+        help="Pair a post above or at 100,000 initial impressions with one below at a similar age",
+    )
     c = sub.add_parser("measure")
     for name in ("plan", "observations", "output"):
         c.add_argument("--" + name, required=True, type=Path)
@@ -324,7 +357,7 @@ def main():
             sqlite3.connect(a.db.resolve().as_uri() + "?mode=ro", uri=True)
         ) as db:
             db.row_factory = sqlite3.Row
-            save_plan(a.plan, freeze(db, time.time()))
+            save_plan(a.plan, freeze(db, time.time(), threshold=a.compare_early_reach))
         return
     raw = a.plan.read_bytes()
     plan = json.loads(raw)

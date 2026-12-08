@@ -9,6 +9,47 @@ import public_reach_pace as pace
 
 
 class ReachPaceTest(TestCase):
+    def test_early_reach_matches_across_threshold_and_compares_additional_impressions(
+        self,
+    ):
+        def row(pid, created, age, count):
+            return {
+                "post": pid,
+                "created": created,
+                "seen_at": created + age,
+                "impressions": count,
+            }
+
+        rows = [
+            row("hot", 0, 3600, 100000),
+            row("same_band", 10, 3600, 150000),
+            row("older_at_arrival", 20, 5500, 20000),
+            row("nearby", 30, 3900, 99000),
+        ]
+        pairs = pace.pair_posts(rows, threshold=True)
+        self.assertEqual(
+            pairs, [{"posts": ["hot", "nearby"], "high": "hot", "below": "nearby"}]
+        )
+        plan = {
+            "comparison": "threshold",
+            "rows": rows,
+            "pairs": {"early": pairs},
+            "sizes": {"early": len(rows)},
+            "frozen": 36000,
+        }
+        counts = {
+            "hot": {"at": 36000, "count": 199999},
+            "nearby": {"at": 36000, "count": 199000},
+        }
+        known = pace.assess(plan, counts)["groups"]["early"]
+        self.assertEqual(
+            (known["high_picks_gaining_100k"], known["only_below_gained_100k"]), (0, 1)
+        )
+        del counts["hot"]
+        missing = pace.assess(plan, counts)["groups"]["early"]
+        self.assertEqual(missing["complete_pairs"], 0)
+        self.assertEqual(missing["bounds_on_extra_100k_hits_across_all_pairs"], [-1, 0])
+
     def test_choices_are_frozen_and_missing_counts_have_bounds(self):
         rows = [
             {"post": "a", "created": 0, "seen_at": 600, "impressions": 2000},

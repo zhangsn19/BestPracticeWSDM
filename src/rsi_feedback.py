@@ -430,6 +430,7 @@ def operational(directory, mode):
             ("public-record-resolution-followup", ("cohort", "snapshot", "groups", "limits")),
             ("public-priority-replication", ("source_release", "status_release", "model", "fit", "fresh_sampled", "fresh_matched_at_seven_days", "limits")),
             ("public-reach-pace", ("frozen_utc", "eligible_posts", "known_followup", "exclusions", "groups", "endpoint", "limits")),
+            ("public-early-reach-pairs", ("frozen_utc", "eligible_posts", "known_followup", "exclusions", "groups", "endpoint", "limits")),
             ("public-priority-participation", ("release", "ratings_shard", "reader_fit", "validation", "limits")),
             ("public-priority-participation-holdout", ("release", "ratings_shard", "reader_fit", "validation", "limits")),
             ("claim-resolution-rewrite", ("selected", "young_at_selection", "pairs", "hint")),
@@ -455,6 +456,20 @@ def operational(directory, mode):
                         feedback[f"missed_source_{split}"] = {k: data[k] for k in fields}
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
+        for split in ("discovery", "holdout"):
+            for study, endpoint in (("citation", "historical"), ("literal", "literal")):
+                path = directory / f"missed-{study}-{split}.json"
+                if path.is_file():
+                    try:
+                        data = json.loads(path.read_text())
+                        if data["split"] == split and data.get("endpoint", "historical") == endpoint:
+                            fields = ("snapshot", "sample_mode", "model", "selected", "source_states",
+                                      "intact", "substituted", "limits")
+                            if endpoint == "historical":
+                                fields += ("intact_three_way",)
+                            feedback[f"missed_{study}_{split}"] = {k: data[k] for k in fields}
+                    except (OSError, KeyError, TypeError, ValueError):
+                        pass
         for name in ("public-priority-followup", "public-quote-priority-followup"):
             path = directory / (name + ".json")
             if path.is_file():
