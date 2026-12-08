@@ -248,6 +248,10 @@ if __name__ == "__main__":
                         report["original_post_reach_after_publication"] = after_publication(
                             db, START, END, datetime.now(UTC).timestamp()
                         )
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='public_precheck_pilot'").fetchone():
+                        import public_precheck_pilot
+
+                        report["public_near_zero_pilot"] = public_precheck_pilot.metrics(db, datetime.now(UTC).timestamp(), START)
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='public_early_reach'").fetchone():
                         from public_fresh_reach import intake_metrics
 

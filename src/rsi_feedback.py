@@ -439,6 +439,7 @@ def operational(directory, mode):
             ("public-record-omissions-complete", ("snapshot", "model", "silence_vs_explicit_record", "method", "limits")),
             ("public-recent-sources", ("snapshot", "periods", "peer_72h", "method", "limits")),
             ("public-recent-source-retrieval", ("snapshot", "model", "population", "groups", "limits")),
+            ("public-near-zero-evidence", ("snapshot", "archived_peer_scores", "meaning_comparison", "verified_test_band", "withheld_public_replay", "limits")),
             ("public-broadcast-sources", ("checked_utc", "source_locator", "independent_clips", "draft_experiment", "limits")),
             ("public-reply-leads", ("frozen_utc", "model", "intake", "inputs", "highest_stage", "no_draft_initial", "windows", "paired_research", "limits")),
             ("public-reply-leads-additional", ("snapshot", "groups", "limits")),
@@ -1127,6 +1128,15 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                     f"missing and {row.get('pending_72h', 0)} pending. At seven days there were "
                     f"{row.get('CRH_168h', 0)} CRH across {row.get('mature_assigned_168h', 0)} mature assignments."
                 )
+        for arm, counts in receipts.get("public_near_zero_pilot", {}).get("arms", {}).items():
+            lines.append(
+                f"Pre-scoring near-zero trial ({arm}). {counts['assigned']} posts assigned, "
+                f"{counts.get('confirmed_any_policy', 0)} confirmed by any policy, "
+                f"{counts.get('confirmed_exact_pilot_text', 0)} exact pilot submissions. "
+                f"At 72 hours, {counts.get('at_72h/CRH', 0)} CRH and {counts.get('at_72h/CRNH', 0)} CRNH "
+                f"over {counts.get('mature_assigned', 0)} mature assignments, "
+                f"{counts.get('pending_full_followup', 0)} pending and {counts.get('at_72h/missing', 0)} missing."
+            )
         fresh_reach = receipts.get("public_fresh_reach", {})
         for period, cells in fresh_reach.get("observed_high_before_4h", {}).items():
             for signal, c in cells.items():

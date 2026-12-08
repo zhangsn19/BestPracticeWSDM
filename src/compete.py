@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,6 +28,7 @@ import public_fresh_reach
 import public_image_query
 import public_media
 import public_post_priority
+import public_precheck_pilot
 import public_priority_ties
 import public_reach_pace
 import public_record_shadow
@@ -79,6 +81,7 @@ def initialize(db):
     public_evidence_retry.initialize(db)
     public_media.initialize(db)
     public_post_priority.initialize(db)
+    public_precheck_pilot.initialize(db)
     public_fresh_reach.initialize(db)
     public_reach_pace.initialize(db)
     public_type_shadow.initialize(db)
@@ -342,6 +345,7 @@ def sync(db, log, mode):
         metrics["public_fresh_reach"] = public_fresh_reach.metrics(db, START, END, time.time())
         metrics["public_type_shadow"] = public_type_shadow.metrics(db, START, END, time.time())
         metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
+        metrics["public_near_zero_pilot"] = public_precheck_pilot.metrics(db, time.time(), START)
         metrics["public_source_reviews"] = public_source_review.metrics(db, START, END, time.time())
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
@@ -491,6 +495,7 @@ def assess(
     trace_stage=None,
     revision_source_scope=None,
     record_shadow_db=None,
+    score_audit_db=None,
 ):
     strategy = rsi.ResearchStrategy.decode(hint)
     if image_inputs is None:
@@ -555,6 +560,11 @@ def assess(
             score, outcome = None, "error"
         else:
             outcome = "positive" if score > 0 else "nonpositive"
+    if score_audit_db is not None and mode == "public" and outcome in ("positive", "nonpositive"):
+        try:
+            public_precheck_pilot.capture(score_audit_db, post.post.post_id, text, score, time.time())
+        except (OSError, sqlite3.Error) as exc:
+            record(log, event="public_precheck_capture_error", error=type(exc).__name__)
     verification = {}
     all_citations_opened = False
     if result.note or outcome == "DRAFT FAILED EVIDENCE CHECK":
@@ -719,7 +729,7 @@ def assigned_process(post, log, trial, mode, arm, corpus, *, assess_draft=None):
 
 def remember(
     db, mode, post, trial, result, work_key=None, assignment=None, learn=False,
-    *, shadow_pending=False, quality_image_retry=False, scope_parent_digest=None, source_review_audit=None,
+    *, shadow_pending=False, quality_image_retry=False, scope_parent_digest=None, source_review_audit=None, precheck_pilot=False,
 ):
     initial, alternate, arm, decision = result
     post_id = post.post.post_id
@@ -761,6 +771,10 @@ def remember(
             public_window = START if now >= START else 0
             if work_key == "public/" + trial.model and decision.outcome in ("skipped", "positive"):
                 public_post_priority.remember_first_outcome(db, trial.model, post_id, initial.outcome)
+            if (precheck_pilot and not assignment and work_key == "public/" + trial.model
+                    and decision.outcome == "skipped"):
+                public_precheck_pilot.enroll(db, trial.model, post.post, initial, decision.scored_revision,
+                                            trial.generation, now, START)
             drafted = any(
                 d and (d.generated or d.note is not None)
                 for d in (initial, alternate, decision)
@@ -882,6 +896,10 @@ def flush(db, log, mode):
     if now >= END or now < setting(db, "submit_after_" + mode, 0):
         return
     if mode == "public":
+        if now >= START or public_precheck_pilot.stopped(db):
+            with db:
+                db.execute("UPDATE submissions SET stage='expired',body=NULL WHERE mode='public' AND arm=? AND stage='ready'",
+                           (public_precheck_pilot.ARM,))
         # Count uncertain POST attempts too, until reconciled against the account.
         used = db.execute(
             """SELECT count(*) FROM submissions WHERE mode='public'
@@ -892,8 +910,8 @@ def flush(db, log, mode):
             return
     row = db.execute(
         """SELECT * FROM submissions WHERE mode=? AND stage='ready' AND retry_at<=?
-                        ORDER BY created DESC LIMIT 1""",
-        (mode, now),
+                        ORDER BY CASE WHEN arm=? THEN 1 ELSE 0 END,created DESC LIMIT 1""",
+        (mode, now, public_precheck_pilot.ARM),
     ).fetchone()
     if not row:
         return
@@ -1039,6 +1057,8 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
             if (public_post_priority.has_research_pair(candidates)
                     and not public_post_priority.has_research_pair([c for c in candidates if c.post in listed])):
                 missing.update(c.post for c in candidates if public_post_priority.usable(c))
+    if getattr(args, "public_near_zero_pilot", False) and not args.public_corpus and now < START:
+        missing.update(r[0] for r in public_precheck_pilot.pending(db, args.model, now, START))
     if getattr(args, "public_fresh_reach", False) and not args.public_corpus and now < END:
         missing.update(r[0] for r in public_fresh_reach.pending_searches(db, args.model, now))
         missing.update(r[0] for r in public_fresh_reach.candidates(db, args.model, now))
@@ -1538,7 +1558,13 @@ def run_priority_search(db, args, posts, assess_draft, *, audit=None):
 def batch(db, args):
     mode, posts, cursor = fetch(db, args)
     shadow_enabled = mode == "public" and getattr(args, "public_record_shadow", False) and not args.public_corpus
-    assess_draft = partial(assess, record_shadow_db=args.db) if shadow_enabled else assess
+    pilot_enabled = mode == "public" and getattr(args, "public_near_zero_pilot", False) and not args.public_corpus
+    options = {}
+    if shadow_enabled:
+        options["record_shadow_db"] = args.db
+    if pilot_enabled:
+        options["score_audit_db"] = args.db
+    assess_draft = partial(assess, **options) if options else assess
     feed_at = time.time()
     if mode == "test" and (pilot := getattr(args, "revision_pilot", None)):
         revision_pilot.freeze_inputs(db, pilot, args.model)
@@ -1833,6 +1859,7 @@ def batch(db, args):
                     assigned_jobs.get(job),
                     learn,
                     shadow_pending=needs_shadow,
+                    precheck_pilot=pilot_enabled,
                     quality_image_retry=getattr(args, "public_quality_image_retry", False),
                 )
                 record(
@@ -1942,6 +1969,11 @@ def batch(db, args):
                 spare -= run_priority_search(db, args, posts, assess_draft, audit=reader_allocation)
         if spare > 0 and getattr(args, "public_source_review", False):
             spare -= run_source_review(db, args, posts, assess_draft)
+        if pilot_enabled and spare > 0 and time.time() < START:
+            reviewed = public_precheck_pilot.step(db, args.model, posts, args.log, getattr(args, "public_scope_publisher", ()) or (), START)
+            if reviewed:
+                spare -= reviewed
+                flush(db, args.log, "public")
         if shadow_enabled and spare > 0 and available == len(candidates):
             job = args.record_shadow_job
             if job is not None and job.done():
@@ -1994,6 +2026,9 @@ def run(args):
             raise SystemExit("Another competition writer already owns this database")
         db = rsi.connect(args.db)
         initialize(db)
+        if getattr(args, "public_near_zero_pilot", False) and args.publish_when_admitted and not args.public_corpus:
+            with db:
+                db.execute("INSERT OR IGNORE INTO state VALUES(?,?)", (public_precheck_pilot.ARM, str(time.time())))
         if (args.public_type_fit and getattr(args, "public_reader_priority", False)) or getattr(args, "public_fresh_reach", False):
             public_post_priority.restore_first_outcomes(db, args.model, time.time(), args.log)
         if getattr(args, "public_source_review", False) and args.publish_when_admitted and not args.public_corpus:
@@ -2081,6 +2116,7 @@ def run(args):
             public_reader_priority=bool(args.public_type_fit and getattr(args, "public_reader_priority", False)),
             public_source_review=getattr(args, "public_source_review", False),
             public_fresh_reach=getattr(args, "public_fresh_reach", False),
+            public_near_zero_pilot=getattr(args, "public_near_zero_pilot", False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             public_record_shadow=getattr(args,"public_record_shadow",False),
             image_query_recheck_candidates=len(args.image_query_cases),
@@ -2171,6 +2207,8 @@ if __name__ == "__main__":
     parser.add_argument("--public-type-study", type=Path, help="Record frozen claim-type forecasts on new public posts in shadow.")
     parser.add_argument("--public-source-review", action="store_true",
                         help="Use spare capacity to compare original-only and expanded citations on timely rejected drafts.")
+    parser.add_argument("--public-near-zero-pilot", action="store_true",
+                        help="Before scoring, compare up to three citation-reverified near-zero drafts with usual service. Retain formal precheck text privately for exact comparisons.")
     parser.add_argument("--public-fresh-reach", action="store_true",
                         help="Prioritize equal-evidence fresh high-reach posts and test an additional search on unresolved cases.")
     parser.add_argument("--public-reader-priority", action="store_true",
