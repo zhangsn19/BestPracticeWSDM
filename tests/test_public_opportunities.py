@@ -61,3 +61,69 @@ class PublicOpportunitiesTests(TestCase):
         self.assertEqual(mature["with_all_matched_note_status_rows"], 0)
         self.assertEqual(report["all_attempts"]["with_public_note"], 1)
         self.assertEqual(report["mature_by_highest_logged_stage"]["verified"], mature)
+
+    def test_first_abstention_keeps_incomplete_followup_and_later_drafts_separate(self):
+        from public_opportunities import attempt_history
+
+        snapshot = date(2026, 12, 8)
+        cutoff = int(datetime(2026, 12, 8, tzinfo=UTC).timestamp()) * 1000
+        old, later_draft, young, db_draft = [
+            str((cutoff - age * HOUR - 1288834974657) << 22)
+            for age in (140, 139, 24, 138)
+        ]
+        events = [
+            {
+                "event": "draft_attempt",
+                "mode": "public",
+                "stage": "initial",
+                "post_id": pid,
+                "outcome": label,
+            }
+            for pid, label in (
+                (old, "NO NOTE NEEDED"),
+                (old, "NOT ENOUGH EVIDENCE"),
+                (young, "NO NOTE NEEDED"),
+                (db_draft, "NOT ENOUGH EVIDENCE"),
+                (later_draft, "NO NOTE NEEDED"),
+            )
+        ]
+        events.append(dict(events[-1], stage="retry", draft_hash="d"))
+        stages, first = attempt_history(events, "public")
+        at = cutoff - 139 * HOUR
+        notes = [
+            {
+                "tweetId": old,
+                "noteId": "1",
+                "createdAtMillis": str(at),
+                "classification": "MISINFORMED_OR_POTENTIALLY_MISLEADING",
+            }
+        ]
+        status = [
+            {
+                "noteId": "1",
+                "currentStatus": "NMR",
+                "firstNonNMRStatus": "CRH",
+                "timestampMillisOfFirstNonNMRStatus": str(at + 72 * HOUR),
+            }
+        ]
+        report = coverage(
+            stages,
+            set(),
+            notes,
+            status,
+            snapshot,
+            first_outcomes=first,
+            early_high={old, young, db_draft},
+            drafted={db_draft},
+        )
+        for group in report["undrafted_by_first_logged_initial_outcome"].values():
+            self.assertEqual(set(group), {"NO NOTE NEEDED"})
+            b = group["NO NOTE NEEDED"]
+            self.assertEqual(
+                (
+                    b["all"]["attempted_posts"],
+                    b["followup_incomplete"],
+                    b["mature"]["with_timely_helpful_example"],
+                ),
+                (2, 1, 1),
+            )

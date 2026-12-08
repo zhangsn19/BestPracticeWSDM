@@ -283,6 +283,8 @@ def operational(directory, mode):
                         "mature_attempts", "mature_by_highest_logged_stage",
                     )
                 }
+                if "undrafted_by_first_logged_initial_outcome" in observed:
+                    feedback["public_helpful_opportunities"]["undrafted_by_first_logged_initial_outcome"] = observed["undrafted_by_first_logged_initial_outcome"]
         except (ValueError, KeyError, TypeError):
             pass
     wording = directory / "public-length-pairs.json"
@@ -433,6 +435,7 @@ def operational(directory, mode):
             ("public-early-reach-pairs", ("frozen_utc", "eligible_posts", "known_followup", "exclusions", "groups", "endpoint", "limits")),
             ("fresh-revision-pairs", ("model", "selection", "groups", "ages_at_replay", "endpoint", "limits")),
             ("fresh-revision-source-scope", ("model", "selection", "groups", "ages_at_replay", "endpoint", "limits")),
+            ("fresh-abstention-inputs", ("model", "coverage", "outcomes_at_intake", "ages_at_replay", "repeat_by_intake", "comparisons", "limits")),
             ("fresh-revision-timely", ("model", "selection", "groups", "ages_at_replay", "endpoint", "limits")),
             ("public-priority-participation", ("release", "ratings_shard", "reader_fit", "validation", "limits")),
             ("public-priority-participation-holdout", ("release", "ratings_shard", "reader_fit", "validation", "limits")),
