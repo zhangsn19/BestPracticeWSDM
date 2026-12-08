@@ -370,6 +370,28 @@ def operational(directory, mode):
         except (ValueError, TypeError, KeyError):
             pass
     if mode == "public":
+        precheck_evidence = []
+        for name in ("eligible-precheck-study.json", "eligible-precheck-test.json"):
+            path = directory / name
+            if path.is_file():
+                try:
+                    study = json.loads(path.read_text())
+                    precheck_evidence.append({k: study[k] for k in (
+                        "snapshot", "checked_at", "feed", "unique_feed_posts", "mature_posts",
+                        "by_reader_outcome", "same_post_within_hour", "stopped_on", "limits",
+                    )})
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+        if precheck_evidence:
+            feedback["eligible_archive_prechecks"] = precheck_evidence
+        followup = directory / "eligible-precheck-followup.json"
+        if followup.is_file():
+            try:
+                results = json.loads(followup.read_text())
+                feedback["eligible_archive_precheck_followup"] = {k: results[k] for k in
+                    ("cohort", "snapshot", "date_evaluated", "per_score_band", "selected", "endpoint")}
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         type_study = directory / "public-post-priority-types.json"
         if type_study.is_file():
             try:

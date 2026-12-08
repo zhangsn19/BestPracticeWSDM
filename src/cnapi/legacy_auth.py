@@ -13,6 +13,13 @@ import requests
 ENV_KEYS = ("X_API_KEY", "X_API_KEY_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_TOKEN_SECRET")
 
 
+INELIGIBLE_DETAIL = "The post is ineligible to write a note via API call."
+
+
+class IneligibleEvaluationError(RuntimeError):
+    """X declined the evaluation because this particular post is ineligible."""
+
+
 def enabled() -> bool:
     return os.getenv("X_AUTH_MODE") == "oauth1"
 
@@ -66,6 +73,13 @@ def request(args: list[str]) -> dict:
         method, url, data=body, timeout=30, allow_redirects=False,
         headers={"Authorization": _header(method, url, credentials), "Content-Type": "application/json"},
     )
+    if response.status_code == 403 and path == "/2/notes/evaluate":
+        try:
+            problem = response.json()
+        except ValueError:
+            problem = None
+        if isinstance(problem, dict) and problem.get("detail") == INELIGIBLE_DETAIL:
+            raise IneligibleEvaluationError("X Community Notes API returned HTTP 403 on an ineligible post")
     if not 200 <= response.status_code < 300:
         raise RuntimeError(f"X Community Notes API returned HTTP {response.status_code}")
     return response.json()
