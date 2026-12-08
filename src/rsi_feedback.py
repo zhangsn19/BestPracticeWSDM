@@ -436,6 +436,8 @@ def operational(directory, mode):
             ("fresh-revision-pairs", ("model", "selection", "groups", "ages_at_replay", "endpoint", "limits")),
             ("fresh-revision-source-scope", ("model", "selection", "groups", "ages_at_replay", "endpoint", "limits")),
             ("public-event-updates", ("release", "model", "decision_evidence", "limits")),
+            ("public-record-omissions-complete", ("snapshot", "model", "silence_vs_explicit_record", "method", "limits")),
+            ("omission-clause-prechecks", ("selected", "by_stage", "recovered_candidate", "limits")),
             ("public-game-results", ("snapshot", "model", "decision_evidence", "limits")),
             ("public-game-fixture-holdout", ("snapshot", "model", "decision_evidence", "limits")),
             ("eligible-event-updates", ("model", "groups", "limits")),
