@@ -1,3 +1,4 @@
+import json
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -52,6 +53,79 @@ class SourceReviewTests(TestCase):
                 (pid, parent, digest),
             )
         return post
+
+    def lookup(self, elapsed, head=(), db=None):
+        self.args.public_corpus = False
+        self.args.public_source_review = True
+        with patch("compete.time.time", return_value=self.now + elapsed):
+            return compete.recover_deferred_public_posts(
+                db or self.db, self.args, list(head), "second", 100
+            )
+
+    @patch("compete.get_public_page", return_value=([], None))
+    def test_off_head_misses_space_optional_checks_until_last_five_minutes(self, feed):
+        post = self.insert("old", age=review.LIMIT - 1200)
+        for elapsed in (0, 60, 180, 420, 720, 900, 960):
+            self.lookup(elapsed)
+            count = feed.call_count
+            with rsi.connect(self.folder / "writer.db") as reopened:
+                self.lookup(elapsed + 59, db=reopened)
+                self.assertEqual(feed.call_count, count)
+            if elapsed in (60, 180, 420, 720):
+                self.lookup(elapsed + 61)
+                self.assertEqual(feed.call_count, count)
+        self.assertEqual(feed.call_count, 7)
+        self.assertEqual(self.lookup(961, [post]), [post])
+        self.assertEqual(compete.setting(self.db, "public_source_review_page_misses"), {})
+        self.lookup(1030)
+        self.lookup(1200)
+        self.assertEqual(feed.call_count, 8)
+        self.assertEqual(compete.setting(self.db, "public_source_review_page_misses"), {})
+
+    @patch("compete.get_public_page", return_value=([], None))
+    def test_fresh_work_recovers_a_waiting_review_on_the_same_page(self, feed):
+        old = self.insert("old")
+        self.lookup(0)
+        self.lookup(60)
+        self.lookup(120)
+        self.assertEqual(feed.call_count, 2)
+        fresh = old.model_copy(deep=True)
+        fresh.post.post_id = "fresh"
+        self.db.execute(
+            "INSERT INTO public_feed_impressions VALUES('fresh',?,?,NULL)",
+            (self.now + 122, self.now + 100),
+        )
+        feed.return_value = ([old, fresh], "third")
+        self.assertEqual(self.lookup(122), [old, fresh])
+        self.assertEqual(feed.call_count, 3)
+        self.assertEqual(compete.setting(self.db, "public_source_review_page_misses"), {})
+        events = [json.loads(line) for line in self.args.log.read_text().splitlines()]
+        self.assertEqual(events[-2]["event"], "public_deferred_lookup_deferred")
+        self.assertEqual((events[-1]["waiting_reviews"], events[-1]["recovered_reviews"],
+                          events[-1]["found_still_listed"]), (1, 1, 2))
+
+    @patch("compete.get_public_page", return_value=([], None))
+    def test_new_and_reserved_reviews_are_due_and_api_errors_do_not_count_as_misses(self, feed):
+        self.insert("old")
+        self.lookup(0)
+        self.lookup(60)
+        self.insert("new")
+        feed.side_effect = RuntimeError("X returned HTTP 429")
+        self.lookup(120)
+        state = compete.setting(self.db, "public_source_review_page_misses")
+        self.assertEqual(set(state), {"old"})
+        self.assertEqual(state["old"]["probe_at"], self.now + 180)
+        self.lookup(1019)
+        self.assertEqual(feed.call_count, 3)
+        feed.side_effect = None
+        self.lookup(1020)
+        self.assertEqual(feed.call_count, 4)
+        parents = review.candidates(self.db, "model", self.now + 1020)
+        review.assign(self.db, "model", parents["old"], self.now + 1020, compete.START)
+        self.lookup(1080)
+        self.assertNotIn("old", compete.setting(self.db, "public_source_review_page_misses"))
+        self.lookup(1140)
+        self.assertEqual(feed.call_count, 6)
 
     def test_reservation_survives_restart_and_excludes_other_pending_work(self):
         for i in range(9):

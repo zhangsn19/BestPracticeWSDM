@@ -1001,7 +1001,14 @@ def capture_public_head(db, posts, observed_at, *, priority_model=None, type_fit
 
 def recover_deferred_public_posts(db, args, head, cursor, page_size):
     now = time.time()
+    listed = {p.post.post_id for p in head}
+    miss_key = "public_source_review_page_misses"
+    previous = setting(db, miss_key, {})
+    misses = {pid: entry for pid, entry in previous.items()
+              if pid not in listed and entry["expires"] > now}
     if not cursor or now < setting(db, "next_public_backlog_scan", 0):
+        if misses != previous:
+            save(db, miss_key, misses)
         return head
     missing = {post for (post,) in db.execute(
         """SELECT i.post FROM public_feed_impressions i WHERE i.created>?
@@ -1026,21 +1033,32 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
         fit = getattr(args, "public_type_fit", None)
         if fit and getattr(args, "public_reader_priority", False):
             candidates = list(public_post_priority.research_candidates(db, args.model, fit[0], now))
-            listed = {post.post.post_id for post in head}
             if (public_post_priority.has_research_pair(candidates)
                     and not public_post_priority.has_research_pair([c for c in candidates if c.post in listed])):
                 missing.update(c.post for c in candidates if public_post_priority.usable(c))
     if getattr(args, "public_fresh_reach", False) and not args.public_corpus and now < END:
         missing.update(r[0] for r in public_fresh_reach.pending_searches(db, args.model, now))
         missing.update(r[0] for r in public_fresh_reach.candidates(db, args.model, now))
-    if getattr(args, "public_source_review", False) and not args.public_corpus and now < END:
-        missing.update(public_source_review.candidates(db, args.model, now))
     missing.update(replay_recheck.pending_public_revisions(
         db, args.model, getattr(args, "public_revision_inputs", {}), now))
     if trait := getattr(args, "public_revision_criterion", None):
         missing.update(public_revision_trial.pending(db, args.model, trait, now))
-    missing.difference_update(p.post.post_id for p in head)
-    if not missing:
+    missing.difference_update(listed)
+    reviews = {}
+    if getattr(args, "public_source_review", False) and not args.public_corpus and now < END:
+        reviews = public_source_review.candidates(db, args.model, now)
+    optional = {pid: p for pid, p in reviews.items()
+                if p.arm is None and pid not in missing and pid not in listed}
+    misses = {pid: entry for pid, entry in misses.items() if pid in optional}
+    waiting = {pid for pid, entry in misses.items() if entry["probe_at"] > now}
+    missing.update(reviews.keys() - listed)
+    due = missing - waiting
+    if not due:
+        if misses != previous:
+            save(db, miss_key, misses)
+        if waiting:
+            record(args.log, event="public_deferred_lookup_deferred", waiting_reviews=len(waiting),
+                   next_probe_seconds=round(min(misses[pid]["probe_at"] for pid in waiting) - now))
         return head
     recovered = []
     total = len(missing)
@@ -1048,7 +1066,7 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
     cooldown = 60
     status = None
     error = None
-    while cursor and cursor not in scanned and len(scanned) < 2 and missing:
+    while cursor and cursor not in scanned and len(scanned) < 2 and due:
         scanned.add(cursor)
         try:
             extra, cursor = get_public_page(page_size, cursor)
@@ -1061,9 +1079,21 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
             if post.post.post_id in missing:
                 recovered.append(post)
                 missing.remove(post.post.post_id)
+                due.discard(post.post.post_id)
+                misses.pop(post.post.post_id, None)
+    if error is None:
+        for pid in due & optional.keys():
+            delay = min(300, 2 * misses[pid]["delay"]) if pid in misses else 60
+            expires = optional[pid].created + public_source_review.LIMIT
+            probe_at = min(now + delay, max(now + 60, expires - 300))
+            misses[pid] = {"delay": delay, "probe_at": probe_at, "expires": expires}
+    if misses != previous:
+        save(db, miss_key, misses)
     save(db, "next_public_backlog_scan", now + cooldown)
     record(args.log, event="public_deferred_lookup", pending_off_head=total,
            page_requests=len(scanned), found_still_listed=len(recovered),
+           optional_reviews=len(optional), waiting_reviews=len(waiting),
+           recovered_reviews=sum(p.post.post_id in optional for p in recovered),
            http_status=status, error=error)
     return [*head, *recovered]
 

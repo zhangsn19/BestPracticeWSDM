@@ -47,6 +47,7 @@ class Parent(NamedTuple):
     generation: int
     seen: float
     arm: str | None
+    created: float
 
 
 def candidates(db, model, now):
@@ -61,7 +62,7 @@ def candidates(db, model, now):
                 WHERE e.mode='public' AND e.model=:model AND e.positive=0 AND e.score<=0
                 AND NOT EXISTS(SELECT 1 FROM public_source_reviews c WHERE c.post=e.post)
         )
-        SELECT p.post,p.draft,p.digest,p.score,p.generation,i.seen_at,p.arm FROM parents p
+        SELECT p.post,p.draft,p.digest,p.score,p.generation,i.seen_at,p.arm,i.created FROM parents p
         JOIN public_feed_impressions i USING(post)
         JOIN work w ON w.post=p.post AND w.mode='public/'||:model AND w.retry_at IS NULL
         LEFT JOIN public_early_reach h USING(post)
