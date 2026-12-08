@@ -24,7 +24,7 @@ def model_api_key() -> str | None:
     return os.getenv("NOTE_MODEL_API_KEY")
 
 
-def _make_request(payload: dict, *, page_actions: list[str] | None = None) -> str:
+def _make_request(payload: dict, *, page_actions: list[str] | None = None, timeout: float | None = None) -> str:
     """Request model output, retrying one interrupted transport before failing the research step."""
     responses_url = _base_url() + "/responses"
     headers = {
@@ -33,12 +33,12 @@ def _make_request(payload: dict, *, page_actions: list[str] | None = None) -> st
     }
     for attempt in range(2):
         try:
-            response = requests.post(responses_url, headers=headers, json=payload, timeout=90, allow_redirects=False)
+            response = requests.post(responses_url, headers=headers, json=payload, timeout=timeout or 90, allow_redirects=False)
             break
         except requests.exceptions.SSLError:
             raise
         except (requests.ConnectionError, requests.Timeout) as exc:
-            if attempt:
+            if attempt or timeout is not None:
                 raise
             logging.getLogger(__name__).warning("Retrying interrupted model request (%s)", type(exc).__name__)
             time.sleep(1)
@@ -93,6 +93,7 @@ def get_grok_search_json_response(
     images: tuple[tuple[str, str], ...] = (),
     page_actions: list[str] | None = None,
     model_override: str | None = None,
+    timeout: float | None = None,
 ) -> dict:
     """
     One call that lets Grok search the web and X, and answer with JSON
@@ -131,7 +132,8 @@ def get_grok_search_json_response(
     elif custom_gateway and payload["model"].startswith("gpt-"):
         payload["tools"] = [{"type": "web_search"}]
         payload["tool_choice"] = "required"
-    result = _make_request(payload, page_actions=page_actions).strip()
+    request_args = {"timeout": timeout} if timeout is not None else {}
+    result = _make_request(payload, page_actions=page_actions, **request_args).strip()
     try:
         return _parse_object(result, schema, custom_gateway)
     except json.JSONDecodeError:

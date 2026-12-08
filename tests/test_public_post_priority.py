@@ -1,0 +1,198 @@
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+import compete
+import public_post_priority as priority
+import rsi
+from data_models import Post, PostWithContext, ProposedMisleadingNote
+
+
+class PriorityTests(TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.db = rsi.connect(self.root / "test.db")
+        self.addCleanup(self.db.close)
+        compete.initialize(self.db)
+        self.now = compete.START - 400000
+        self.args = SimpleNamespace(model="test", log=self.root / "events")
+        self.db.execute(
+            "INSERT INTO experiments VALUES(1,'test',NULL,'','','screen','public')"
+        )
+
+    def arrive(self, pid, level=None):
+        post = PostWithContext(
+            post=Post(
+                post_id=pid,
+                author_id="n",
+                text="original " + pid,
+                media=[],
+                created_at=datetime.fromtimestamp(self.now - 20, UTC),
+            )
+        )
+        compete.capture_public_head(self.db, [post], self.now, priority_model="test")
+        if level is not None:
+            self.db.execute(
+                "UPDATE public_post_priority SET level=? WHERE post=?", (level, pid)
+            )
+            self.db.execute("INSERT INTO work VALUES('public/test',?,NULL)", (pid,))
+            self.db.execute(
+                """INSERT INTO public_evidence_retry(post,generation,initial,arm,enrolled,outcome)
+                VALUES(?,1,'NOT ENOUGH EVIDENCE','repeat',?,'nonpositive')""",
+                (pid, self.now),
+            )
+        return post
+
+    def test_freeze_before_research_with_error_and_restart(self):
+        post = self.arrive("p")
+        post.post.text = "edited text with later information"
+        compete.capture_public_head(
+            self.db, [post], self.now + 1, priority_model="test"
+        )
+        with patch.object(priority, "triage", side_effect=ValueError):
+            priority.assess_pending(self.db, "test", self.now, self.args.log)
+        with patch.object(priority, "triage", return_value=[2]) as judge:
+            priority.assess_pending(self.db, "test", self.now + 30, self.args.log)
+            judge.assert_not_called()
+            priority.assess_pending(self.db, "test", self.now + 301, self.args.log)
+            self.assertEqual(judge.call_args.args[0][0]["text"], "original p")
+        self.assertEqual(
+            tuple(
+                self.db.execute(
+                    "SELECT level,frozen_input FROM public_post_priority"
+                ).fetchone()
+            ),
+            (2, None),
+        )
+
+    def test_batch_order_keeps_capacity_and_falls_back_on_missing(self):
+        posts = {
+            p: self.arrive(p, level) for p, level in (("A", 0), ("B", 3), ("C", 2))
+        }
+        with patch.object(priority, "sha256") as digest:
+            digest.return_value.digest.return_value = bytes([255])
+            self.assertEqual(
+                list(
+                    priority.batch_order(
+                        self.db, posts, 2, 1, "test", self.now, self.args.log
+                    )
+                ),
+                ["B", "C"],
+            )
+            self.db.execute(
+                "UPDATE public_post_priority SET level=NULL,retry_at=? WHERE post='C'",
+                (self.now + 500,),
+            )
+            self.assertEqual(
+                list(
+                    priority.batch_order(
+                        self.db, posts, 2, 1, "test", self.now, self.args.log
+                    )
+                ),
+                ["A", "B"],
+            )
+
+    def test_reserved_slot_survives_restart_and_confirmed_text_only(self):
+        posts = [self.arrive(str(i), level) for i, level in enumerate([0, 3, 1, 2])]
+        visible = {p.post.post_id for p in posts}
+        choice = priority.next_trial(
+            self.db, "test", visible, self.now, compete.START, 1, "same policy"
+        )
+        self.assertEqual(
+            choice,
+            priority.next_trial(
+                self.db,
+                "test",
+                visible,
+                self.now,
+                compete.START,
+                10,
+                "different policy",
+            ),
+        )
+        pid, arm = choice[1:3]
+
+        def assess(post, log, policy, **kwargs):
+            self.assertEqual((post.post.post_id, policy), (pid, "same policy"))
+            note = ProposedMisleadingNote(
+                post_id=pid,
+                note_text="Correction. https://example.org/doc",
+                misleading_tags=[],
+            )
+            return compete.Draft("positive", note=note, score=1.0, generated=True)
+
+        with (
+            patch("compete.time.time", return_value=self.now),
+            patch("compete.flush") as flush,
+        ):
+            self.assertEqual(
+                compete.run_priority_search(self.db, self.args, posts, assess), 1
+            )
+            flush.assert_called_once()
+        second = priority.next_trial(
+            self.db, "test", visible, self.now, compete.START, 1, "same policy"
+        )
+        self.assertNotEqual(arm, second[2])
+        self.assertNotIn(second[1], {"0", "1"})
+        self.db.execute(
+            "UPDATE submissions SET stage='confirmed',note_id='100',receipt_digest='wrong' WHERE post=?",
+            (pid,),
+        )
+        self.db.execute(
+            "INSERT INTO official_quality VALUES('public',?,1,'CRH',?)",
+            (pid, 72 * 3600),
+        )
+        endpoint = self.now + 93 * 3600
+
+        def result():
+            return priority.metrics(self.db, compete.START, compete.END, endpoint)[0][
+                "extra_search"
+            ][arm]
+
+        self.assertEqual(result()["mature_unknown"], 1)
+        self.db.execute(
+            "UPDATE submissions SET receipt_digest=draft_digest WHERE post=?", (pid,)
+        )
+        self.assertEqual(result()["mature_crh"], 1)
+        self.assertEqual(
+            0,
+            priority.metrics(self.db, compete.START, compete.END, self.now)[0][
+                "extra_search"
+            ][arm]["mature_assigned"],
+        )
+
+    def test_shadow_missing_rating_and_no_double_count_across_phases(self):
+        self.arrive("A", 0)
+        self.arrive("B", 3)
+        self.db.execute(
+            "INSERT INTO submissions(mode,post,stage,at,note_id) VALUES('public','B','confirmed',?,'123')",
+            (self.now,),
+        )
+        for window in (0, compete.START):
+            self.db.execute("INSERT INTO public_attempts VALUES(?,'B',1)", (window,))
+
+        def stats(now):
+            return priority.metrics(self.db, compete.START, compete.END, now)[0][
+                "shadow_half_budget"
+            ]
+
+        self.assertEqual(stats(self.now)["mature_complete_pairs"], 0)
+        self.assertEqual(stats(self.now + 93 * 3600)["missing_mature_pairs"], 1)
+        self.db.execute(
+            "INSERT INTO official_quality VALUES('public','B',1,'CRH',?)", (72 * 3600,)
+        )
+        s = stats(self.now + 93 * 3600)
+        self.assertEqual(
+            (
+                s["mature_complete_pairs"],
+                s["ranked_only_crh"],
+                s["ranked_drafted"],
+                s["fifo_crh"],
+            ),
+            (1, 1, 1, 0),
+        )

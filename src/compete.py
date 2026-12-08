@@ -25,6 +25,7 @@ import public_draft_ranker
 import public_evidence_retry
 import public_image_query
 import public_media
+import public_post_priority
 import public_record_shadow
 import public_revision_trial
 import qualification_gate
@@ -69,6 +70,7 @@ def initialize(db):
     evidence_retry.initialize(db)
     public_evidence_retry.initialize(db)
     public_media.initialize(db)
+    public_post_priority.initialize(db)
     public_record_shadow.initialize(db)
     public_revision_trial.initialize(db)
     revision_pilot.initialize(db)
@@ -309,6 +311,7 @@ def sync(db, log, mode):
             [quality.triple_high(n) for n in recent]
         )
     if mode == "public":
+        metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
         metrics["public_image_query_rechecks"] = replay_recheck.public_revision_results(db, public_image_query.RECHECK)
@@ -745,6 +748,8 @@ def remember(
                     "INSERT OR IGNORE INTO public_unpaired_gaps(generation,post,initial) VALUES(?,?,?)",
                     (trial.generation, post_id, initial.outcome),
                 )
+        if mode == "public" and trial.phase == "post_priority_extra":
+            public_post_priority.finish(db, post_id, decision)
         if mode == "public" and trial.phase == public_revision_trial.PHASE:
             public_revision_trial.finish(db, post_id, decision)
         if learn:
@@ -916,9 +921,9 @@ def flush(db, log, mode):
     )
 
 
-def capture_public_head(db, posts, observed_at):
+def capture_public_head(db, posts, observed_at, *, priority_model=None):
     """Save this response before another feed, receipt or model call can fail."""
-    contexts = {p.post.post_id: p.post for p in posts}
+    contexts = {p.post.post_id: p for p in posts}
     first_audit = setting(db, "public_head_audit_since") is None
     with db:
         if first_audit:
@@ -937,8 +942,11 @@ def capture_public_head(db, posts, observed_at):
                 UNION ALL SELECT post FROM submissions WHERE mode='public' AND post IN ({marks})""",
             ids * 4,
         )
-        for pid in contexts.keys() - {r[0] for r in known}:
-            post = contexts[pid]
+        known_ids = {r[0] for r in known}
+        for pid, context in contexts.items():
+            if pid in known_ids:
+                continue
+            post = context.post
             created = post.created_at.timestamp()
             if created <= observed_at - 8 * 3600:
                 db.execute(
@@ -950,6 +958,8 @@ def capture_public_head(db, posts, observed_at):
                     "INSERT INTO public_feed_impressions VALUES(?,?,?,?)",
                     (pid, observed_at, created, post.impression_count),
                 )
+                if priority_model:
+                    public_post_priority.capture(db, context, priority_model)
 
 
 def recover_deferred_public_posts(db, args, head, cursor, page_size):
@@ -1043,7 +1053,8 @@ def fetch(db, args):
             elif page_size != previous_size:
                 record(args.log, event="public_scan_size_changed", previous=previous_size,
                        current=page_size, snapshot_tail=len(baseline))
-            capture_public_head(db, posts, observed_at)
+            priority_model = args.model if getattr(args, "public_post_priority", False) and not args.public_corpus else None
+            capture_public_head(db, posts, observed_at, priority_model=priority_model)
             if admitted:
                 posts = recover_deferred_public_posts(db, args, posts, public_cursor, page_size)
             return "public", posts, None
@@ -1284,6 +1295,42 @@ def recheck_image_query(db, args, posts, assess_draft, *, legacy_citation=False)
     return 1
 
 
+def run_priority_search(db, args, posts, assess_draft):
+    now = time.time()
+    if now >= END:
+        return 0
+    visible = {p.post.post_id: p for p in posts if 0 <= now - p.post.created_at.timestamp() < 8*3600}
+    serving = rsi.latest_trial(db, args.model, "public")
+    if not serving or not visible:
+        return 0
+    trial = public_post_priority.next_trial(
+        db, args.model, visible, now, START, serving.generation,
+        public_evidence_retry.policy_for(serving.serving_policy, "targeted"),
+    )
+    if trial is None:
+        return 0
+    _, pid, selection, generation, policy = trial
+    post = visible[pid]
+    phase = "post_priority_extra"
+    arm = phase + "/" + selection
+    try:
+        draft = assess_draft(post, args.log, policy, mode="public", trace_stage=arm)
+    except Exception as exc:  # noqa: BLE001 -- charge a failed extra search to its reserved slot
+        record(args.log, event="post_priority_extra_error", error=type(exc).__name__)
+        draft = Draft("error")
+    if draft.outcome == "positive" and (not draft.note or draft.note.post_id != pid
+            or draft.score is None or not math.isfinite(draft.score) or draft.score <= 0):
+        draft = Draft("error", generated=draft.generated)
+    if time.time() >= min(END, post.post.created_at.timestamp() + 8*3600):
+        draft = Draft("expired", generated=draft.generated)
+    remember(db, "public", post, rsi.Trial(generation, args.model, policy, "", phase),
+             (draft, None, arm, draft), "public/" + args.model + "/" + phase)
+    record(args.log, event=phase, post_id=pid, selection=selection, outcome=draft.outcome)
+    if draft.outcome == "positive":
+        flush(db, args.log, "public")
+    return 1
+
+
 def batch(db, args):
     mode, posts, cursor = fetch(db, args)
     shadow_enabled = mode == "public" and getattr(args, "public_record_shadow", False) and not args.public_corpus
@@ -1389,7 +1436,11 @@ def batch(db, args):
     repeat_page = mode == "test" and available > args.posts
     if repeat_page:
         candidates = dict(list(candidates.items())[: args.posts])
-    if mode == "public" and available > args.posts:
+    post_priority = mode == "public" and getattr(args, "public_post_priority", False) and not args.public_corpus
+    if post_priority and available > min(args.posts, args.workers):
+        candidates = public_post_priority.batch_order(
+            db, candidates, args.posts, min(args.posts, args.workers), args.model, time.time(), args.log)
+    elif mode == "public" and available > args.posts:
         # Serve older observations first while they remain in the contest feed and under eight hours.
         # Feed order breaks ties among posts first observed in the same poll.
         placeholders = ",".join("?" for _ in candidates)
@@ -1674,6 +1725,9 @@ def batch(db, args):
             spare -= recheck_image_query(db, args, posts, assess_draft)
         if spare > 0 and quality_images and time.time() < END:
             spare -= recheck_image_query(db, args, posts, assess_draft, legacy_citation=True)
+        if post_priority and spare > 0 and time.time() < END:
+            public_post_priority.assess_pending(db, args.model, time.time(), args.log)
+            spare -= run_priority_search(db, args, posts, assess_draft)
         if shadow_enabled and spare > 0 and available == len(candidates):
             job = args.record_shadow_job
             if job is not None and job.done():
@@ -1793,6 +1847,7 @@ def run(args):
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
             public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
             public_quality_image_retry=getattr(args,"public_quality_image_retry",False),
+            public_post_priority=getattr(args, "public_post_priority", False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             public_record_shadow=getattr(args,"public_record_shadow",False),
             image_query_recheck_candidates=len(args.image_query_cases),
@@ -1878,6 +1933,8 @@ if __name__ == "__main__":
         action="store_true",
         help="Trial a verified source record before composition",
     )
+    parser.add_argument("--public-post-priority", action="store_true",
+                        help="Compare evidence-based and first-seen selection for formal research slots.")
     parser.add_argument("--public-evidence-retry", action="store_true",
                         help="Compare fresh searches on still-eligible public posts whose serving attempt lacked evidence.")
     parser.add_argument("--public-quality-image-retry", action="store_true",
