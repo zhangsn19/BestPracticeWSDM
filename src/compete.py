@@ -24,6 +24,7 @@ import public_corpus
 import public_draft_ranker
 import public_evidence_retry
 import public_fresh_reach
+import public_reach_pace
 import public_image_query
 import public_media
 import public_post_priority
@@ -78,6 +79,7 @@ def initialize(db):
     public_media.initialize(db)
     public_post_priority.initialize(db)
     public_fresh_reach.initialize(db)
+    public_reach_pace.initialize(db)
     public_type_shadow.initialize(db)
     public_record_shadow.initialize(db)
     public_scope_revision.initialize(db)
@@ -331,6 +333,7 @@ def sync(db, log, mode):
                 metrics["public_slot_shadow"] = {"unavailable": type(exc).__name__}
         if log.is_file():
             metrics["public_reader_allocation"] = public_post_priority.allocation_checks(read_events(log), START)
+        metrics["public_reach_forecasts"] = public_reach_pace.forecasts(db, START, END, time.time())
         metrics["public_fresh_reach"] = public_fresh_reach.metrics(db, START, END, time.time())
         metrics["public_type_shadow"] = public_type_shadow.metrics(db, START, END, time.time())
         metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
@@ -1097,6 +1100,7 @@ def fetch(db, args):
             fresh_reach = getattr(args, "public_fresh_reach", False)
             if fresh_reach:
                 public_fresh_reach.observe(db, posts, observed_at)
+                public_reach_pace.observe(db, posts, observed_at)
             if fit:
                 job = args.type_shadow_job
                 if job is not None and job.done():
@@ -1111,7 +1115,9 @@ def fetch(db, args):
                 head_size = len(posts)
                 posts = recover_deferred_public_posts(db, args, posts, public_cursor, page_size)
                 if fresh_reach and len(posts) > head_size:
-                    public_fresh_reach.observe(db, posts[head_size:], time.time())
+                    recovered_at = time.time()
+                    public_fresh_reach.observe(db, posts[head_size:], recovered_at)
+                    public_reach_pace.observe(db, posts[head_size:], recovered_at)
             return "public", posts, None
     cursor = setting(db, "cursor")
     try:

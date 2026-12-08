@@ -429,6 +429,7 @@ def operational(directory, mode):
             ("public-record-resolution", ("release", "model", "groups", "endpoint", "limits")),
             ("public-record-resolution-followup", ("cohort", "snapshot", "groups", "limits")),
             ("public-priority-replication", ("source_release", "status_release", "model", "fit", "fresh_sampled", "fresh_matched_at_seven_days", "limits")),
+            ("public-reach-pace", ("frozen_utc", "eligible_posts", "known_followup", "exclusions", "groups", "endpoint", "limits")),
             ("public-priority-participation", ("release", "ratings_shard", "reader_fit", "validation", "limits")),
             ("public-priority-participation-holdout", ("release", "ratings_shard", "reader_fit", "validation", "limits")),
             ("claim-resolution-rewrite", ("selected", "young_at_selection", "pairs", "hint")),
