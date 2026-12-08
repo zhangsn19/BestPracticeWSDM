@@ -9,7 +9,7 @@ import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from hashlib import sha256
@@ -29,6 +29,7 @@ import public_post_priority
 import public_priority_ties
 import public_record_shadow
 import public_revision_trial
+import public_scope_revision
 import public_type_shadow
 import qualification_gate
 import quality
@@ -46,6 +47,7 @@ from cnapi.get_api_eligible_posts import get_eligible_page, get_public_page
 from cnapi.submit_note import submit_note
 from cnapi.xurl_util import check_xurl_ready
 from data_models import ProposedMisleadingNote
+from draft import Draft
 from funnel import public_intake, public_yield
 from iterate import evaluate, record
 from note_writer.llm_util import model_api_key
@@ -75,6 +77,7 @@ def initialize(db):
     public_post_priority.initialize(db)
     public_type_shadow.initialize(db)
     public_record_shadow.initialize(db)
+    public_scope_revision.initialize(db)
     public_revision_trial.initialize(db)
     revision_pilot.initialize(db)
     revision_sources.initialize(db)
@@ -252,6 +255,7 @@ def sync(db, log, mode):
                 public_record_shadow.observe_rating(db, str(post), digest, note_id, age, rating)
                 public_evidence_retry.observe_rating(db, str(post), digest, age, rating)
                 public_revision_trial.observe_rating(db, str(post), digest, age, rating)
+                public_scope_revision.observe_rating(db, str(post), note_id, digest, age, rating)
             db.execute(
                 """INSERT INTO submissions(mode,post,stage,at,note_id,rating,receipt_digest)
                           VALUES(?,?,'confirmed',?,?,?,?) ON CONFLICT(mode,post) DO UPDATE SET
@@ -319,6 +323,7 @@ def sync(db, log, mode):
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
         metrics["public_image_query_rechecks"] = replay_recheck.public_revision_results(db, public_image_query.RECHECK)
+        metrics["public_scope_revisions"] = public_scope_revision.results(db)
         metrics["public_citation_rechecks"] = replay_recheck.public_revision_results(db, public_image_query.CITATION_RECHECK)
         metrics["public_record_shadow"] = public_record_shadow.summary(db, time.time())
         metrics["observed_status_history"] = quality.public_status_history(db)
@@ -444,17 +449,6 @@ def reconcile_last_test_receipts(db, log):
         save(db, "next_test_closeout", time.time() + 900)
     record(log, event="test_closeout", complete=complete, unresolved=unsettled,
            confirmed=confirmed, official_window=metrics["admission_window"])
-
-
-@dataclass
-class Draft:
-    outcome: str
-    note: ProposedMisleadingNote | None = None
-    score: float | None = None
-    generated: bool = False
-    failed_evidence: str | None = None
-    research_urls: tuple[str, ...] = ()
-    all_citations_opened: bool = False
 
 
 def assess(
@@ -697,7 +691,7 @@ def assigned_process(post, log, trial, mode, arm, corpus, *, assess_draft=None):
 
 def remember(
     db, mode, post, trial, result, work_key=None, assignment=None, learn=False,
-    *, shadow_pending=False, quality_image_retry=False,
+    *, shadow_pending=False, quality_image_retry=False, scope_parent_digest=None,
 ):
     initial, alternate, arm, decision = result
     post_id = post.post.post_id
@@ -752,6 +746,12 @@ def remember(
                     "INSERT OR IGNORE INTO public_unpaired_gaps(generation,post,initial) VALUES(?,?,?)",
                     (trial.generation, post_id, initial.outcome),
                 )
+        if mode == "public" and trial.phase == public_scope_revision.PHASE:
+            db.execute("""INSERT INTO public_scope_revisions(model,post,generation,parent_digest,outcome,drafted,score)
+                VALUES(?,?,?,?,?,?,?) ON CONFLICT(model,post) DO UPDATE SET outcome=excluded.outcome,
+                drafted=max(drafted,excluded.drafted),score=excluded.score""",
+                (trial.model, post_id, trial.generation, scope_parent_digest, decision.outcome,
+                 int(decision.generated), decision.score))
         if mode == "public" and trial.phase == "post_priority_extra":
             public_post_priority.finish(db, post_id, decision)
         if mode == "public" and trial.phase == public_revision_trial.PHASE:
@@ -988,6 +988,8 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
     if getattr(args, "public_quality_image_retry", False) and not args.public_corpus and now < END:
         missing.update(row[0] for row in public_evidence_retry.pending_quality_images(db, args.model, now))
         missing.update(public_image_query.legacy_citation_cases(db, args.model, now))
+    if getattr(args, "public_scope_publisher", None) and not args.public_corpus and now < END:
+        missing.update(public_scope_revision.cases(db, args.model, now))
     missing.update(replay_recheck.pending_public_revisions(
         db, args.model, getattr(args, "public_revision_inputs", {}), now))
     if trait := getattr(args, "public_revision_criterion", None):
@@ -1307,6 +1309,32 @@ def recheck_image_query(db, args, posts, assess_draft, *, legacy_citation=False)
     trial = rsi.Trial(generation, args.model, policy, "", phase)
     remember(db, "public", post, trial, (draft, None, arm, draft), "public/" + args.model + "/" + phase)
     record(args.log, event=phase, post_id=post.post.post_id, generation=generation, outcome=draft.outcome)
+    if draft.outcome == "positive":
+        flush(db, args.log, "public")
+    return 1
+
+
+def run_scope_revision(db, args, posts):
+    now = time.time()
+    phase = public_scope_revision.PHASE
+    candidates = public_scope_revision.cases(db, args.model, now)
+    selected = public_image_query.pending(db, args.model, candidates, posts, now, phase=phase)
+    if selected is None or now >= END:
+        return 0
+    post, generation, parent = selected
+    pid = post.post.post_id
+    arm = phase + "/" + public_scope_revision.EDIT
+    try:
+        draft = public_scope_revision.assess(post, parent, set(args.public_scope_publisher), args.model, args.log, evaluate)
+    except Exception as exc:  # noqa: BLE001 -- isolate a failed optional evidence lookup
+        record(args.log, event="public_scope_error", post_id=pid, error=type(exc).__name__)
+        draft = Draft("error")
+    if time.time() >= min(END, post.post.created_at.timestamp() + public_scope_revision.LIMIT):
+        draft = Draft("expired", generated=draft.generated)
+    trial = rsi.Trial(generation, args.model, arm, "", phase)
+    remember(db, "public", post, trial, (draft, None, arm, draft), "public/" + args.model + "/" + phase,
+             scope_parent_digest=sha256(parent.encode()).hexdigest())
+    record(args.log, event=phase, post_id=pid, generation=generation, outcome=draft.outcome, score=draft.score)
     if draft.outcome == "positive":
         flush(db, args.log, "public")
     return 1
@@ -1747,6 +1775,8 @@ def batch(db, args):
             spare -= recheck_image_query(db, args, posts, assess_draft)
         if spare > 0 and quality_images and time.time() < END:
             spare -= recheck_image_query(db, args, posts, assess_draft, legacy_citation=True)
+        if spare > 0 and getattr(args, "public_scope_publisher", None) and time.time() < END:
+            spare -= run_scope_revision(db, args, posts)
         if post_priority and spare > 0 and time.time() < END:
             public_post_priority.assess_pending(db, args.model, time.time(), args.log)
             spare -= run_priority_search(db, args, posts, assess_draft)
@@ -1876,6 +1906,7 @@ def run(args):
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
             public_reader_query_retry=getattr(args,"public_reader_query_retry",False),
             public_quality_image_retry=getattr(args,"public_quality_image_retry",False),
+            public_scope_publishers=getattr(args, "public_scope_publisher", None),
             public_type_fit=args.public_type_fit[0] if args.public_type_fit else None,
             public_post_priority=getattr(args, "public_post_priority", False),
             public_priority_tiebreak=getattr(args, "public_priority_tiebreak", False),
@@ -1964,6 +1995,8 @@ if __name__ == "__main__":
         action="store_true",
         help="Trial a verified source record before composition",
     )
+    parser.add_argument("--public-scope-publisher", action="append", metavar="HOST",
+                        help="Test deleting an unsupported opening on withheld retries using directly retrieved cited X posts and these HTTPS publisher hosts.")
     parser.add_argument("--public-type-study", type=Path, help="Record frozen claim-type forecasts on new public posts in shadow.")
     parser.add_argument("--public-priority-tiebreak", action="store_true",
                         help="Enable post priority and compare two-order tie breaking with FIFO on spare searches.")
