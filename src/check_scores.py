@@ -237,6 +237,13 @@ if __name__ == "__main__":
                 db = sqlite3.connect(args.history_db.resolve().as_uri() + "?mode=ro", uri=True)
                 try:
                     report["writer_status_history"] = public_status_history(db, include_notes=True)
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='published_post_impressions'").fetchone():
+                        from compete import END, START
+                        from public_fresh_reach import after_publication
+
+                        report["original_post_reach_after_publication"] = after_publication(
+                            db, START, END, datetime.now(UTC).timestamp()
+                        )
                 finally:
                     db.close()
             except sqlite3.Error as exc:

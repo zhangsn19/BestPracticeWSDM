@@ -1105,7 +1105,14 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                     f"missing and {row.get('pending_72h', 0)} pending. At seven days there were "
                     f"{row.get('CRH_168h', 0)} CRH across {row.get('mature_assigned_168h', 0)} mature assignments."
                 )
-        for row in receipts.get("public_fresh_reach", {}).get("trial", []):
+        fresh_reach = receipts.get("public_fresh_reach", {})
+        for period, data in fresh_reach.get("after_publication", {}).get("periods", {}).items():
+            lines.append(
+                f"Original-post impression gain during the first four hours after the Note ({period}). "
+                f"Coverage {dict(data['coverage'])}. Median paired gain {data['median_impression_gain']}. "
+                f"Same-text 72h reader outcomes by gain {data['ratings_by_gain']}."
+            )
+        for row in fresh_reach.get("trial", []):
             if row["model"] == model:
                 lines.append(
                     f"Fresh posts at 100,000 impressions ({row['period']}, {row['arm']}): {row['assigned']} "

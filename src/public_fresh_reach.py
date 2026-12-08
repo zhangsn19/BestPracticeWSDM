@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from hashlib import sha256
+from statistics import median
 
 from public_evidence_retry import OUTCOMES
 from quality import PUBLIC_AGE, PUBLIC_WEEK, snowflake_timestamp
@@ -9,12 +10,16 @@ from quality import PUBLIC_AGE, PUBLIC_WEEK, snowflake_timestamp
 FRESH = 4 * 3600
 HIGH = 100_000
 PHASE = "fresh_reach_extra_v1"
+READING_WINDOW = 600
 
 
 def initialize(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS public_early_reach(
             post TEXT PRIMARY KEY, observed REAL NOT NULL, impressions INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS published_post_impressions(
+            note_id TEXT NOT NULL, hours INTEGER NOT NULL, observed REAL NOT NULL,
+            impressions INTEGER NOT NULL, PRIMARY KEY(note_id,hours));
         CREATE TABLE IF NOT EXISTS public_reach_trials(
             post TEXT PRIMARY KEY, model TEXT NOT NULL, generation INTEGER NOT NULL,
             policy TEXT NOT NULL, at REAL NOT NULL, arm TEXT NOT NULL,
@@ -44,6 +49,7 @@ def observe(db, posts, at):
         if fresh_high(p.post, at)
     ]
     with db:
+        observe_published(db, posts, at)
         db.execute(
             "INSERT OR IGNORE INTO state VALUES('fresh_reach_polling_since',?)",
             (str(at),),
@@ -53,6 +59,86 @@ def observe(db, posts, at):
             SELECT post,?,? FROM public_feed_impressions WHERE post=? AND seen_at<=?""",
             rows,
         )
+
+
+def observe_published(db, posts, at):
+    since = db.execute("SELECT value FROM state WHERE key='published_reach_since'").fetchone()
+    if since is None:
+        db.execute("INSERT INTO state VALUES('published_reach_since',?)", (str(at),))
+    monitoring_since = float(since[0]) if since else at
+    counts = {p.post.post_id: p.post.impression_count for p in posts
+              if p.post.impression_count is not None}
+    if not counts:
+        return
+    marks = ",".join("?" for _ in counts)
+    readings = []
+    for post, nid in db.execute(
+        f"""SELECT post,note_id FROM submissions WHERE mode='public' AND stage='confirmed'
+            AND post IN ({marks})""", tuple(counts)
+    ):
+        if not str(nid).isascii() or not str(nid).isdecimal():
+            continue
+        published = snowflake_timestamp(nid)
+        if published < monitoring_since:
+            continue
+        age = at - published
+        for hours in (0, 4):
+            if hours * 3600 <= age < hours * 3600 + READING_WINDOW:
+                readings.append((nid, hours, at, counts[post]))
+    db.executemany("INSERT OR IGNORE INTO published_post_impressions VALUES(?,?,?,?)", readings)
+
+
+def after_publication(db, start, end, now):
+    since = db.execute("SELECT value FROM state WHERE key='published_reach_since'").fetchone()
+    if since is None:
+        return {"monitoring_since": None, "periods": {}}
+    since = float(since[0])
+    periods = defaultdict(Counter)
+    deltas = defaultdict(list)
+    grades = defaultdict(lambda: defaultdict(Counter))
+    previous = invalid_id = 0
+    for nid, first, last, rating, rating_age in db.execute(
+        """SELECT s.note_id,b.impressions,f.impressions,r.rating,r.observed_age FROM submissions s
+           LEFT JOIN published_post_impressions b ON b.note_id=s.note_id AND b.hours=0 AND b.observed<=?
+           LEFT JOIN published_post_impressions f ON f.note_id=s.note_id AND f.hours=4 AND f.observed<=?
+           LEFT JOIN public_rating_receipts r ON r.note_id=s.note_id AND r.post=s.post
+                  AND r.digest=s.draft_digest AND r.age_hours=72
+           WHERE s.mode='public' AND s.stage='confirmed'""", (now, now)
+    ):
+        if not str(nid).isascii() or not str(nid).isdecimal():
+            invalid_id += 1
+            continue
+        published = snowflake_timestamp(nid)
+        if published > now or published >= end:
+            continue
+        if published < since:
+            previous += 1
+            continue
+        period = "before_scoring" if published < start else "scoring_window"
+        c = periods[period]
+        c["confirmed"] += 1
+        age = now - published
+        if first is None:
+            c["awaiting_baseline" if age < READING_WINDOW else "missing_baseline"] += 1
+        elif last is None:
+            c["awaiting_followup" if age < 4*3600 + READING_WINDOW else "missing_followup"] += 1
+        elif last < first:
+            c["counter_decreased"] += 1
+        else:
+            gain = last - first
+            deltas[period].append(gain)
+            c["paired"] += 1
+            band = "gained_100k" if gain >= HIGH else "gained_under_100k"
+            status = "awaiting_72h_receipt" if age < PUBLIC_AGE + 12*3600 else "missing_72h_receipt"
+            if rating_age is not None and rating_age <= age:
+                status = rating
+            grades[period][band][status] += 1
+    return {
+        "monitoring_since": since, "published_before_monitoring": previous,
+        "missing_publication_time": invalid_id,
+        "periods": {p: {"coverage": c, "median_impression_gain": median(deltas[p]) if deltas[p] else None,
+                        "ratings_by_gain": dict(grades[p])} for p, c in periods.items()},
+    }
 
 
 def pending_searches(db, model, now):
@@ -275,6 +361,7 @@ def metrics(db, start, end, now):
         by_entry[key][entry] = counts
     return {
         "early_reach_polling_since": since,
+        "after_publication": after_publication(db, start, end, now),
         "by_first_observation": dict(intake),
         "trial": [
             {"model": m, "period": p, "arm": a, **c, "by_entry": by_entry[m, p, a]}

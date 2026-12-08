@@ -5,10 +5,54 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import compete
+import public_fresh_reach as reach
 import public_reach_pace as pace
 
 
 class ReachPaceTest(TestCase):
+    def test_post_publication_counts_use_note_age_and_exact_receipts(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        epoch_ms = 1288834974657
+        published = 1780000000
+        note = str((published * 1000 - epoch_ms) << 22)
+        old = str(((published - 60) * 1000 - epoch_ms) << 22)
+        for pid, nid in (("target", note), ("other", str(int(note) + 1)), ("old", old)):
+            db.execute(
+                """INSERT INTO submissions(mode,post,stage,note_id,draft_digest,at)
+                   VALUES('public',?,'confirmed',?,'submitted',?)""", (pid, nid, published - 900)
+            )
+        post = SimpleNamespace(post=SimpleNamespace(
+            post_id="target", impression_count=5000, created_at=datetime.fromtimestamp(published - 7200, UTC)
+        ))
+        reach.observe(db, [post], published)
+        post.post.impression_count = 20000
+        reach.observe(db, [post], published + 300)
+        reach.observe(db, [post], published + 4*3600 - 1)
+        post.post.impression_count = 105000
+        reach.observe(db, [post], published + 4*3600)
+        db.execute("INSERT INTO public_rating_receipts VALUES(?,?,?,?,?,?)",
+                   (note, "target", "wrong-draft", 72, "CRH", 72*3600))
+
+        def report(at):
+            return reach.after_publication(db, published, published + 86400, at)
+
+        at_four = report(published + 4*3600)
+        self.assertEqual(at_four["published_before_monitoring"], 1)
+        group = at_four["periods"]["scoring_window"]
+        self.assertEqual(group["coverage"], {"confirmed": 2, "paired": 1, "missing_baseline": 1})
+        self.assertEqual(group["median_impression_gain"], 100000)
+        self.assertEqual(group["ratings_by_gain"]["gained_100k"], {"awaiting_72h_receipt": 1})
+        self.assertEqual(report(published + 84*3600)["periods"]["scoring_window"]
+                         ["ratings_by_gain"]["gained_100k"], {"missing_72h_receipt": 1})
+        db.execute("DELETE FROM public_rating_receipts")
+        db.execute("INSERT INTO public_rating_receipts VALUES(?,?,?,?,?,?)",
+                   (note, "target", "submitted", 72, "NMR", 73*3600))
+        self.assertEqual(report(published + 4*3600), at_four)
+        self.assertEqual(report(published + 73*3600)["periods"]["scoring_window"]
+                         ["ratings_by_gain"]["gained_100k"], {"NMR": 1})
+
     def test_early_reach_matches_across_threshold_and_compares_additional_impressions(
         self,
     ):
