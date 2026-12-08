@@ -207,7 +207,7 @@ def assess_pending(db, model, now, log, *, wanted=None):
         )
 
 
-def batch_order(db, candidates, budget, workers, model, now, log):
+def batch_order(db, candidates, budget, workers, model, now, log, *, fresh_reach=False):
     marks = ",".join("?" for _ in candidates)
     seen = dict(
         db.execute(
@@ -238,6 +238,18 @@ def batch_order(db, candidates, budget, workers, model, now, log):
         if arm == "ranked" and complete
         else pool
     )
+    reach_changed_wave = reach_changed_set = False
+    if fresh_reach and arm == "ranked" and complete:
+        from public_fresh_reach import fresh_high
+
+        by_reach = sorted(
+            order,
+            key=lambda pid: (levels[pid], fresh_high(candidates[pid].post, now)),
+            reverse=True,
+        )
+        reach_changed_wave = by_reach[:workers] != order[:workers]
+        reach_changed_set = set(by_reach[:budget]) != set(order[:budget])
+        order = by_reach
     record(
         log,
         event="post_priority_queue",
@@ -245,6 +257,9 @@ def batch_order(db, candidates, budget, workers, model, now, log):
         arm=arm,
         eligible=len(fifo),
         scored_pool=complete,
+        fresh_reach_enabled=fresh_reach,
+        fresh_reach_changed_wave=reach_changed_wave,
+        fresh_reach_changed_set=reach_changed_set,
         first_wave_changed=order[:workers] != fifo[:workers],
         selected_set_changed=set(order[:budget]) != set(fifo[:budget]),
     )

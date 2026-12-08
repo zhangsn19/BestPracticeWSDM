@@ -23,6 +23,7 @@ import evidence_retry
 import public_corpus
 import public_draft_ranker
 import public_evidence_retry
+import public_fresh_reach
 import public_image_query
 import public_media
 import public_post_priority
@@ -76,6 +77,7 @@ def initialize(db):
     public_evidence_retry.initialize(db)
     public_media.initialize(db)
     public_post_priority.initialize(db)
+    public_fresh_reach.initialize(db)
     public_type_shadow.initialize(db)
     public_record_shadow.initialize(db)
     public_scope_revision.initialize(db)
@@ -329,6 +331,7 @@ def sync(db, log, mode):
                 metrics["public_slot_shadow"] = {"unavailable": type(exc).__name__}
         if log.is_file():
             metrics["public_reader_allocation"] = public_post_priority.allocation_checks(read_events(log), START)
+        metrics["public_fresh_reach"] = public_fresh_reach.metrics(db, START, END, time.time())
         metrics["public_type_shadow"] = public_type_shadow.metrics(db, START, END, time.time())
         metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
@@ -765,6 +768,8 @@ def remember(
                 drafted=max(drafted,excluded.drafted),score=excluded.score""",
                 (trial.model, post_id, trial.generation, scope_parent_digest, decision.outcome,
                  int(decision.generated), decision.score))
+        if mode == "public" and trial.phase == public_fresh_reach.PHASE:
+            public_fresh_reach.finish(db, post_id, decision)
         if mode == "public" and trial.phase == "post_priority_extra":
             public_post_priority.finish(db, post_id, decision)
         if mode == "public" and trial.phase == public_revision_trial.PHASE:
@@ -1086,6 +1091,9 @@ def fetch(db, args):
             priority_model = args.model if getattr(args, "public_post_priority", False) and not args.public_corpus else None
             fit = getattr(args, "public_type_fit", None)
             capture_public_head(db, posts, observed_at, priority_model=priority_model, type_fit=fit)
+            fresh_reach = getattr(args, "public_fresh_reach", False)
+            if fresh_reach:
+                public_fresh_reach.observe(db, posts, observed_at)
             if fit:
                 job = args.type_shadow_job
                 if job is not None and job.done():
@@ -1097,7 +1105,10 @@ def fetch(db, args):
                 if args.type_shadow_job is None and public_type_shadow.pending(db):
                     args.type_shadow_job = args.record_shadow_pool.submit(public_type_shadow.score_one, args.db, args.log)
             if admitted:
+                head_size = len(posts)
                 posts = recover_deferred_public_posts(db, args, posts, public_cursor, page_size)
+                if fresh_reach and len(posts) > head_size:
+                    public_fresh_reach.observe(db, posts[head_size:], time.time())
             return "public", posts, None
     cursor = setting(db, "cursor")
     try:
@@ -1373,28 +1384,43 @@ def run_priority_search(db, args, posts, assess_draft, *, audit=None):
             audit["route"] = "no_serving_policy" if not serving else "no_visible_young_posts"
         return 0
     fit = getattr(args, "public_type_fit", None)
+    targeted = public_evidence_retry.policy_for(serving.serving_policy, "targeted")
     trial = public_post_priority.next_trial(
         db, args.model, visible, now, START, serving.generation,
-        public_evidence_retry.policy_for(serving.serving_policy, "targeted"),
+        targeted,
         break_tie=public_priority_ties.live_choice if getattr(args, "public_priority_tiebreak", False) else None,
         compare_quotes=getattr(args, "public_quote_priority", False),
         reader_fit=fit[0] if fit and getattr(args, "public_reader_priority", False) else None,
         audit=audit,
     )
     if trial is None:
-        return 0
-    _, pid, selection, generation, policy = trial
+        if not getattr(args, "public_fresh_reach", False):
+            return 0
+        assigned = public_fresh_reach.extra_trial(db, args.model, visible, now, START, serving.generation, targeted)
+        if assigned is None:
+            return 0
+        pid, selection, generation, policy = assigned
+        phase = public_fresh_reach.PHASE
+        if selection == "usual":
+            record(args.log, event=phase, post_id=pid, selection=selection)
+            return 0
+        search_deadline = public_fresh_reach.FRESH
+        finish = public_fresh_reach.finish
+    else:
+        _, pid, selection, generation, policy = trial
+        phase = "post_priority_extra"
+        search_deadline = 8*3600
+        finish = public_post_priority.finish
     post = visible[pid]
-    if time.time() >= min(END, post.post.created_at.timestamp() + 8*3600):
+    if time.time() >= min(END, post.post.created_at.timestamp() + search_deadline):
         with db:
-            public_post_priority.finish(db, pid, Draft("expired_before_search"))
+            finish(db, pid, Draft("expired_before_search"))
         return 0
-    phase = "post_priority_extra"
     arm = phase + "/" + selection
     try:
         draft = assess_draft(post, args.log, policy, mode="public", trace_stage=arm)
     except Exception as exc:  # noqa: BLE001 -- charge a failed extra search to its reserved slot
-        record(args.log, event="post_priority_extra_error", error=type(exc).__name__)
+        record(args.log, event=phase + "_error", error=type(exc).__name__)
         draft = Draft("error")
     if draft.outcome == "positive" and (not draft.note or draft.note.post_id != pid
             or draft.score is None or not math.isfinite(draft.score) or draft.score <= 0):
@@ -1518,7 +1544,8 @@ def batch(db, args):
     post_priority = mode == "public" and getattr(args, "public_post_priority", False) and not args.public_corpus
     if post_priority and available > min(args.posts, args.workers):
         candidates = public_post_priority.batch_order(
-            db, candidates, args.posts, min(args.posts, args.workers), args.model, time.time(), args.log)
+            db, candidates, args.posts, min(args.posts, args.workers), args.model, time.time(), args.log,
+            fresh_reach=getattr(args, "public_fresh_reach", False))
     elif mode == "public" and available > args.posts:
         # Serve older observations first while they remain in the contest feed and under eight hours.
         # Feed order breaks ties among posts first observed in the same poll.
@@ -1865,7 +1892,7 @@ def run(args):
             raise SystemExit("Another competition writer already owns this database")
         db = rsi.connect(args.db)
         initialize(db)
-        if args.public_type_fit and getattr(args, "public_reader_priority", False):
+        if (args.public_type_fit and getattr(args, "public_reader_priority", False)) or getattr(args, "public_fresh_reach", False):
             public_post_priority.restore_first_outcomes(db, args.model, time.time(), args.log)
         args.public_revision_criterion = None
         if args.publish_when_admitted and not args.public_corpus and (study := getattr(args, "public_revision_study", None)):
@@ -1948,6 +1975,7 @@ def run(args):
             public_priority_tiebreak=getattr(args, "public_priority_tiebreak", False),
             public_quote_priority=getattr(args, "public_quote_priority", False),
             public_reader_priority=bool(args.public_type_fit and getattr(args, "public_reader_priority", False)),
+            public_fresh_reach=getattr(args, "public_fresh_reach", False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             public_record_shadow=getattr(args,"public_record_shadow",False),
             image_query_recheck_candidates=len(args.image_query_cases),
@@ -2036,6 +2064,8 @@ if __name__ == "__main__":
     parser.add_argument("--public-scope-publisher", action="append", metavar="HOST",
                         help="Test deleting an unsupported opening on withheld retries using directly retrieved cited X posts and these HTTPS publisher hosts.")
     parser.add_argument("--public-type-study", type=Path, help="Record frozen claim-type forecasts on new public posts in shadow.")
+    parser.add_argument("--public-fresh-reach", action="store_true",
+                        help="Prioritize equal-evidence fresh high-reach posts and test an additional search on unresolved cases.")
     parser.add_argument("--public-reader-priority", action="store_true",
                         help="Compare historical reader scores with arrival order when they favor different posts for one spare search. Requires --public-type-study.")
     parser.add_argument("--public-quote-priority", action="store_true",
@@ -2105,7 +2135,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.public_reader_priority and not args.public_type_study:
         parser.error("--public-reader-priority requires --public-type-study")
-    args.public_post_priority |= args.public_priority_tiebreak or args.public_quote_priority or args.public_reader_priority
+    args.public_post_priority |= args.public_priority_tiebreak or args.public_quote_priority or args.public_reader_priority or args.public_fresh_reach
     if args.public_corpus:
         args.model = "fullfact-local-v1"
     run(args)

@@ -7,6 +7,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import compete
+import public_fresh_reach as reach
 import public_post_priority as priority
 import public_type_shadow as type_shadow
 import quality
@@ -99,6 +100,164 @@ class PriorityTests(TestCase):
                 ),
                 ["A", "B"],
             )
+
+    def test_fresh_reach_tie_break_only_reorders_equally_checkable_posts(self):
+        items = {
+            pid: self.arrive(pid, level)
+            for pid, level in (("a", 1), ("b", 1), ("c", 3), ("d", 1))
+        }
+        for pid, metric in (("b", 100000), ("d", 200000)):
+            items[pid].post.impression_count = metric
+        items["d"].post.created_at = datetime.fromtimestamp(self.now - reach.FRESH, UTC)
+        with patch.object(priority, "sha256") as digest:
+            digest.return_value.digest.return_value = bytes([255])
+            self.assertEqual(
+                list(
+                    priority.batch_order(
+                        self.db,
+                        items,
+                        3,
+                        2,
+                        "test",
+                        self.now,
+                        self.args.log,
+                        fresh_reach=True,
+                    )
+                ),
+                ["c", "b", "a"],
+            )
+            digest.return_value.digest.return_value = bytes([0])
+            self.assertEqual(
+                list(
+                    priority.batch_order(
+                        self.db,
+                        items,
+                        3,
+                        2,
+                        "test",
+                        self.now,
+                        self.args.log,
+                        fresh_reach=True,
+                    )
+                ),
+                ["a", "b", "c"],
+            )
+
+    def test_later_reach_crossing_allocation_and_receipts(self):
+        posts = [self.arrive(str(i), 2) for i in range(4)]
+        self.args.public_fresh_reach = True
+        for i, p in enumerate(posts):
+            pid = p.post.post_id
+            self.db.execute(
+                "UPDATE public_feed_impressions SET impressions=90000 WHERE post=?",
+                (pid,),
+            )
+            self.db.execute("DELETE FROM public_evidence_retry WHERE post=?", (pid,))
+            priority.remember_first_outcome(
+                self.db,
+                "test",
+                pid,
+                "NO NOTE NEEDED" if i == 2 else "NOT ENOUGH EVIDENCE",
+            )
+            p.post.impression_count = 99000
+        reach.observe(self.db, posts, self.now)
+        for p in posts:
+            p.post.impression_count = 100000
+        reach.observe(self.db, posts, self.now + 2)
+        reach.observe(self.db, posts, self.now + 20)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT DISTINCT observed FROM public_early_reach"
+            ).fetchall()[0][0],
+            self.now + 2,
+        )
+        self.assertIsNone(
+            reach.extra_trial(
+                self.db, "test", {"2": posts[2]}, self.now + 5, compete.START, 1, "same"
+            )
+        )
+        self.assertIsNone(
+            reach.extra_trial(
+                self.db,
+                "test",
+                {"3": posts[3]},
+                self.now + reach.FRESH,
+                compete.START,
+                1,
+                "same",
+            )
+        )
+
+        def positive(post, *args, **kwargs):
+            note = ProposedMisleadingNote(
+                post_id=post.post.post_id,
+                note_text="Source. https://example.org",
+                misleading_tags=[],
+            )
+            return compete.Draft("positive", note=note, score=0.75, generated=True)
+
+        outcomes = []
+        with (
+            patch("compete.time.time", return_value=self.now + 5),
+            patch("compete.flush") as flush,
+        ):
+            for post in posts[:2]:
+                outcomes.append(
+                    compete.run_priority_search(self.db, self.args, [post], positive)
+                )
+                self.assertEqual(
+                    compete.run_priority_search(self.db, self.args, [post], positive), 0
+                )
+            flush.assert_called_once()
+        self.assertEqual(sorted(outcomes), [0, 1])
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM submissions").fetchone()[0], 1
+        )
+        (pid,) = self.db.execute(
+            "SELECT post FROM public_reach_trials WHERE arm='search'"
+        ).fetchone()
+        self.db.execute(
+            "UPDATE submissions SET stage='confirmed',note_id='n',receipt_digest=draft_digest WHERE post=?",
+            (pid,),
+        )
+        self.db.execute(
+            """INSERT INTO public_rating_receipts SELECT 'n',post,draft_digest,72,'NMR',73*3600
+                          FROM submissions WHERE post=?""",
+            (pid,),
+        )
+        self.db.execute(
+            "INSERT INTO public_rating_receipts VALUES('n',?,'different',168,'CRH',169*3600)",
+            (pid,),
+        )
+        # A later ordinary submission in the control arm counts in the assigned-post denominator.
+        self.db.execute(
+            """INSERT INTO submissions(mode,post,stage,at,note_id,draft_digest,arm)
+                 SELECT 'public',post,'confirmed',?,'m','match','incumbent' FROM public_reach_trials WHERE arm='usual'""",
+            (self.now + 250,),
+        )
+        self.db.execute("""INSERT INTO public_rating_receipts SELECT 'm',post,'match',168,'CRH',169*3600
+                           FROM public_reach_trials WHERE arm='usual'""")
+        report = reach.metrics(
+            self.db, compete.START, compete.END, self.now + 190 * 3600
+        )
+        self.assertEqual(
+            report["by_first_observation"]["before_scoring"]["under_4h/under_100k"][
+                "observed_later_at_100k_before_4h"
+            ],
+            4,
+        )
+        arms = {r["arm"]: r for r in report["trial"]}
+        self.assertEqual(
+            (
+                arms["search"]["NMR_72h"],
+                arms["search"]["missing_168h"],
+                arms["usual"]["CRH_168h"],
+            ),
+            (1, 1, 1),
+        )
+        self.assertEqual(
+            (arms["usual"]["confirmed"], arms["usual"]["confirmed_from_extra"]), (1, 0)
+        )
 
     def test_extra_search_keeps_the_verified_negative_for_feedback_without_submitting(
         self,
