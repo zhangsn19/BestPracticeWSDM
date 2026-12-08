@@ -1087,6 +1087,16 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                         f"and {cell.get('confirmed', 0)} confirmed. Mature CRH: {cell.get('mature_crh', 0)} "
                         f"across {cell.get('mature_slots', 0)} slots, with {cell.get('mature_unknown', 0)} unknown."
                     )
+        for row in receipts.get("public_source_reviews", []):
+            if row["model"] == model:
+                lines.append(
+                    f"Live source review ({row['period']}, {row['cohort']}, {row['arm']}) had "
+                    f"{row['assigned']} assigned posts, {row['drafted']} drafts, {row.get('confirmed', 0)} confirmed Notes "
+                    f"and {row['used_new_url']} drafts with a new URL. At 72h there were {row.get('CRH_72h', 0)} CRH "
+                    f"across {row.get('mature_assigned_72h', 0)} mature assignments, with {row.get('missing_72h', 0)} "
+                    f"missing and {row.get('pending_72h', 0)} pending. At seven days there were "
+                    f"{row.get('CRH_168h', 0)} CRH across {row.get('mature_assigned_168h', 0)} mature assignments."
+                )
         for row in receipts.get("public_fresh_reach", {}).get("trial", []):
             if row["model"] == model:
                 lines.append(

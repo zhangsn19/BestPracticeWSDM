@@ -32,6 +32,7 @@ import public_reach_pace
 import public_record_shadow
 import public_revision_trial
 import public_scope_revision
+import public_source_review
 import public_slot_priority
 import public_type_shadow
 import qualification_gate
@@ -83,6 +84,7 @@ def initialize(db):
     public_type_shadow.initialize(db)
     public_record_shadow.initialize(db)
     public_scope_revision.initialize(db)
+    public_source_review.initialize(db)
     public_revision_trial.initialize(db)
     revision_pilot.initialize(db)
     revision_sources.initialize(db)
@@ -337,6 +339,7 @@ def sync(db, log, mode):
         metrics["public_fresh_reach"] = public_fresh_reach.metrics(db, START, END, time.time())
         metrics["public_type_shadow"] = public_type_shadow.metrics(db, START, END, time.time())
         metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
+        metrics["public_source_reviews"] = public_source_review.metrics(db, START, END, time.time())
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
         metrics["public_replay_delivery"] = replay_recheck.delivered_replay_ratings(db, START, END, time.time())
@@ -713,7 +716,7 @@ def assigned_process(post, log, trial, mode, arm, corpus, *, assess_draft=None):
 
 def remember(
     db, mode, post, trial, result, work_key=None, assignment=None, learn=False,
-    *, shadow_pending=False, quality_image_retry=False, scope_parent_digest=None,
+    *, shadow_pending=False, quality_image_retry=False, scope_parent_digest=None, source_review_audit=None,
 ):
     initial, alternate, arm, decision = result
     post_id = post.post.post_id
@@ -770,6 +773,8 @@ def remember(
                     "INSERT OR IGNORE INTO public_unpaired_gaps(generation,post,initial) VALUES(?,?,?)",
                     (trial.generation, post_id, initial.outcome),
                 )
+        if mode == "public" and trial.phase == public_source_review.PHASE:
+            public_source_review.finish(db, post_id, decision, source_review_audit)
         if mode == "public" and trial.phase == public_scope_revision.PHASE:
             db.execute("""INSERT INTO public_scope_revisions(model,post,generation,parent_digest,outcome,drafted,score)
                 VALUES(?,?,?,?,?,?,?) ON CONFLICT(model,post) DO UPDATE SET outcome=excluded.outcome,
@@ -1028,6 +1033,8 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
     if getattr(args, "public_fresh_reach", False) and not args.public_corpus and now < END:
         missing.update(r[0] for r in public_fresh_reach.pending_searches(db, args.model, now))
         missing.update(r[0] for r in public_fresh_reach.candidates(db, args.model, now))
+    if getattr(args, "public_source_review", False) and not args.public_corpus and now < END:
+        missing.update(public_source_review.candidates(db, args.model, now))
     missing.update(replay_recheck.pending_public_revisions(
         db, args.model, getattr(args, "public_revision_inputs", {}), now))
     if trait := getattr(args, "public_revision_criterion", None):
@@ -1356,6 +1363,51 @@ def recheck_image_query(db, args, posts, assess_draft, *, legacy_citation=False)
     trial = rsi.Trial(generation, args.model, policy, "", phase)
     remember(db, "public", post, trial, (draft, None, arm, draft), "public/" + args.model + "/" + phase)
     record(args.log, event=phase, post_id=post.post.post_id, generation=generation, outcome=draft.outcome)
+    if draft.outcome == "positive":
+        flush(db, args.log, "public")
+    return 1
+
+
+def run_source_review(db, args, posts, assess_draft):
+    now = time.time()
+    if now >= END:
+        return 0
+    visible = {p.post.post_id: p for p in posts if 0 <= now - p.post.created_at.timestamp() < public_source_review.LIMIT}
+    if not visible:
+        return 0
+    cases = public_source_review.candidates(db, args.model, now)
+    parent = next((p for pid, p in cases.items() if pid in visible), None)
+    if parent is None:
+        return 0
+    arm = public_source_review.assign(db, args.model, parent, now, START)
+    if arm is None:
+        return 0
+    post = visible[parent.post]
+    deadline = min(END, post.post.created_at.timestamp() + public_source_review.LIMIT)
+    phase = public_source_review.PHASE
+    path = phase + "/" + arm
+    prior = ProposedMisleadingNote(post_id=parent.post, note_text=parent.text, misleading_tags=[])
+    policy = rsi.ResearchStrategy(instruction="", use_attached_media=True, open_citations=True).encode()
+    audit = (None, None, None)
+    draft = Draft("expired")
+    if time.time() < deadline:
+        try:
+            draft = assess_draft(post, args.log, policy, rejected=prior, mode="public", revision_source_scope=arm,
+                                 require_changed_text=True, trace_stage=path)
+            audit = (draft.score, None, None)
+            draft, audit = public_source_review.gate(post, parent, arm, draft, set(args.public_scope_publisher or ()),
+                                                    partial(evaluate, args.log))
+        except Exception as exc:  # A failed optional lookup consumes the reserved search.
+            record(args.log, event=phase + "_error", post_id=parent.post, error=type(exc).__name__)
+            draft = Draft("error", generated=draft.generated)
+    if time.time() >= deadline:
+        draft = Draft("expired", generated=draft.generated)
+    trial = rsi.Trial(parent.generation, args.model, policy, "", phase)
+    remember(db, "public", post, trial, (draft, None, path, draft), "public/" + args.model + "/" + phase,
+             learn=getattr(args, "learn_from_feedback", False), source_review_audit=audit)
+    record(args.log, event=phase, post_id=parent.post, arm=arm, parent_digest=parent.digest,
+           parent_score=parent.score, outcome=draft.outcome, first_score=audit[0], new_url=audit[1],
+           evidence=audit[2], score=draft.score)
     if draft.outcome == "positive":
         flush(db, args.log, "public")
     return 1
@@ -1855,6 +1907,8 @@ def batch(db, args):
             if spare > 0:
                 public_post_priority.assess_pending(db, args.model, time.time(), args.log)
                 spare -= run_priority_search(db, args, posts, assess_draft, audit=reader_allocation)
+        if spare > 0 and getattr(args, "public_source_review", False):
+            spare -= run_source_review(db, args, posts, assess_draft)
         if shadow_enabled and spare > 0 and available == len(candidates):
             job = args.record_shadow_job
             if job is not None and job.done():
@@ -1909,6 +1963,8 @@ def run(args):
         initialize(db)
         if (args.public_type_fit and getattr(args, "public_reader_priority", False)) or getattr(args, "public_fresh_reach", False):
             public_post_priority.restore_first_outcomes(db, args.model, time.time(), args.log)
+        if getattr(args, "public_source_review", False) and args.publish_when_admitted and not args.public_corpus:
+            public_source_review.activate(db, args.model, time.time())
         args.public_revision_criterion = None
         if args.publish_when_admitted and not args.public_corpus and (study := getattr(args, "public_revision_study", None)):
             from replay_public_revisions import frozen_public_trait
@@ -1990,6 +2046,7 @@ def run(args):
             public_priority_tiebreak=getattr(args, "public_priority_tiebreak", False),
             public_quote_priority=getattr(args, "public_quote_priority", False),
             public_reader_priority=bool(args.public_type_fit and getattr(args, "public_reader_priority", False)),
+            public_source_review=getattr(args, "public_source_review", False),
             public_fresh_reach=getattr(args, "public_fresh_reach", False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             public_record_shadow=getattr(args,"public_record_shadow",False),
@@ -2079,6 +2136,8 @@ if __name__ == "__main__":
     parser.add_argument("--public-scope-publisher", action="append", metavar="HOST",
                         help="Test deleting an unsupported opening on withheld retries using directly retrieved cited X posts and these HTTPS publisher hosts.")
     parser.add_argument("--public-type-study", type=Path, help="Record frozen claim-type forecasts on new public posts in shadow.")
+    parser.add_argument("--public-source-review", action="store_true",
+                        help="Use spare capacity to compare original-only and expanded citations on timely rejected drafts.")
     parser.add_argument("--public-fresh-reach", action="store_true",
                         help="Prioritize equal-evidence fresh high-reach posts and test an additional search on unresolved cases.")
     parser.add_argument("--public-reader-priority", action="store_true",
