@@ -227,13 +227,15 @@ def finish(db, post, draft):
     )
 
 
-def metrics(db, start, end, now):
+def intake_metrics(db, start, end, now):
     first_poll = db.execute(
         "SELECT value FROM state WHERE key='fresh_reach_polling_since'"
     ).fetchone()
     since = float(first_poll[0]) if first_poll else None
     intake = defaultdict(lambda: defaultdict(Counter))
     by_signal = defaultdict(lambda: defaultdict(Counter))
+    hot_posts = defaultdict(lambda: defaultdict(Counter))
+    minutes_left = defaultdict(list)
     for (
         seen,
         created,
@@ -247,13 +249,13 @@ def metrics(db, start, end, now):
     ) in db.execute(
         """
         SELECT i.seen_at,i.created,i.impressions,h.observed,a.drafted,s.stage,s.note_id,r.rating,w.rating
-        FROM public_feed_impressions i LEFT JOIN public_early_reach h USING(post)
+        FROM public_feed_impressions i LEFT JOIN public_early_reach h ON h.post=i.post AND h.observed<=?
         LEFT JOIN (SELECT post,max(drafted) drafted FROM public_attempts GROUP BY post) a USING(post)
         LEFT JOIN submissions s ON s.post=i.post AND s.mode='public'
-        LEFT JOIN public_rating_receipts r ON r.note_id=s.note_id AND r.post=s.post AND r.digest=s.draft_digest AND r.age_hours=72
-        LEFT JOIN public_rating_receipts w ON w.note_id=s.note_id AND w.post=s.post AND w.digest=s.draft_digest AND w.age_hours=168
-        WHERE i.seen_at<?""",
-        (end,),
+        LEFT JOIN public_rating_receipts r ON r.note_id=s.note_id AND r.post=s.post AND r.digest=s.draft_digest AND r.age_hours=72 AND s.at+r.observed_age<=?
+        LEFT JOIN public_rating_receipts w ON w.note_id=s.note_id AND w.post=s.post AND w.digest=s.draft_digest AND w.age_hours=168 AND s.at+w.observed_age<=?
+        WHERE i.seen_at<? AND i.seen_at<=?""",
+        (now, now, now, end, now),
     ):
         period = "before_scoring" if seen < start else "scoring_window"
         age = seen - created
@@ -308,8 +310,35 @@ def metrics(db, start, end, now):
             "crh_168h": int(week == "CRH"),
         }
         intake[period][age_band + "/" + reach].update(counts)
+        if age_band == "under_4h":
+            if reach == "100k_plus":
+                signal, observed = "already_high", seen
+            elif crossed is not None and seen <= crossed < created + FRESH:
+                signal = "grew_to_high" if impressions is not None else "unknown_initial_count"
+                observed = crossed
+            else:
+                signal = None
+            if signal is not None:
+                cell = hot_posts[period][signal]
+                cell.update({k: counts[k] for k in (
+                    "arrivals", "attempted", "drafted", "confirmed",
+                    "confirmed_before_4h_with_observed_100k", "rated_72h", "crh_72h", "rated_168h", "crh_168h",
+                )})
+                minutes_left[period, signal].append((created + FRESH - observed) / 60)
         if 0 < age < FRESH and impressions is not None and 0 <= impressions < HIGH:
             by_signal[period][intake_signal(impressions, age)].update(counts)
+    return {
+        "early_reach_polling_since": since,
+        "by_first_observation": dict(intake),
+        "by_first_observation_signal": dict(by_signal),
+        "observed_high_before_4h": {
+            period: {signal: {**c, "median_minutes_until_4h": median(minutes_left[period, signal])}
+                     for signal, c in cells.items()} for period, cells in hot_posts.items()
+        },
+    }
+
+
+def metrics(db, start, end, now):
     arms = defaultdict(Counter)
     # Read-only reports can use archives taken before the new entry groups existed.
     columns = {r[1] for r in db.execute("PRAGMA table_info(public_reach_trials)")}
@@ -372,10 +401,8 @@ def metrics(db, start, end, now):
         totals[key].update(counts)
         by_entry[key][entry] = counts
     return {
-        "early_reach_polling_since": since,
+        **intake_metrics(db, start, end, now),
         "after_publication": after_publication(db, start, end, now),
-        "by_first_observation": dict(intake),
-        "by_first_observation_signal": dict(by_signal),
         "trial": [
             {"model": m, "period": p, "arm": a, **c, "by_entry": by_entry[m, p, a]}
             for (m, p, a), c in sorted(totals.items())

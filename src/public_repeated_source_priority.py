@@ -53,7 +53,7 @@ PROMPT = (
 )
 
 
-def screen_batch(cases, model):
+def screen_batch(cases, model, *, prompt=PROMPT):
     data = {str(i): x for i, x in enumerate(cases)}
     choices = {
         k: ["none", *(str(i) for i in range(len(v["records"])))]
@@ -66,7 +66,7 @@ def screen_batch(cases, model):
         "additionalProperties": False,
     }
     result = get_grok_search_json_response(
-        PROMPT + "\n" + json.dumps(data, ensure_ascii=False),
+        prompt + "\n" + json.dumps(data, ensure_ascii=False),
         schema,
         search=False,
         model_override=model,

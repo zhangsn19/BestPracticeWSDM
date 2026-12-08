@@ -245,6 +245,12 @@ if __name__ == "__main__":
                         report["original_post_reach_after_publication"] = after_publication(
                             db, START, END, datetime.now(UTC).timestamp()
                         )
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='public_early_reach'").fetchone():
+                        from public_fresh_reach import intake_metrics
+
+                        report["observed_high_before_4h"] = intake_metrics(
+                            db, START, END, datetime.now(UTC).timestamp()
+                        )["observed_high_before_4h"]
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='public_reach_readings'").fetchone():
                         from public_reach_pace import forecasts
 

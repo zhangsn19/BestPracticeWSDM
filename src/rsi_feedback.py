@@ -437,6 +437,9 @@ def operational(directory, mode):
             ("fresh-revision-source-scope", ("model", "selection", "groups", "ages_at_replay", "endpoint", "limits")),
             ("public-event-updates", ("release", "model", "decision_evidence", "limits")),
             ("public-record-omissions-complete", ("snapshot", "model", "silence_vs_explicit_record", "method", "limits")),
+            ("public-recent-sources", ("snapshot", "periods", "peer_72h", "method", "limits")),
+            ("public-recent-source-retrieval", ("snapshot", "model", "population", "groups", "limits")),
+            ("public-recent-source-team", ("at", "generation", "intake", "pairs", "limits")),
             ("omission-clause-prechecks", ("selected", "by_stage", "recovered_candidate", "limits")),
             ("public-game-results", ("snapshot", "model", "decision_evidence", "limits")),
             ("public-game-fixture-holdout", ("snapshot", "model", "decision_evidence", "limits")),
@@ -1118,6 +1121,15 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                     f"{row.get('CRH_168h', 0)} CRH across {row.get('mature_assigned_168h', 0)} mature assignments."
                 )
         fresh_reach = receipts.get("public_fresh_reach", {})
+        for period, cells in fresh_reach.get("observed_high_before_4h", {}).items():
+            for signal, c in cells.items():
+                lines.append(
+                    f"Observed 100,000 original-post impressions before age four hours ({period}, {signal}). "
+                    f"{c['attempted']} of {c['arrivals']} posts researched, {c['drafted']} drafted, "
+                    f"{c['confirmed_before_4h_with_observed_100k']} published within the window after observation. "
+                    f"Median time remaining {c['median_minutes_until_4h']:.0f} minutes. "
+                    f"Same-text CRH at 72h {c['crh_72h']} of {c['rated_72h']} observed."
+                )
         for period, signals in fresh_reach.get("by_first_observation_signal", {}).items():
             for label, c in signals.items():
                 lines.append(

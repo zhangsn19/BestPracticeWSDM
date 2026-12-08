@@ -87,7 +87,7 @@ def related_sources(contexts, seeds, eligible):
     return candidates
 
 
-def assess_links(post, links, base, log, seed):
+def assess_links(post, links, base, log, seed, *, mode="test", model=None):
     pid = post.post.post_id
     guidance = base.instruction + "\n" + GUIDANCE
     hints = {
@@ -99,7 +99,9 @@ def assess_links(post, links, base, log, seed):
         arms.reverse()
     drafts = {
         arm: assess(
-            post, log, replace(base, instruction=hints[arm]).encode(), mode="test"
+            post, log, replace(base, instruction=hints[arm]).encode(), mode=mode,
+            research_model=model,
+            trace_stage="recent_source/" + arm if mode == "public" else None,
         )
         for arm in arms
     }

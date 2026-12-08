@@ -185,6 +185,14 @@ class PriorityTests(TestCase):
             (3, 2, 1),
         )
         self.assertEqual(low["confirmed_missing_publication_age"], 1)
+        hot = reach.intake_metrics(self.db, compete.START, compete.END, self.now + 14400)[
+            "observed_high_before_4h"
+        ]["before_scoring"]
+        self.assertEqual((hot["already_high"]["arrivals"], hot["grew_to_high"]["arrivals"]), (2, 2))
+        self.assertEqual(hot["grew_to_high"]["confirmed_before_4h_with_observed_100k"], 1)
+        self.assertAlmostEqual(hot["grew_to_high"]["median_minutes_until_4h"], (14400 - 105) / 60)
+        at_arrival = reach.intake_metrics(self.db, compete.START, compete.END, self.now)
+        self.assertNotIn("grew_to_high", at_arrival["observed_high_before_4h"]["before_scoring"])
         forecast = reach.metrics(self.db, compete.START, compete.END, self.now + 14400)[
             "by_first_observation_signal"
         ]["before_scoring"]["neither"]
