@@ -11,6 +11,7 @@ from urllib.parse import urldefrag
 
 import public_image_query
 import rsi
+import rsi_feedback
 from iterate import record
 from note_writer.source_records import citation_links
 from note_writer.write_note import (
@@ -253,6 +254,7 @@ def run(
     reader_query=False,
     recheck_shadows=False,
     quality_images=False,
+    learn=False,
 ):
     now = time.time()
     if now >= end:
@@ -403,6 +405,16 @@ def run(
                             ),
                         ).rowcount
                         == 1
+                    )
+                verified_negative = (
+                    outcome == "nonpositive" and draft.note is not None
+                    and draft.note.post_id == pid and draft.score is not None
+                    and math.isfinite(draft.score) and draft.score <= 0
+                )
+                if learn and (queued or verified_negative):
+                    trial = rsi.Trial(generation, model, policy, "", TRIAL)
+                    rsi_feedback.remember_examples(
+                        db, "public", post, trial, (draft, None, arm, draft)
                     )
             record(
                 log,

@@ -5,6 +5,7 @@ import base64
 import os
 import sqlite3
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
@@ -22,6 +23,8 @@ from cnapi.get_api_eligible_posts import (
 )
 from compete import assess
 from iterate import record
+from public_evidence_retry import source_evidence
+from public_image_query import policies_for
 
 
 @dataclass(frozen=True)
@@ -134,11 +137,11 @@ def stills(clip):
         return tuple(frames)
 
 
-def visible_clips(eligible, pages):
+def visible_clips(eligible, pages, *, test_mode=True):
     matches = {}
     cursor = None
     for _ in range(pages):
-        raw = _fetch_posts_eligible_for_notes(100, True, cursor)
+        raw = _fetch_posts_eligible_for_notes(100, test_mode, cursor)
         includes = raw.get("includes") or {}
         media = {m["media_key"]: m for m in includes.get("media", [])}
         refs = {r["id"]: r for r in includes.get("tweets", [])}
@@ -158,32 +161,45 @@ def visible_clips(eligible, pages):
 
 
 def replay(args):
+    mode = "public" if args.public else "test"
     with sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True) as db:
         eligible = {
             p
             for (p,) in db.execute(
                 """SELECT post FROM work WHERE mode=? AND retry_at IS NULL
-               EXCEPT SELECT post FROM submissions WHERE mode='test'""",
-                ("test/" + args.model,),
+               EXCEPT SELECT post FROM submissions WHERE mode=?""",
+                (mode + "/" + args.model, mode),
             )
         }
-        trial = rsi.latest_trial(db, args.model)
+        trial = rsi.latest_trial(db, args.model, mode)
         if not trial:
-            raise ValueError("No qualification experiment for this model")
+            raise ValueError(f"No {mode} experiment for this model")
         generation = trial.generation
     policy = trial.serving_policy
-    matches = visible_clips(eligible, args.pages)
+    if args.only_post:
+        eligible.intersection_update(args.only_post)
+    matches = visible_clips(eligible, args.pages, test_mode=not args.public)
+    if args.public:
+        now = time.time()
+        matches = {
+            p: v
+            for p, v in matches.items()
+            if 0 <= now - v[0].post.created_at.timestamp() < 8 * 3600
+        }
+        policy = policies_for(policy)["image_plan"]
     chosen = sorted(
         matches, key=lambda p: sha256((args.seed + "/" + p).encode()).digest()
     )[: args.posts]
     args.log.parent.mkdir(parents=True, exist_ok=True)
-    args.log.touch(exist_ok=False)
+    args.log.touch(mode=0o600, exist_ok=False)
     record(
         args.log,
         event="video_replay_started",
         eligible=len(matches),
         selected=len(chosen),
         model=args.model,
+        mode=mode,
+        requested=args.only_post,
     )
 
     def compare(pid):
@@ -209,10 +225,29 @@ def replay(args):
         arms = [("poster", poster), ("frames", poster + frames)]
         if sha256(pid.encode()).digest()[0] % 2:
             arms.reverse()
-        outcomes = {
-            arm: assess(item, args.log, policy, image_inputs=images).outcome
+        drafts = {
+            arm: assess(item, args.log, policy, image_inputs=images, mode=mode)
             for arm, images in arms
         }
+        outcomes = {arm: d.outcome for arm, d in drafts.items()}
+        if args.public:
+            record(
+                args.log,
+                event="public_video_drafts",
+                post_id=pid,
+                clip_role=clip.role,
+                clip_seconds=clip.seconds,
+                arms={
+                    arm: {
+                        "outcome": d.outcome,
+                        "score": d.score,
+                        "text": d.note.note_text if d.note else None,
+                        "cites_search_result": source_evidence(d)[1],
+                        "all_citations_opened": d.all_citations_opened,
+                    }
+                    for arm, d in drafts.items()
+                },
+            )
         record(args.log, event="video_pair", post_id=pid, **outcomes)
         return outcomes["poster"], outcomes["frames"]
 
@@ -220,10 +255,10 @@ def replay(args):
         results = list(pool.map(compare, chosen))
     record(
         args.log,
-        event="design_replay_result",
+        event="public_video_result" if args.public else "design_replay_result",
         parent_generation=generation,
         dimension="sampled_video_frames",
-        sample="Completed, unsubmitted test posts with an X-hosted MP4 of 3–180s and a poster.",
+        sample=f"Completed, unsubmitted {mode} posts with an X-hosted MP4 of 3–180s and a poster.",
         candidate_policy="Add three labeled video stills to the same poster for research and independent verification.",
         selected=len(chosen),
         **rsi.tally(results),
@@ -235,6 +270,12 @@ if __name__ == "__main__":
     parser.add_argument("--db", type=Path, default=Path(".run/competition.sqlite3"))
     parser.add_argument("--log", type=Path, required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument(
+        "--public",
+        action="store_true",
+        help="Test current formal arrivals under eight hours with the image search policy",
+    )
+    parser.add_argument("--only-post", action="append", default=[])
     parser.add_argument(
         "--posts", type=int, choices=range(1, 101), default=12, metavar="1..100"
     )

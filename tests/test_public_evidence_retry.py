@@ -3,6 +3,7 @@ import sqlite3
 import time
 from argparse import Namespace
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -10,7 +11,9 @@ from unittest.mock import Mock, call, patch
 
 import compete
 import public_evidence_retry as retry
+import replay_fresh_revisions
 import rsi
+import rsi_feedback
 from data_models import Post, PostWithContext, ProposedMisleadingNote
 
 
@@ -67,6 +70,101 @@ class PublicEvidenceRetryTests(TestCase):
         )
         self.db.execute("INSERT INTO public_attempts VALUES(0,?,1)", (pid,))
         rsi.observe(self.db, trial, pid, original, shadow)
+
+    def test_scored_retry_retains_exact_parent_for_feedback(self):
+        ids = ("231", "232", "233")
+        for pid in ids:
+            self.seed(pid)
+        values = {"231": -0.5, "232": float("nan"), "233": -0.8}
+
+        def assess(post, *_args, **_kwargs):
+            pid = post.post.post_id
+            note = self.note("wrong" if pid == "233" else pid)
+            return compete.Draft("nonpositive", note, values[pid], generated=True)
+
+        send = Mock()
+        retry.run(
+            self.db,
+            "fixture",
+            [self.post(p) for p in ids],
+            len(ids),
+            self.args.log,
+            assess,
+            send,
+            compete.START,
+            compete.END,
+            learn=True,
+        )
+        rows = [
+            tuple(r)
+            for r in self.db.execute(
+                "SELECT post,draft,digest,score,selected FROM learning_examples WHERE mode='public'"
+            )
+        ]
+        draft = self.note("231").note_text
+        self.assertEqual(
+            rows, [("231", draft, sha256(draft.encode()).hexdigest(), -0.5, 0)]
+        )
+        send.assert_not_called()
+
+    def test_replay_can_select_the_exact_rejected_rewrite_of_a_skipped_post(self):
+        pid = "241"
+        post = self.post(pid)
+        original = self.note(pid)
+        revised = original.model_copy(
+            update={
+                "note_text": "The 2011 register records the opening. https://example.org/register"
+            }
+        )
+        assess = Mock(
+            side_effect=[
+                compete.Draft("nonpositive", original, -3),
+                compete.Draft("nonpositive", revised, -1),
+            ]
+        )
+        result = compete.process(
+            post, self.args.log, self.trial, False, "public", assess_draft=assess
+        )
+        self.assertEqual(result[-1].outcome, "skipped")
+        self.assertIsNone(result[-1].note)
+        rsi_feedback.remember_examples(self.db, "public", post, self.trial, result)
+        for p in (pid, "242"):
+            self.db.execute(
+                "INSERT INTO public_feed_impressions VALUES(?,?,?,100000)",
+                (p, self.now, self.now - 3600),
+            )
+        events = [
+            {
+                "event": "draft_attempt",
+                "mode": "public",
+                "post_id": p,
+                "outcome": "nonpositive",
+                "verified": True,
+                "draft_hash": sha256(n.note_text.encode()).hexdigest(),
+                "score": s,
+            }
+            for p, n, s in (
+                (pid, original, -3),
+                (pid, revised, -1),
+                ("242", original, -2),
+            )
+        ]
+        plan = replay_fresh_revisions.freeze(self.db, events, {pid: post}, "fixture", 5)
+        self.assertEqual(
+            plan["coverage"]["high"],
+            {
+                "verified_without_positive": 2,
+                "with_exact_scored_parent": 1,
+                "with_parent_and_context": 1,
+                "selected": 1,
+            },
+        )
+        self.assertEqual(plan["rows"][0]["original"], revised.note_text)
+        self.assertFalse(
+            self.db.execute(
+                "SELECT 1 FROM learning_examples WHERE selected=1"
+            ).fetchone()
+        )
 
     @patch("compete.get_notes_written", return_value=[])
     @patch("compete.get_public_page")

@@ -1,5 +1,7 @@
 """Evidence and evaluation result for one competition research attempt."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 from data_models import ProposedMisleadingNote
@@ -14,3 +16,4 @@ class Draft:
     failed_evidence: str | None = None
     research_urls: tuple[str, ...] = ()
     all_citations_opened: bool = False
+    scored_revision: Draft | None = None

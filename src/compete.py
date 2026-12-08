@@ -24,11 +24,11 @@ import public_corpus
 import public_draft_ranker
 import public_evidence_retry
 import public_fresh_reach
-import public_reach_pace
 import public_image_query
 import public_media
 import public_post_priority
 import public_priority_ties
+import public_reach_pace
 import public_record_shadow
 import public_revision_trial
 import public_scope_revision
@@ -339,6 +339,7 @@ def sync(db, log, mode):
         metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
         metrics["public_revision_rechecks"] = replay_recheck.public_revision_results(db)
+        metrics["public_replay_delivery"] = replay_recheck.delivered_replay_ratings(db, START, END, time.time())
         metrics["public_image_query_rechecks"] = replay_recheck.public_revision_results(db, public_image_query.RECHECK)
         metrics["public_scope_revisions"] = public_scope_revision.results(db)
         metrics["public_citation_rechecks"] = replay_recheck.public_revision_results(db, public_image_query.CITATION_RECHECK)
@@ -679,18 +680,22 @@ def process(post, log, trial, paired, mode, *, assess_draft=None):
         if draft.outcome == "positive":
             return incumbent, challenger, arm, draft
     # Preserve the previous writer's one evidence-checked revision.
+    scored_revision = None
     for arm, draft in options:
         if draft.outcome == "nonpositive":
             hint = trial.challenger if arm == "challenger" else trial.incumbent
             revision = assess_draft(post, log, hint, rejected=draft.note, mode=mode)
             if revision.outcome == "positive" or revision.outcome == "error":
                 return incumbent, challenger, arm + "_revision", revision
+            if mode == "public" and revision.outcome == "nonpositive":
+                scored_revision = revision
             break
     return (
         incumbent,
         challenger,
         None,
-        Draft("error" if any(d.outcome == "error" for _, d in options) else "skipped"),
+        Draft("error" if any(d.outcome == "error" for _, d in options) else "skipped",
+              scored_revision=scored_revision),
     )
 
 
@@ -1826,6 +1831,7 @@ def batch(db, args):
             spare -= public_evidence_retry.run(
                 db, args.model, posts, min(args.workers, spare), args.log, assess_draft, flush, START, END,
                 reader_query=reader_query, recheck_shadows=recheck_shadows, quality_images=quality_images,
+                learn=getattr(args, "learn_from_feedback", False),
             )
         reserved = getattr(args, "public_revision_inputs", {})
         if reserved and spare > 0 and time.time() < END:

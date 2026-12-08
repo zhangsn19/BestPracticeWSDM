@@ -44,7 +44,7 @@ def remember_examples(db, mode, post, trial, result):
         context_parts["unavailable_reference_roles"] = [ref.relation for ref in unavailable]
     context = json.dumps(context_parts, ensure_ascii=False)
     selected = chosen.note.note_text if chosen.outcome == "positive" else None
-    for draft in (incumbent, challenger, chosen):
+    for draft in (incumbent, challenger, chosen, getattr(chosen, "scored_revision", None)):
         if (
             not draft
             or not draft.note
@@ -431,6 +431,9 @@ def operational(directory, mode):
             ("public-priority-replication", ("source_release", "status_release", "model", "fit", "fresh_sampled", "fresh_matched_at_seven_days", "limits")),
             ("public-reach-pace", ("frozen_utc", "eligible_posts", "known_followup", "exclusions", "groups", "endpoint", "limits")),
             ("public-early-reach-pairs", ("frozen_utc", "eligible_posts", "known_followup", "exclusions", "groups", "endpoint", "limits")),
+            ("fresh-revision-pairs", ("model", "selection", "groups", "ages_at_replay", "endpoint", "limits")),
+            ("fresh-revision-source-scope", ("model", "selection", "groups", "ages_at_replay", "endpoint", "limits")),
+            ("fresh-revision-timely", ("model", "selection", "groups", "ages_at_replay", "endpoint", "limits")),
             ("public-priority-participation", ("release", "ratings_shard", "reader_fit", "validation", "limits")),
             ("public-priority-participation-holdout", ("release", "ratings_shard", "reader_fit", "validation", "limits")),
             ("claim-resolution-rewrite", ("selected", "young_at_selection", "pairs", "hint")),

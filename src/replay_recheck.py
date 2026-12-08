@@ -8,11 +8,12 @@ from hashlib import sha256
 
 import research_trait
 import rsi
-from quality import rate, rating_label
+from quality import rate, rating_label, snowflake_timestamp
 from retry_yield import read_events
 
 PHASE = "replay_positive_recheck"
 PUBLIC_REVISION = "public_revision_recheck"
+FRESH_SOURCE_REVISION = "fresh_source_revision"
 
 
 def public_revision_inputs(db, model, path):
@@ -87,7 +88,16 @@ def pending_public_revisions(db, model, candidates, now, *, phase=PUBLIC_REVISIO
           AND (?<>? OR NOT EXISTS(SELECT 1 FROM public_revision_cases c WHERE c.post=i.post))
           AND NOT EXISTS(SELECT 1 FROM work r WHERE r.post=i.post AND r.mode=? AND (r.retry_at IS NULL OR r.retry_at>?))
           ORDER BY i.created,i.post""",
-        (key, *ids, now - 8 * 3600, now, phase, PUBLIC_REVISION, key + "/" + phase, now),
+        (
+            key,
+            *ids,
+            now - 8 * 3600,
+            now,
+            phase,
+            PUBLIC_REVISION,
+            key + "/" + phase,
+            now,
+        ),
     )
     return {pid: candidates[pid] for (pid,) in eligible}
 
@@ -121,6 +131,48 @@ def public_revision_results(db, phase=PUBLIC_REVISION):
         "exact_text_current_status": dict(statuses),
         "without_exact_receipt_text": len(confirmed) - sum(statuses.values()),
     }
+
+
+def delivered_replay_ratings(db, start, end, now):
+    result = public_revision_results(db, FRESH_SOURCE_REVISION)
+    groups = {}
+    prefix = FRESH_SOURCE_REVISION + "/"
+    rows = db.execute(
+        """
+        SELECT s.note_id,r.rating,r.observed_age,w.rating,w.observed_age FROM submissions s
+        LEFT JOIN public_rating_receipts r ON r.post=s.post AND r.note_id=s.note_id
+            AND r.digest=s.draft_digest AND r.age_hours=72
+        LEFT JOIN public_rating_receipts w ON w.post=s.post AND w.note_id=s.note_id
+            AND w.digest=s.draft_digest AND w.age_hours=168
+        WHERE s.mode='public' AND s.stage='confirmed' AND substr(s.arm,1,?)=?
+          AND s.note_id IS NOT NULL""",
+        (len(prefix), prefix),
+    )
+    for nid, early, early_age, week, week_age in rows:
+        if not str(nid).isascii() or not str(nid).isdecimal():
+            continue
+        published = snowflake_timestamp(nid)
+        if published > now or published >= end:
+            continue
+        period = "before_scoring" if published < start else "scoring_window"
+        group = groups.setdefault(
+            period, {"confirmed": 0, "72h": Counter(), "168h": Counter()}
+        )
+        group["confirmed"] += 1
+        for hours, rating, observed in ((72, early, early_age), (168, week, week_age)):
+            age = (now - published) / 3600
+            if observed is not None and published + observed > now:
+                rating = None
+            state = rating or (
+                "pending"
+                if age < hours
+                else "window_open"
+                if age < hours + 12
+                else "missing"
+            )
+            group[f"{hours}h"][state] += 1
+    result["by_publication_period"] = groups
+    return result
 
 
 def initialize(db):

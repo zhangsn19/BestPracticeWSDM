@@ -83,7 +83,7 @@ def sample(args):
     return [(matches[p], *drafts[p]) for p in ordered[: args.posts]]
 
 
-def compare_arms(post, rejected, original_score, log, arm_options, seed=""):
+def compare_arms(post, rejected, original_score, log, arm_options, seed="", *, retain_text=False):
     """Apply the same rewrite and verification gates and cache scores for identical text."""
     order = list(arm_options)
     if sha256((seed + post.post.post_id).encode()).digest()[0] % 2:
@@ -119,6 +119,10 @@ def compare_arms(post, rejected, original_score, log, arm_options, seed=""):
                 - set(URL_PATTERN.findall(rejected.note_text))
             ),
         }
+        if retain_text:
+            outcomes[arm]["draft_text"] = result.note.note_text if result.note else result.draft
+            if result.note:
+                outcomes[arm]["misleading_tags"] = [tag.value for tag in result.note.misleading_tags]
     return outcomes
 
 
