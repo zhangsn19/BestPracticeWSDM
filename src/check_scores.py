@@ -239,6 +239,14 @@ if __name__ == "__main__":
                 db = sqlite3.connect(args.history_db.resolve().as_uri() + "?mode=ro", uri=True)
                 try:
                     report["writer_status_history"] = public_status_history(db, include_notes=True)
+                    log = args.history_db.with_suffix(".jsonl")
+                    required = {"public_feed_impressions", "public_overage_observations"}
+                    present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if log.is_file() and required <= present:
+                        from public_feed_cadence import report as feed_cadence
+                        from retry_yield import read_events
+
+                        report["public_feed_cadence"] = feed_cadence(db, read_events(log), datetime.now(UTC).timestamp())
                     from public_early_replies import tracked_team
                     if (early_replies := tracked_team(db, args.history_db.parent, datetime.now(UTC).timestamp())) is not None:
                         report["public_early_reply_followup"] = early_replies

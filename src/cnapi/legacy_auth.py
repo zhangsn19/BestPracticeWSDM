@@ -10,10 +10,12 @@ from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
 
 import requests
 
+from cnapi.submission_error import POST_INELIGIBLE, SubmissionError
+
 ENV_KEYS = ("X_API_KEY", "X_API_KEY_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_TOKEN_SECRET")
 
 
-INELIGIBLE_DETAIL = "The post is ineligible to write a note via API call."
+INELIGIBLE_DETAIL = POST_INELIGIBLE
 
 
 class IneligibleEvaluationError(RuntimeError):
@@ -81,5 +83,11 @@ def request(args: list[str]) -> dict:
         if isinstance(problem, dict) and problem.get("detail") == INELIGIBLE_DETAIL:
             raise IneligibleEvaluationError("X Community Notes API returned HTTP 403 on an ineligible post")
     if not 200 <= response.status_code < 300:
+        if method == "POST" and path == "/2/notes":
+            try:
+                problem = response.json()
+            except ValueError:
+                problem = None
+            raise SubmissionError(response.status_code, problem, response.headers)
         raise RuntimeError(f"X Community Notes API returned HTTP {response.status_code}")
     return response.json()

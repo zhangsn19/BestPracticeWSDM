@@ -50,6 +50,7 @@ import score_outcomes
 import score_retry
 from check_scores import _evaluation_outcomes, get_notes_written
 from cnapi.get_api_eligible_posts import get_eligible_page, get_public_page
+from cnapi.submission_error import SubmissionError
 from cnapi.submit_note import submit_note
 from cnapi.xurl_util import check_xurl_ready
 from data_models import ProposedMisleadingNote
@@ -199,6 +200,8 @@ def recovery_results(db):
 
 
 def http_status(exc):
+    if isinstance(exc, SubmissionError):
+        return exc.status
     # oauth1 returns a sanitized status; xurl includes JSON error details on stdout.
     raw = str(exc) if not hasattr(exc, "stdout") else str(exc.stdout) + str(exc.stderr)
     match = re.search(
@@ -893,13 +896,17 @@ def finish_public_shadow(db, trial, post, result, shadow, public_window, learn):
 
 def flush(db, log, mode):
     now = time.time()
-    if now >= END or now < setting(db, "submit_after_" + mode, 0):
-        return
     if mode == "public":
+        with db:
+            db.execute("""UPDATE submissions SET stage='expired',body=NULL WHERE mode='public'
+                          AND stage='ready' AND created<=?""", (now-8*3600,))
         if now >= START or public_precheck_pilot.stopped(db):
             with db:
                 db.execute("UPDATE submissions SET stage='expired',body=NULL WHERE mode='public' AND arm=? AND stage='ready'",
                            (public_precheck_pilot.ARM,))
+    if now >= END or now < setting(db, "submit_after_" + mode, 0):
+        return
+    if mode == "public":
         # Count uncertain POST attempts too, until reconciled against the account.
         used = db.execute(
             """SELECT count(*) FROM submissions WHERE mode='public'
@@ -916,13 +923,6 @@ def flush(db, log, mode):
     if not row:
         return
     key = (mode, row["post"])
-    if mode == "public" and now - row["created"] >= 8 * 3600:
-        with db:
-            db.execute(
-                "UPDATE submissions SET stage='expired',body=NULL WHERE mode=? AND post=?",
-                key,
-            )
-        return
     note = ProposedMisleadingNote.model_validate_json(row["body"])
     with db:
         db.execute(
@@ -938,14 +938,27 @@ def flush(db, log, mode):
         status = http_status(exc)
         # A definite rejection is retryable when permission/quota returns. Ambiguous writes
         # remain 'sending' and are reconciled by sync(); never blindly repeat a POST.
+        problem = exc if isinstance(exc, SubmissionError) else None
+        details = {"problem_type": problem.problem} if problem and problem.problem else {}
         if status in (401, 403, 429):
-            delay = 900 if status == 429 else 1800
+            limited_to_post = bool(problem and problem.post_specific)
+            fallback = 900 if status == 429 else 1800
+            retry_at = (problem.retry_at if problem else None)
+            if retry_at is not None:
+                # Use X's own reset, with a one-second floor to avoid immediate repeat calls.
+                retry_at = max(time.time() + 1, retry_at)
+            else:
+                retry_at = time.time() + fallback
+            details.update(retry_scope="post" if limited_to_post else "account",
+                           retry_at=retry_at, server_wait=bool(problem and problem.retry_at is not None))
             with db:
                 db.execute(
                     "UPDATE submissions SET stage='ready',retry_at=? WHERE mode=? AND post=?",
-                    (now + delay, *key),
+                    (retry_at, *key),
                 )
-            save(db, "submit_after_" + mode, now + delay)
+                if not limited_to_post:
+                    db.execute("INSERT OR REPLACE INTO state VALUES(?,?)",
+                               ("submit_after_" + mode, json.dumps(retry_at)))
         elif status in (400, 404, 422):
             with db:
                 db.execute(
@@ -959,6 +972,7 @@ def flush(db, log, mode):
             post_id=row["post"],
             http_status=status,
             error=type(exc).__name__,
+            **details,
         )
         return
     with db:

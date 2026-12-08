@@ -1,6 +1,8 @@
 import json
+import subprocess
 from typing import Any, Dict
 
+from .submission_error import from_xurl
 from .xurl_util import run_xurl
 
 from data_models import ProposedMisleadingNote
@@ -35,4 +37,9 @@ def submit_note(
         json.dumps(payload),
     ]
 
-    return run_xurl(cmd, verbose_if_failed=verbose_if_failed)
+    try:
+        return run_xurl(cmd, verbose_if_failed=verbose_if_failed)
+    except subprocess.CalledProcessError as exc:
+        if (problem := from_xurl(exc.stdout)) is not None:
+            raise problem from exc
+        raise
