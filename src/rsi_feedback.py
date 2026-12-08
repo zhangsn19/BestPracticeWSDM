@@ -439,6 +439,7 @@ def operational(directory, mode):
             ("public-record-omissions-complete", ("snapshot", "model", "silence_vs_explicit_record", "method", "limits")),
             ("public-recent-sources", ("snapshot", "periods", "peer_72h", "method", "limits")),
             ("public-recent-source-retrieval", ("snapshot", "model", "population", "groups", "limits")),
+            ("public-broadcast-sources", ("checked_utc", "source_locator", "independent_clips", "draft_experiment", "limits")),
             ("public-reply-leads", ("frozen_utc", "model", "intake", "inputs", "highest_stage", "no_draft_initial", "windows", "paired_research", "limits")),
             ("public-reply-leads-additional", ("snapshot", "groups", "limits")),
             ("public-reply-leads-reference", ("snapshot", "mode", "model", "cohort", "groups", "limits")),
