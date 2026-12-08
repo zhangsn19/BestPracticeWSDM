@@ -335,6 +335,9 @@ def sync(db, log, mode):
                 metrics["public_slot_shadow"] = {"unavailable": type(exc).__name__}
         if log.is_file():
             metrics["public_reader_allocation"] = public_post_priority.allocation_checks(read_events(log), START)
+        from public_early_replies import tracked_team
+        if (early_replies := tracked_team(db, log.parent, time.time())) is not None:
+            metrics["public_early_reply_followup"] = early_replies
         metrics["public_reach_forecasts"] = public_reach_pace.forecasts(db, START, END, time.time())
         metrics["public_fresh_reach"] = public_fresh_reach.metrics(db, START, END, time.time())
         metrics["public_type_shadow"] = public_type_shadow.metrics(db, START, END, time.time())
