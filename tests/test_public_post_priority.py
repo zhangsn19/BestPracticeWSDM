@@ -684,6 +684,112 @@ class PriorityTests(TestCase):
         )
         self.assertEqual(early_grade()["mature_nmr"], 1)
 
+    def test_singletons_from_different_pools_share_one_spare_search(self):
+        posts = [self.arrive(str(i), 2) for i in range(4)]
+        self.db.execute("DELETE FROM public_evidence_retry WHERE post IN ('0','3')")
+        for i in range(4):
+            pid = str(i)
+            priority.remember_first_outcome(self.db, "test", pid, "NOT ENOUGH EVIDENCE")
+            self.db.execute(
+                """INSERT INTO public_type_shadow(post,fit,model,weights,status,score,judged)
+                   VALUES(?,'fit','test','{}','scored',?,?)""",
+                (pid, (i % 2) / 2, self.now + (i == 1)),
+            )
+
+        def reserve(visible, at, audit):
+            return priority.next_trial(
+                self.db,
+                "test",
+                visible,
+                at,
+                compete.START,
+                1,
+                "recipe",
+                reader_fit="fit",
+                audit=audit,
+            )
+
+        visible = {p.post.post_id for p in posts[:2]}
+        audit = {}
+        self.assertIsNone(reserve(visible, self.now, audit))
+        self.assertEqual(
+            (audit["route"], audit["visible_missing_forecast"]), ("no_eligible_pair", 1)
+        )
+        self.assertEqual(
+            (audit["young_unresolved"], audit["visible_unresolved"]), (4, 2)
+        )
+        first = reserve(visible, self.now + 1, audit)
+        self.assertEqual(audit["reader_preference"], "later")
+        self.assertEqual(first[1], "1" if first[2] == "mixed_reader" else "0")
+        self.assertEqual(first, reserve(visible, self.now + 2, audit))
+        self.assertEqual(audit["route"], "resumed")
+        priority.finish(self.db, first[1], compete.Draft("NOT ENOUGH EVIDENCE"))
+        second = reserve({"2", "3"}, self.now + 3, audit)
+        self.assertEqual({first[2], second[2]}, set(priority.MIXED_ARMS))
+        self.assertEqual(second[1], "3" if second[2] == "mixed_reader" else "2")
+        priority.finish(self.db, second[1], compete.Draft("NOT ENOUGH EVIDENCE"))
+        self.assertIsNone(reserve(visible | {"2", "3"}, self.now + 4, {}))
+        selected = next(
+            r
+            for r in priority.metrics(
+                self.db, compete.START, compete.END, self.now + 190 * 3600
+            )
+            if r["rule"] == "mixed-evidence-gap/fit"
+        )
+        for arm in priority.MIXED_ARMS:
+            cell = selected["extra_search"][arm]
+            self.assertEqual(
+                (
+                    cell["assigned"],
+                    cell["mature_assigned"],
+                    cell["at_seven_days"]["mature_slots"],
+                ),
+                (1, 1, 1),
+            )
+
+    def test_reader_poll_denominators_ignore_disabled_and_distinguish_old_polls(self):
+        def page(n, **kwargs):
+            return {
+                "event": "public_page",
+                "at": "2026-12-06T10:00:00+00:00",
+                "eligible": n,
+                **kwargs,
+            }
+
+        enabled = {
+            "event": "started",
+            "model": "test",
+            "public_reader_priority": True,
+            "public_type_fit": "fit",
+        }
+        audit = {
+            "route": "assigned",
+            "reader_preference": "later",
+            "young_unresolved": 3,
+            "visible_unresolved": 2,
+            "visible_missing_forecast": 0,
+            "visible_missing_level": 0,
+            "usable_retry": 1,
+            "usable_first_gap": 1,
+        }
+        events = [
+            page(5),
+            enabled,
+            page(1),
+            page(0, reader_allocation=audit),
+            page(2, reader_allocation={"route": "no_spare_capacity"}),
+            page(0, reader_allocation={"route": "resumed"}),
+            {"event": "started"},
+            page(7),
+        ]
+        (row,) = priority.allocation_checks(events, compete.START)
+        self.assertEqual(
+            (row["polls"], row["unaudited_polls"], row["pool_checks"]), (4, 1, 1)
+        )
+        self.assertEqual(row["assigned_reader_preference"], {"later": 1})
+        self.assertEqual(row["fresh_candidates_per_poll"], {"0": 2, "1": 1, "2": 1})
+        self.assertEqual(row["polls_with_off_page_candidates"], 1)
+
     def test_fetch_resumes_reserved_search_and_finds_eligible_gap_partner(self):
         posts = [self.arrive(str(i), 2) for i in range(4)]
         self.db.execute("DELETE FROM public_evidence_retry")

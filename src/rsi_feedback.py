@@ -1054,6 +1054,14 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                         f"and {cell.get('confirmed', 0)} confirmed. Mature CRH: {cell.get('mature_crh', 0)} "
                         f"across {cell.get('mature_slots', 0)} slots, with {cell.get('mature_unknown', 0)} unknown."
                     )
+        for row in receipts.get("public_reader_allocation", []):
+            if row["model"] == model:
+                lines.append(
+                    f"Reader selection ({row['period']}, fit {row['fit'][:12]}) saw "
+                    f"{row['polls']} completed polls, including {row['unaudited_polls']} before slot auditing. "
+                    f"Audited slot decisions: {dict(row['route'])}. "
+                    f"Frozen reader preference on new assignments: {dict(row['assigned_reader_preference'])}."
+                )
         for cohort in receipts.get("public_post_priority", []):
             if cohort["model"] != model:
                 continue
@@ -1067,7 +1075,7 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                     "outcomes remain unknown."
                 )
             for arm in ("tie_fifo", "tie_ranked", "quote_original", "quote_context", "reader_fifo", "reader_ranked",
-                        "gap_fifo", "gap_reader"):
+                        "gap_fifo", "gap_reader", "mixed_fifo", "mixed_reader"):
                 count = cohort.get("extra_search", {}).get(arm, {})
                 if count.get("assigned"):
                     lines.append(

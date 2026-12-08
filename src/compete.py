@@ -327,6 +327,8 @@ def sync(db, log, mode):
                 )
             except (OSError, KeyError, TypeError, ValueError) as exc:
                 metrics["public_slot_shadow"] = {"unavailable": type(exc).__name__}
+        if log.is_file():
+            metrics["public_reader_allocation"] = public_post_priority.allocation_checks(read_events(log), START)
         metrics["public_type_shadow"] = public_type_shadow.metrics(db, START, END, time.time())
         metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())
@@ -1005,9 +1007,11 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
         missing.update(row[1] for row in public_post_priority.pending_trials(db, args.model, now))
         fit = getattr(args, "public_type_fit", None)
         if fit and getattr(args, "public_reader_priority", False):
-            gaps = {row[0] for row in public_post_priority.first_gap_candidates(db, args.model, fit[0], now)}
-            if len(gaps) >= 2 and sum(p.post.post_id in gaps for p in head) < 2:
-                missing.update(gaps)
+            candidates = list(public_post_priority.research_candidates(db, args.model, fit[0], now))
+            listed = {post.post.post_id for post in head}
+            if (public_post_priority.has_research_pair(candidates)
+                    and not public_post_priority.has_research_pair([c for c in candidates if c.post in listed])):
+                missing.update(c.post for c in candidates if public_post_priority.usable(c))
     missing.update(replay_recheck.pending_public_revisions(
         db, args.model, getattr(args, "public_revision_inputs", {}), now))
     if trait := getattr(args, "public_revision_criterion", None):
@@ -1358,13 +1362,15 @@ def run_scope_revision(db, args, posts):
     return 1
 
 
-def run_priority_search(db, args, posts, assess_draft):
+def run_priority_search(db, args, posts, assess_draft, *, audit=None):
     now = time.time()
     if now >= END:
         return 0
     visible = {p.post.post_id: p for p in posts if 0 <= now - p.post.created_at.timestamp() < 8*3600}
     serving = rsi.latest_trial(db, args.model, "public")
     if not serving or not visible:
+        if audit is not None:
+            audit["route"] = "no_serving_policy" if not serving else "no_visible_young_posts"
         return 0
     fit = getattr(args, "public_type_fit", None)
     trial = public_post_priority.next_trial(
@@ -1373,6 +1379,7 @@ def run_priority_search(db, args, posts, assess_draft):
         break_tie=public_priority_ties.live_choice if getattr(args, "public_priority_tiebreak", False) else None,
         compare_quotes=getattr(args, "public_quote_priority", False),
         reader_fit=fit[0] if fit and getattr(args, "public_reader_priority", False) else None,
+        audit=audit,
     )
     if trial is None:
         return 0
@@ -1773,6 +1780,7 @@ def batch(db, args):
                 repeat_page=repeat_page,
                 following=bool(cursor),
             )
+    reader_allocation = None
     reader_query = getattr(args, "public_reader_query_retry", False)
     recheck_shadows = getattr(args, "public_shadow_recheck", False)
     if mode == "public" and not args.public_corpus and time.time() < END:
@@ -1799,9 +1807,12 @@ def batch(db, args):
             spare -= recheck_image_query(db, args, posts, assess_draft, legacy_citation=True)
         if spare > 0 and getattr(args, "public_scope_publisher", None) and time.time() < END:
             spare -= run_scope_revision(db, args, posts)
-        if post_priority and spare > 0 and time.time() < END:
-            public_post_priority.assess_pending(db, args.model, time.time(), args.log)
-            spare -= run_priority_search(db, args, posts, assess_draft)
+        if post_priority and time.time() < END:
+            if getattr(args, "public_reader_priority", False) and getattr(args, "public_type_fit", None):
+                reader_allocation = {"spare": spare, "route": "no_spare_capacity" if spare <= 0 else "closed"}
+            if spare > 0:
+                public_post_priority.assess_pending(db, args.model, time.time(), args.log)
+                spare -= run_priority_search(db, args, posts, assess_draft, audit=reader_allocation)
         if shadow_enabled and spare > 0 and available == len(candidates):
             job = args.record_shadow_job
             if job is not None and job.done():
@@ -1826,7 +1837,8 @@ def batch(db, args):
             record(args.log, event="skill_memory_error", error=type(exc).__name__)
     if mode == "public":
         record(args.log, event="public_page", returned=len(posts), eligible=available,
-               selected=len(candidates), deferred=available-len(candidates))
+               selected=len(candidates), deferred=available-len(candidates),
+               **({"reader_allocation": reader_allocation} if reader_allocation is not None else {}))
         reconcile_last_test_receipts(db, args.log)
         return 5 if available > len(candidates) else 30
     if repeat_page:
