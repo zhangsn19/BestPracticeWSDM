@@ -426,6 +426,9 @@ def operational(directory, mode):
             ("public-quote-additions", ("snapshot", "selected_posts", "slices", "method", "limits")),
             ("public-quote-priority-team", ("checked_at", "arrivals", "quote_posts", "arms", "limits")),
             ("public-quote-gap-research", ("at", "generation", "groups", "method")),
+            ("public-record-resolution", ("release", "model", "groups", "endpoint", "limits")),
+            ("public-record-resolution-followup", ("cohort", "snapshot", "groups", "limits")),
+            ("claim-resolution-rewrite", ("selected", "young_at_selection", "pairs", "hint")),
         ):
             path = directory / (name + ".json")
             if path.is_file():

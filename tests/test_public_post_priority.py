@@ -100,6 +100,42 @@ class PriorityTests(TestCase):
                 ["A", "B"],
             )
 
+    def test_extra_search_keeps_the_verified_negative_for_feedback_without_submitting(
+        self,
+    ):
+        posts = [self.arrive(str(i), 2) for i in range(2)]
+        self.args.learn_from_feedback = True
+
+        def negative(post, *args, **kwargs):
+            note = ProposedMisleadingNote(
+                post_id=post.post.post_id,
+                note_text="Context. https://example.org/a",
+                misleading_tags=[],
+            )
+            return compete.Draft("nonpositive", note, -0.36, generated=True)
+
+        with (
+            patch("compete.time.time", return_value=self.now),
+            patch("compete.flush") as flush,
+        ):
+            self.assertEqual(
+                compete.run_priority_search(self.db, self.args, posts, negative), 1
+            )
+            flush.assert_not_called()
+        example = self.db.execute(
+            """SELECT t.pick,t.generation,l.post,l.generation,l.draft,l.score,l.positive,l.selected
+               FROM public_priority_trials t JOIN learning_examples l ON l.post=t.pick
+               WHERE l.model=t.model AND l.mode='public'"""
+        ).fetchone()
+        self.assertIsNotNone(example)
+        self.assertEqual(tuple(example[:2]), tuple(example[2:4]))
+        self.assertEqual(
+            tuple(example[4:]), ("Context. https://example.org/a", -0.36, 0, 0)
+        )
+        self.assertEqual(
+            self.db.execute("SELECT count(*) FROM submissions").fetchone()[0], 0
+        )
+
     def test_reserved_slot_survives_restart_and_confirmed_text_only(self):
         posts = [self.arrive(str(i), level) for i, level in enumerate([0, 3, 1, 2])]
         visible = {p.post.post_id for p in posts}

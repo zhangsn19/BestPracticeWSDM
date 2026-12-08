@@ -1395,7 +1395,8 @@ def run_priority_search(db, args, posts, assess_draft):
     if time.time() >= min(END, post.post.created_at.timestamp() + 8*3600):
         draft = Draft("expired", generated=draft.generated)
     remember(db, "public", post, rsi.Trial(generation, args.model, policy, "", phase),
-             (draft, None, arm, draft), "public/" + args.model + "/" + phase)
+             (draft, None, arm, draft), "public/" + args.model + "/" + phase,
+             learn=getattr(args, "learn_from_feedback", False))
     record(args.log, event=phase, post_id=pid, selection=selection, outcome=draft.outcome)
     if draft.outcome == "positive":
         flush(db, args.log, "public")
