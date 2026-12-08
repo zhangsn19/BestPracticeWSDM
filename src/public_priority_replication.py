@@ -250,17 +250,21 @@ def calibrate(sample, tags, records):
 
 def before_first_decision(row, latest, horizon):
     first, second = row["notes"]
-    history = latest.get(first["note"])
-    if history is None or second["at"] > horizon:
+    return awaiting_first_decision(first, second["at"], latest, horizon)
+
+
+def awaiting_first_decision(note, at, latest, horizon):
+    history = latest.get(note["note"])
+    if history is None or at < note["at"] or at > horizon:
         return None
-    label, _ = first_transition(history, first["at"])
+    label, _ = first_transition(history, note["at"])
     if label == "no_recorded_transition":
-        return True if state_at(history, second["at"], horizon) == "NMR" else None
+        return True if state_at(history, at, horizon) == "NMR" else None
     if label in ("CRH", "CRNH"):
-        at = int(history["timestampMillisOfFirstNonNMRStatus"])
-        if second["at"] < at:
-            return True if state_at(history, second["at"], horizon) == "NMR" else None
-        if state_at(history, at, horizon) == label:
+        first_at = int(history["timestampMillisOfFirstNonNMRStatus"])
+        if at < first_at:
+            return True if state_at(history, at, horizon) == "NMR" else None
+        if state_at(history, first_at, horizon) == label:
             return False
     return None
 
