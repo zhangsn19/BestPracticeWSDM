@@ -740,6 +740,8 @@ def remember(
             )
         elif mode == "public" and (now := time.time()) < END:
             public_window = START if now >= START else 0
+            if work_key == "public/" + trial.model and decision.outcome in ("skipped", "positive"):
+                public_post_priority.remember_first_outcome(db, trial.model, post_id, initial.outcome)
             drafted = any(
                 d and (d.generated or d.note is not None)
                 for d in (initial, alternate, decision)
@@ -999,6 +1001,13 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
         missing.update(public_image_query.legacy_citation_cases(db, args.model, now))
     if getattr(args, "public_scope_publisher", None) and not args.public_corpus and now < END:
         missing.update(public_scope_revision.cases(db, args.model, now))
+    if getattr(args, "public_post_priority", False) and not args.public_corpus and now < END:
+        missing.update(row[1] for row in public_post_priority.pending_trials(db, args.model, now))
+        fit = getattr(args, "public_type_fit", None)
+        if fit and getattr(args, "public_reader_priority", False):
+            gaps = {row[0] for row in public_post_priority.first_gap_candidates(db, args.model, fit[0], now)}
+            if len(gaps) >= 2 and sum(p.post.post_id in gaps for p in head) < 2:
+                missing.update(gaps)
     missing.update(replay_recheck.pending_public_revisions(
         db, args.model, getattr(args, "public_revision_inputs", {}), now))
     if trait := getattr(args, "public_revision_criterion", None):
@@ -1843,6 +1852,8 @@ def run(args):
             raise SystemExit("Another competition writer already owns this database")
         db = rsi.connect(args.db)
         initialize(db)
+        if args.public_type_fit and getattr(args, "public_reader_priority", False):
+            public_post_priority.restore_first_outcomes(db, args.model, time.time(), args.log)
         args.public_revision_criterion = None
         if args.publish_when_admitted and not args.public_corpus and (study := getattr(args, "public_revision_study", None)):
             from replay_public_revisions import frozen_public_trait

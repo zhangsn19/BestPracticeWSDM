@@ -515,6 +515,187 @@ class PriorityTests(TestCase):
                 ("quote_unavailable", "2", "2"),
             )
 
+    def test_first_gap_reader_slots_use_only_unretried_visible_main_decisions(self):
+        posts = [self.arrive(str(i)) for i in range(11)]
+        with patch("compete.time.time", return_value=self.now):
+            for i, post in enumerate(posts):
+                result = (
+                    compete.Draft(
+                        "NO NOTE NEEDED" if i == 5 else "NOT ENOUGH EVIDENCE"
+                    ),
+                    None,
+                    None,
+                    compete.Draft("skipped"),
+                )
+                key = "public/test/other" if i == 6 else "public/test"
+                compete.remember(
+                    self.db,
+                    "public",
+                    post,
+                    rsi.Trial(1, "test", "", "", "quality"),
+                    result,
+                    key,
+                )
+                self.db.execute(
+                    """INSERT INTO public_type_shadow(post,fit,model,weights,status,score,judged)
+                       VALUES(?,?,'test','{}','scored',?,?)""",
+                    (
+                        str(i),
+                        "other" if i == 2 else "fit",
+                        0.1 + i / 100,
+                        self.now + int(i == 3),
+                    ),
+                )
+        self.db.execute(
+            "INSERT INTO public_evidence_retry(post,generation,initial,arm,enrolled) VALUES('0',1,'gap','repeat',?)",
+            (self.now,),
+        )
+        self.db.execute(
+            "INSERT INTO submissions(mode,post,stage,at) VALUES('public','4','sending',?)",
+            (self.now,),
+        )
+        # Simulate resuming an older writer. Only its ordinary completed decision in this model's generation counts.
+        self.db.execute(
+            "UPDATE public_post_priority SET first_outcome=NULL WHERE post='7'"
+        )
+        log = self.args.log
+        for mode, event, gen, reason in (
+            ("test", "decision", 1, "NO NOTE NEEDED"),
+            ("public", "post_priority_extra", 1, "NO NOTE NEEDED"),
+            ("public", "decision", 999, "NO NOTE NEEDED"),
+            ("public", "decision", 1, "DRAFT FAILED EVIDENCE CHECK"),
+        ):
+            priority.record(
+                log,
+                event=event,
+                mode=mode,
+                post_id="7",
+                generation=gen,
+                incumbent=reason,
+                outcome="skipped",
+            )
+        priority.restore_first_outcomes(self.db, "test", self.now, log)
+        self.assertEqual(
+            self.db.execute(
+                "SELECT first_outcome FROM public_post_priority WHERE post='7'"
+            ).fetchone()[0],
+            "DRAFT FAILED EVIDENCE CHECK",
+        )
+
+        visible = {p.post.post_id: p for p in posts if p.post.post_id != "1"}
+
+        def assign(fit="fit"):
+            return priority.next_trial(
+                self.db,
+                "test",
+                visible,
+                self.now,
+                compete.START,
+                1,
+                "recipe",
+                reader_fit=fit,
+            )
+
+        self.assertIsNone(assign("unused_fit"))
+        first = assign()
+        self.assertEqual(first, assign("new_fit"))
+        self.assertEqual(first[1], "8" if first[2] == "gap_reader" else "7")
+        priority.finish(self.db, first[1], compete.Draft("NOT ENOUGH EVIDENCE"))
+        second = assign()
+        self.assertEqual({first[2], second[2]}, set(priority.GAP_ARMS))
+        self.assertEqual(second[1], "10" if second[2] == "gap_reader" else "9")
+        priority.finish(self.db, second[1], compete.Draft("NOT ENOUGH EVIDENCE"))
+        self.assertIsNone(assign())
+        row = next(
+            r
+            for r in priority.metrics(
+                self.db, compete.START, compete.END, self.now + 190 * 3600
+            )
+            if r["rule"] == "first-evidence-gap/fit"
+        )
+        for arm in priority.GAP_ARMS:
+            self.assertEqual(row["extra_search"][arm]["same_choice"], 0)
+            self.assertEqual(
+                row["extra_search"][arm]["at_seven_days"]["mature_slots"], 1
+            )
+
+        self.db.execute(
+            """INSERT INTO submissions(mode,post,stage,at,note_id,generation,arm,draft_digest,receipt_digest)
+               VALUES('public',?,'confirmed',?,'1234',1,?,'sent','sent')""",
+            (first[1], self.now, "post_priority_extra/" + first[2]),
+        )
+        self.db.execute(
+            "INSERT INTO official_quality VALUES('public',?,1,'CRH',?)",
+            (first[1], 72 * 3600),
+        )
+
+        def early_grade():
+            stats = priority.metrics(
+                self.db, compete.START, compete.END, self.now + 93 * 3600
+            )
+            return next(
+                c for c in stats if c["rule"].startswith("first-evidence-gap/")
+            )["extra_search"][first[2]]
+
+        self.assertEqual(early_grade()["mature_unknown"], 1)
+        quality.observe_receipt(
+            self.db,
+            {"id": "1234", "status": "NMR"},
+            "public",
+            first[1],
+            73 * 3600,
+            digest="sent",
+        )
+        self.assertEqual(early_grade()["mature_nmr"], 1)
+
+    def test_fetch_resumes_reserved_search_and_finds_eligible_gap_partner(self):
+        posts = [self.arrive(str(i), 2) for i in range(4)]
+        self.db.execute("DELETE FROM public_evidence_retry")
+        for i in range(4):
+            self.db.execute("INSERT INTO public_attempts VALUES(0,?,0)", (str(i),))
+            priority.remember_first_outcome(
+                self.db, "test", str(i), "NOT ENOUGH EVIDENCE"
+            )
+            self.db.execute(
+                """INSERT INTO public_type_shadow(post,fit,model,weights,status,score,judged)
+                   VALUES(?,'fit','test','{}','scored',?,?)""",
+                (str(i), i / 10, self.now),
+            )
+        self.args.public_post_priority = self.args.public_reader_priority = True
+        self.args.public_type_fit = ("fit", "test", "{}")
+        self.args.public_corpus = False
+        head = posts[:1]
+        with (
+            patch("compete.time.time", return_value=self.now),
+            patch("compete.get_public_page", return_value=(posts[1:2], None)) as lookup,
+        ):
+            found = compete.recover_deferred_public_posts(
+                self.db, self.args, head, "next", 100
+            )
+            self.assertEqual(found, posts[:2])
+            lookup.assert_called_once_with(100, "next")
+        _, pick, _, _, _ = priority.next_trial(
+            self.db,
+            "test",
+            {"0", "1"},
+            self.now,
+            compete.START,
+            1,
+            "recipe",
+            reader_fit="fit",
+        )
+        self.assertEqual(
+            pick, next(x[1] for x in priority.pending_trials(self.db, "test", self.now))
+        )
+        with (
+            patch("compete.time.time", return_value=self.now + 61),
+            patch("compete.get_public_page", return_value=([posts[int(pick)]], None)),
+        ):
+            found = compete.recover_deferred_public_posts(
+                self.db, self.args, posts[2:], "next", 100
+            )
+            self.assertIn(posts[int(pick)], found)
+
     def test_type_forecasts_use_frozen_inputs_and_observed_outcomes(self):
         scores = {tag: {"score": 0.1} for tag in type_shadow.TYPES}
         scores["media"]["score"] = 0.2
