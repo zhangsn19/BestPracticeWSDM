@@ -105,7 +105,7 @@ def archive_sample(note_paths, status_paths, enrollment_paths, bounds, limit):
     return sample(rows, bounds, limit)
 
 
-def original_inputs(ids):
+def original_inputs(ids, *, include_reference_ids=False):
     inputs = {}
     for offset in range(0, len(ids), 100):
         batch = ids[offset : offset + 100]
@@ -134,6 +134,10 @@ def original_inputs(ids):
                 "quoted" in refs,
                 "replied_to" in refs,
             )
+            if include_reference_ids:
+                inputs[pid]["reference_ids"] = [
+                    ref["id"] for ref in post.get("referenced_tweets", [])
+                ]
     return inputs
 
 

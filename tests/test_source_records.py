@@ -32,6 +32,29 @@ class SourceRecordTests(TestCase):
         )
         self.assertNotIn("Secret query", page.blocks)
 
+    def test_separate_claim_can_retrieve_a_distant_amount_within_the_passage_budget(
+        self,
+    ):
+        paragraphs = [
+            "Introduction",
+            "Payments in April amounted to five million euros.",
+            "Background",
+            "Spacer",
+            "Comment",
+            "Road closed after the second landslide near Kingston Bridge.",
+            "Next update tomorrow.",
+            "Other background",
+        ]
+        text = "Payments amounted to five million euros in April. The road closed after the second landslide near Kingston Bridge."
+        baseline = relevant_passages(paragraphs, text, per_sentence=False)
+        expanded = relevant_passages(paragraphs, text)
+        self.assertNotIn(paragraphs[1], baseline)
+        self.assertIn(paragraphs[1], expanded)
+        self.assertIn(paragraphs[5], expanded)
+        self.assertTrue(set(baseline).issubset(expanded))
+        self.assertLessEqual(len(expanded), len(baseline) + 2)
+        self.assertEqual(expanded, sorted(expanded, key=paragraphs.index))
+
     @patch("note_writer.source_records.requests.get")
     def test_cross_host_redirect_does_not_fetch_new_destination(self, get):
         response = MagicMock(

@@ -392,6 +392,30 @@ def operational(directory, mode):
                     ("cohort", "snapshot", "date_evaluated", "per_score_band", "selected", "endpoint")}
             except (OSError, ValueError, KeyError, TypeError):
                 pass
+        for name in ("public-repeated-source-priority", "public-repeated-source-holdout"):
+            summary = directory / (name + ".json")
+            if summary.is_file():
+                try:
+                    study = json.loads(summary.read_text())
+                    result = {k: study[k] for k in (
+                        "snapshot", "index_as_of", "selected", "offset", "groups", "endpoint", "limits",
+                    )}
+                    if "screen" in study:
+                        result["screen"] = {k: study["screen"][k] for k in ("model", "verdicts", "groups")}
+                    feedback[name.replace("-", "_")] = result
+                except (OSError, KeyError, TypeError, ValueError):
+                    pass
+        for name, fields in (
+            ("public-repeated-source-team", ("at", "index_as_of", "raw", "screened", "verdicts", "limits")),
+            ("public-sentence-passages", ("at", "confirmed_notes_studied", "variants", "method", "limits")),
+        ):
+            path = directory / (name + ".json")
+            if path.is_file():
+                try:
+                    data = json.loads(path.read_text())
+                    feedback[name.replace("-", "_")] = {k: data[k] for k in fields}
+                except (OSError, KeyError, TypeError, ValueError):
+                    pass
         slot_holdout = directory / "public-slot-priority-holdout.json"
         if slot_holdout.is_file():
             try:

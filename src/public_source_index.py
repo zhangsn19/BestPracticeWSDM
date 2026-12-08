@@ -106,6 +106,10 @@ class SourceIndex:
         return self.search([p.text for p in context], excluded, method)
 
     def search(self, texts, excluded, method):
+        hits = self.matching_notes(texts, excluded)
+        return rank_urls([(pid, urls) for pid, urls, _ in hits], method)
+
+    def matching_notes(self, texts, excluded):
         query_terms = list(dict.fromkeys(t for text in texts for t in tokens(text)))[
             :800
         ]
@@ -129,12 +133,11 @@ class SourceIndex:
                 AND post NOT IN ({marks}) ORDER BY rank,rowid LIMIT 40""",
             (expression, *sorted(excluded)),
         )
-        hits = [
-            (pid, json.loads(links))
+        return [
+            (pid, json.loads(links), body)
             for body, pid, links in rows
             if len(set(body.split()).intersection(rare)) >= 2
         ]
-        return rank_urls(hits, method)
 
 
 def rank_urls(hits, method):
