@@ -63,7 +63,7 @@ def request(args: list[str]) -> dict:
         method, path, body = "POST", args[2], args[4]
     else:
         raise ValueError("Unsupported X API command")
-    post_lookup = method == "GET" and path.startswith("/2/tweets?")
+    post_lookup = method == "GET" and path.startswith(("/2/tweets?", "/2/tweets/search/recent?"))
     if not post_lookup and path != "/2/notes" and not path.startswith(("/2/notes/", "/2/notes?")):
         raise ValueError("Expected an X Community Notes request or a read-only post lookup")
 

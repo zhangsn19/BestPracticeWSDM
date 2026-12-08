@@ -6,6 +6,7 @@ import math
 import os
 import re
 import sqlite3
+import subprocess
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -19,8 +20,10 @@ import rsi
 from check_scores import get_all_test_notes_written
 from cnapi.get_api_eligible_posts import get_eligible_page
 from compete import assess
+from draft import Draft
 from iterate import record
 from note_writer.write_note import URL_PATTERN
+from public_priority_ties import ERRORS
 from quality import triple_high
 
 STOP = set(
@@ -87,9 +90,20 @@ def related_sources(contexts, seeds, eligible):
     return candidates
 
 
-def assess_links(post, links, base, log, seed, *, mode="test", model=None):
+def assess_links(
+    post,
+    links,
+    base,
+    log,
+    seed,
+    *,
+    mode="test",
+    model=None,
+    guidance=GUIDANCE,
+    stage="recent_source",
+):
     pid = post.post.post_id
-    guidance = base.instruction + "\n" + GUIDANCE
+    guidance = base.instruction + "\n" + guidance
     hints = {
         "control": guidance,
         "related_sources": guidance + "\nCandidate source URLs:\n" + json.dumps(links),
@@ -97,14 +111,27 @@ def assess_links(post, links, base, log, seed, *, mode="test", model=None):
     arms = list(hints)
     if sha256((seed + pid).encode()).digest()[0] % 2:
         arms.reverse()
-    drafts = {
-        arm: assess(
-            post, log, replace(base, instruction=hints[arm]).encode(), mode=mode,
-            research_model=model,
-            trace_stage="recent_source/" + arm if mode == "public" else None,
-        )
-        for arm in arms
-    }
+    drafts = {}
+    for arm in arms:
+        try:
+            drafts[arm] = assess(
+                post,
+                log,
+                replace(base, instruction=hints[arm]).encode(),
+                mode=mode,
+                research_model=model,
+                trace_stage=stage + "/" + arm if mode == "public" else None,
+            )
+        except (*ERRORS, subprocess.CalledProcessError) as exc:
+            record(
+                log,
+                event="source_lead_research_error",
+                post_id=pid,
+                arm=arm,
+                study=stage,
+                error=type(exc).__name__,
+            )
+            drafts[arm] = Draft("error")
     return drafts
 
 
