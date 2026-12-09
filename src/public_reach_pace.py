@@ -97,7 +97,7 @@ def current_counts(ids):
             "ids": ",".join(batch),
             "tweet.fields": "public_metrics,edit_history_tweet_ids,withheld",
         }
-        page = run_xurl(["xurl", "/2/tweets?" + urlencode(params)])
+        page = run_xurl(["xurl", "/2/tweets?" + urlencode(params)], timeout=30)
         measured = time.time()
         if not (page.get("data") or page.get("errors")):
             raise ValueError("Missing X post-lookup result")

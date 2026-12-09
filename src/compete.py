@@ -10,6 +10,7 @@ import sqlite3
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -30,6 +31,7 @@ import public_media
 import public_post_priority
 import public_precheck_pilot
 import public_priority_ties
+import public_reach_monitor
 import public_reach_pace
 import public_record_shadow
 import public_revision_trial
@@ -1140,6 +1142,7 @@ def fetch(db, args):
         setting(db, "admitted", False) or time.time() >= setting(db, "next_probe", 0)
     ):
         page_size = getattr(args, "public_page_size", None) or args.posts
+        requested_at = time.time()
         try:
             posts, public_cursor = get_public_page(page_size)
         except Exception as exc:
@@ -1178,7 +1181,7 @@ def fetch(db, args):
             capture_public_head(db, posts, observed_at, priority_model=priority_model, type_fit=fit)
             fresh_reach = getattr(args, "public_fresh_reach", False)
             if fresh_reach:
-                public_fresh_reach.observe(db, posts, observed_at)
+                public_fresh_reach.observe(db, posts, observed_at, requested=requested_at)
                 public_reach_pace.observe(db, posts, observed_at)
             if fit:
                 job = args.type_shadow_job
@@ -1192,10 +1195,11 @@ def fetch(db, args):
                     args.type_shadow_job = args.record_shadow_pool.submit(public_type_shadow.score_one, args.db, args.log)
             if admitted:
                 head_size = len(posts)
+                recovery_started = time.time()
                 posts = recover_deferred_public_posts(db, args, posts, public_cursor, page_size)
                 if fresh_reach and len(posts) > head_size:
                     recovered_at = time.time()
-                    public_fresh_reach.observe(db, posts[head_size:], recovered_at)
+                    public_fresh_reach.observe(db, posts[head_size:], recovered_at, requested=recovery_started)
                     public_reach_pace.observe(db, posts[head_size:], recovered_at)
             return "public", posts, None
     cursor = setting(db, "cursor")
@@ -2024,7 +2028,7 @@ def batch(db, args):
 def run(args):
     args.log.parent.mkdir(parents=True, exist_ok=True)
     args.db.parent.mkdir(parents=True, exist_ok=True)
-    with args.db.with_suffix(".lock").open("a") as lock, ThreadPoolExecutor(max_workers=1) as shadow_pool:
+    with args.db.with_suffix(".lock").open("a") as lock, ThreadPoolExecutor(max_workers=1) as shadow_pool, ExitStack() as services:
         args.public_type_fit = None
         args.type_shadow_job = None
         if (fit_path := getattr(args, "public_type_study", None)) and args.publish_when_admitted and not args.public_corpus:
@@ -2113,6 +2117,8 @@ def run(args):
             raise SystemExit("Model credential missing")
         if problem := check_xurl_ready():
             raise SystemExit(problem)
+        if args.publish_when_admitted and getattr(args, "public_fresh_reach", False):
+            services.enter_context(public_reach_monitor.monitor(args.db, args.log, http_status))
         record(
             args.log,
             event="started",

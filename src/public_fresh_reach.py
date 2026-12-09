@@ -20,11 +20,19 @@ def initialize(db):
         CREATE TABLE IF NOT EXISTS published_post_impressions(
             note_id TEXT NOT NULL, hours INTEGER NOT NULL, observed REAL NOT NULL,
             impressions INTEGER NOT NULL, PRIMARY KEY(note_id,hours));
+        CREATE TABLE IF NOT EXISTS published_reach_lookups(
+            note_id TEXT NOT NULL, hours INTEGER NOT NULL, requested REAL NOT NULL,
+            completed REAL NOT NULL, outcome TEXT NOT NULL, PRIMARY KEY(note_id,hours,requested));
         CREATE TABLE IF NOT EXISTS public_reach_trials(
             post TEXT PRIMARY KEY, model TEXT NOT NULL, generation INTEGER NOT NULL,
             policy TEXT NOT NULL, at REAL NOT NULL, arm TEXT NOT NULL,
             outcome TEXT, drafted INTEGER NOT NULL DEFAULT 0);
     """)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(published_post_impressions)")}
+    if "requested" not in columns:
+        db.execute("ALTER TABLE published_post_impressions ADD COLUMN requested REAL")
+    if "source" not in columns:
+        db.execute("ALTER TABLE published_post_impressions ADD COLUMN source TEXT NOT NULL DEFAULT 'feed'")
     if "entry" not in {
         r[1] for r in db.execute("PRAGMA table_info(public_reach_trials)")
     }:
@@ -50,7 +58,7 @@ def intake_signal(impressions, age):
     }[pace, volume]
 
 
-def observe(db, posts, at):
+def observe(db, posts, at, *, requested=None):
     # Only count competition arrivals. A row is the first *observed* threshold crossing.
     rows = [
         (at, p.post.impression_count, p.post.post_id, at)
@@ -58,7 +66,7 @@ def observe(db, posts, at):
         if fresh_high(p.post, at)
     ]
     with db:
-        observe_published(db, posts, at)
+        observe_published(db, posts, at, requested)
         db.execute(
             "INSERT OR IGNORE INTO state VALUES('fresh_reach_polling_since',?)",
             (str(at),),
@@ -70,7 +78,7 @@ def observe(db, posts, at):
         )
 
 
-def observe_published(db, posts, at):
+def observe_published(db, posts, at, requested=None):
     since = db.execute("SELECT value FROM state WHERE key='published_reach_since'").fetchone()
     if since is None:
         db.execute("INSERT INTO state VALUES('published_reach_since',?)", (str(at),))
@@ -90,11 +98,13 @@ def observe_published(db, posts, at):
         published = snowflake_timestamp(nid)
         if published < monitoring_since:
             continue
-        age = at - published
+        request_time = at if requested is None else requested
         for hours in (0, 4):
-            if hours * 3600 <= age < hours * 3600 + READING_WINDOW:
-                readings.append((nid, hours, at, counts[post]))
-    db.executemany("INSERT OR IGNORE INTO published_post_impressions VALUES(?,?,?,?)", readings)
+            window_start = published + hours * 3600
+            if window_start <= request_time <= at < window_start + READING_WINDOW:
+                readings.append((nid, hours, at, counts[post], requested))
+    db.executemany("""INSERT OR IGNORE INTO published_post_impressions
+                   (note_id,hours,observed,impressions,requested) VALUES(?,?,?,?,?)""", readings)
 
 
 def after_publication(db, start, end, now):
@@ -142,9 +152,16 @@ def after_publication(db, start, end, now):
             if rating_age is not None and rating_age <= age:
                 status = rating
             grades[period][band][status] += 1
+    lookups = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='published_reach_lookups'").fetchone():
+        for hours, outcome, attempts, notes in db.execute(
+            """SELECT hours,outcome,count(*),count(DISTINCT note_id) FROM published_reach_lookups
+               WHERE completed<=? GROUP BY hours,outcome""", (now,)
+        ):
+            lookups.setdefault(str(hours), {})[outcome] = {"attempts": attempts, "notes": notes}
     return {
         "monitoring_since": since, "published_before_monitoring": previous,
-        "missing_publication_time": invalid_id,
+        "missing_publication_time": invalid_id, "direct_lookups_by_note_age_hours": lookups,
         "periods": {p: {"coverage": c, "median_impression_gain": median(deltas[p]) if deltas[p] else None,
                         "ratings_by_gain": dict(grades[p])} for p, c in periods.items()},
     }

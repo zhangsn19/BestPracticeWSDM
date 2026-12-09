@@ -9,7 +9,7 @@ from . import legacy_auth
 XURL_AUTH_ARGS = ["--auth", "oauth2"]
 
 
-def run_xurl(cmd: List[str], verbose_if_failed: bool = False) -> Dict[str, Any]:
+def run_xurl(cmd: List[str], verbose_if_failed: bool = False, *, timeout: float | None = None) -> Dict[str, Any]:
     """
     Run `xurl` with OAuth 2.0 auth and return its JSON stdout as a Python dict.
     `cmd` starts with "xurl", e.g. ["xurl", "/2/notes/search/notes_written?test_mode=true"].
@@ -23,7 +23,7 @@ def run_xurl(cmd: List[str], verbose_if_failed: bool = False) -> Dict[str, Any]:
     try:
         # stdin=DEVNULL so xurl can never sit waiting for interactive input.
         completed = subprocess.run(
-            full_cmd, check=True, text=True, capture_output=True, stdin=subprocess.DEVNULL
+            full_cmd, check=True, text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout
         )
     except subprocess.CalledProcessError as exc:
         if verbose_if_failed:
