@@ -170,6 +170,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--audit-cited-profiles", action="store_true",
                         help="Fetch current bios from X for profile links matched to the author of another post cited by the same Note.")
+    parser.add_argument("--save-reader-feedback", action="store_true",
+                        help="Save the dated aggregate for RSI beside the writer history database after a complete ratings scan.")
     parser.add_argument("--age-reference", type=Path,
                         help="Compare pending public Notes with an aggregate from public_rating_landmarks.py. With --history-db, its sibling public-rating-landmarks.json is used if available.")
     parser.add_argument(
@@ -197,6 +199,8 @@ if __name__ == "__main__":
         parser.error("--age-reference requires --public")
     if args.history_db and not args.public:
         parser.error("--history-db requires --public")
+    if args.save_reader_feedback and not (args.history_db and args.rating_snapshot and args.published_rating_shards):
+        parser.error("--save-reader-feedback requires --history-db, --rating-snapshot and --published-rating-shards")
     if args.fetch_archive and not args.rating_snapshot:
         parser.error("--fetch-archive requires --rating-snapshot")
     if args.rating_snapshot and not args.public:
@@ -300,6 +304,10 @@ if __name__ == "__main__":
                 args.published_rating_shards,
                 fetch=args.fetch_archive,
             )
+            if args.save_reader_feedback:
+                from public_rating_snapshot import save_reader_feedback
+                saved = save_reader_feedback(args.history_db.parent, report["public_archive"], START, END)
+                report["rsi_reader_feedback_file"] = saved.name if saved else None
         print(json.dumps(report, indent=2))
     elif args.json:
         print(json.dumps(notes, indent=2))

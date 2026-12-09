@@ -269,6 +269,16 @@ def public_media_replays(directory):
 
 def operational(directory, mode):
     feedback = {}
+    if mode == "public":
+        dated = sorted(directory.glob("team-reader-feedback-????-??-??.json"), reverse=True)
+        for path in dated:
+            try:
+                archived = json.loads(path.read_text())
+                if path.stem == "team-reader-feedback-" + archived["snapshot_date_utc"] and archived["periods"]:
+                    feedback["team_published_reader_feedback"] = archived
+                    break
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
     funnel = summarize(directory)
     if actions := funnel.get("citation_page_actions_by_mode", {}).get(mode):
         feedback["reported_citation_page_actions"] = actions

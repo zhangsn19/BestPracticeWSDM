@@ -8,7 +8,9 @@ from zipfile import ZIP_STORED, ZipFile
 
 from requests import HTTPError, Response
 
-from public_rating_snapshot import fetch_archive, scan_snapshot
+from public_rating_snapshot import fetch_archive, save_reader_feedback, scan_snapshot
+from quality import snowflake_timestamp
+from rsi_feedback import operational
 
 RELEASE = date(2026, 12, 7)
 HEADER = b"noteId\traterParticipantId\tcreatedAtMillis\thelpfulnessLevel\n"
@@ -51,6 +53,37 @@ class SnapshotTests(TestCase):
         self.assertEqual(
             row["helpfulness_levels_observed"], {"SOMEWHAT_HELPFUL": 1, "UNKNOWN": 2}
         )
+
+    def test_reason_counts_follow_latest_ballot_across_shards(self):
+        header = HEADER.rstrip() + b"\thelpfulGoodSources\tnotHelpfulMissingKeyPoints\n"
+        self.save(R0, header + b"9\ta\t1\tNOT_HELPFUL\t0\t1\n9\tb\t4\tHELPFUL\t1\t0\n")
+        self.save(R1, header + b"9\ta\t2\tHELPFUL\t1\t0\n9\tb\t4\tHELPFUL\t0\t0\n9\tc\t5\tHELPFUL\t0\t0")
+        row = self.scan(["9"], 2)["notes"]["9"]
+        self.assertEqual(row["published_raters"], 3)
+        self.assertEqual(row["helpfulness_levels_observed"], {"HELPFUL": 3})
+        self.assertEqual(row["observed_ballots_with_reason_fields"], 2)
+        self.assertEqual(row["reader_reason_counts_observed"], {"helpfulGoodSources": 1})
+        self.save(R1, HEADER + b"9\ta\t5\tHELPFUL\n")
+        legacy = self.scan(["9"], 2)["notes"]["9"]
+        self.assertEqual(legacy["observed_ballots_with_reason_fields"], 1)
+        self.assertEqual(legacy["reader_reason_counts_observed"], {"helpfulGoodSources": 1})
+
+    def test_reflection_uses_one_complete_release_and_separate_scoring_periods(self):
+        early = "2000000000000000000"
+        later = "2001000000000000000"
+        start = snowflake_timestamp(later)
+        self.save(R0, HEADER + f"{early}\ta\t1\tHELPFUL\n{later}\ta\t2\tNOT_HELPFUL\n".encode())
+        ids = [early, later]
+        self.assertIsNone(save_reader_feedback(self.root, self.scan(ids, 2), start, start + 5))
+        report = self.scan(ids, 1)
+        save_reader_feedback(self.root, report, start, start + 5)
+        previous = dict(report, snapshot_date_utc="2026-12-06")
+        save_reader_feedback(self.root, previous, start, start + 5)
+        latest = operational(self.root, "public")["team_published_reader_feedback"]
+        self.assertEqual(latest["snapshot_date_utc"], "2026-12-07")
+        self.assertEqual(latest["periods"]["before_scoring"]["levels"], {"HELPFUL": 1})
+        self.assertEqual(latest["periods"]["scoring_window"]["levels"], {"NOT_HELPFUL": 1})
+        self.assertNotIn("team_published_reader_feedback", operational(self.root, "test"))
 
     def test_reverted_final_status_and_threshold_state_are_independent(self):
         header = b"noteId\tcreatedAtMillis\tcurrentStatus\tfirstNonNMRStatus\ttimestampMillisOfFirstNonNMRStatus"

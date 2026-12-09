@@ -1,6 +1,7 @@
 """Count distinct published raters for selected Note IDs in one dated X snapshot."""
 
 import csv
+import json
 import re
 import zlib
 from collections import Counter, defaultdict
@@ -109,7 +110,7 @@ def fetch_archive(directory, day, name):
         temporary.unlink(missing_ok=True)
 
 
-def matching_rows(path, ids, fields, optional=()):
+def matching_rows(path, ids, fields, optional=(), *, include_reasons=False):
     """Match IDs only in column zero. Consume the entire member so ZIP verifies its CRC."""
     pattern = re.compile(
         rb"^(?:" + b"|".join(n.encode("ascii") for n in ids) + rb")\t[^\n]*",
@@ -127,38 +128,55 @@ def matching_rows(path, ids, fields, optional=()):
             indices.extend(
                 header.index(name) if name in header else None for name in optional
             )
-            last = max(i for i in indices if i is not None)
+            reason_columns = [
+                (i, name) for i, name in enumerate(header)
+                if include_reasons and name.startswith(("helpful", "notHelpful"))
+                and name not in {"helpful", "notHelpful", "helpfulnessLevel"}
+            ]
+            last = max([i for i in indices if i is not None] + [i for i, _ in reason_columns])
+
+            def values(line):
+                row = line.rstrip(b"\r").split(b"\t", last + 1)
+                result = tuple(row[i] if i is not None else None for i in indices)
+                if not include_reasons:
+                    return result
+                if not reason_columns:
+                    return (*result, None)
+                return (*result, tuple(sorted(name for i, name in reason_columns if row[i] == b"1")))
+
             tail = b""
             while block := stream.read(2**20):
                 data = tail + block
                 stop = data.rfind(b"\n") + 1
                 for match in pattern.finditer(data, 0, stop):
-                    row = match[0].rstrip(b"\r").split(b"\t", last + 1)
-                    yield tuple(row[i] if i is not None else None for i in indices)
+                    yield values(match[0])
                 tail = data[stop:]
             if pattern.fullmatch(tail):
-                row = tail.rstrip(b"\r").split(b"\t", last + 1)
-                yield tuple(row[i] if i is not None else None for i in indices)
+                yield values(tail)
 
 
-def merge_vote(votes, key, at, level):
+def merge_vote(votes, key, at, level, reasons):
     previous = votes.get(key)
     if previous is None or at > previous[0]:
-        votes[key] = at, level
-    elif at == previous[0] and level != previous[1]:
-        votes[key] = at, b"UNKNOWN"
+        votes[key] = at, level, reasons
+    elif at == previous[0]:
+        if level != previous[1]:
+            votes[key] = at, b"UNKNOWN", None
+        elif reasons != previous[2]:
+            votes[key] = at, level, None
 
 
 def read_ratings(path, eligible):
     votes = {}
-    for nid, person, stamp, level in matching_rows(
+    for nid, person, stamp, level, reasons in matching_rows(
         path,
         eligible,
         ("noteId", "raterParticipantId", "createdAtMillis", "helpfulnessLevel"),
+        include_reasons=True,
     ):
         if not person or not stamp.isdigit():
             raise ValueError("Invalid target rating")
-        merge_vote(votes, (nid.decode("ascii"), person), int(stamp), level)
+        merge_vote(votes, (nid.decode("ascii"), person), int(stamp), level, reasons)
     return votes
 
 
@@ -262,8 +280,8 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
             directory, day, "noteRatings", fetch, errors, read_ratings, eligible
         ):
             scanned.add(int(path.stem.split("-")[-1]))
-            for key, (at, level) in local.items():
-                merge_vote(votes, key, at, level)
+            for key, (at, level, reasons) in local.items():
+                merge_vote(votes, key, at, level, reasons)
     complete = (
         published_shards is not None
         and len(scanned) == published_shards
@@ -271,8 +289,13 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
         and not any(name.startswith("noteRatings/") for name in errors)
     )
     levels = defaultdict(Counter)
-    for (nid, _), (_, level) in votes.items():
+    reasons_by_note = defaultdict(Counter)
+    reason_ballots = Counter()
+    for (nid, _), (_, level, reasons) in votes.items():
         levels[nid][level.decode("ascii") if level in VOTE_LEVELS else "UNKNOWN"] += 1
+        if reasons is not None:
+            reason_ballots[nid] += 1
+            reasons_by_note[nid].update(reasons)
     # Only a note with no published rating needs a separate membership check for a zero.
     unproven = eligible - levels.keys()
     if complete and unproven:
@@ -311,6 +334,8 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
             "published_raters": observed if status == "counted" else None,
             "observed_at_least": observed if counts else None,
             "helpfulness_levels_observed": dict(counts),
+            "observed_ballots_with_reason_fields": reason_ballots[nid],
+            "reader_reason_counts_observed": dict(reasons_by_note[nid]),
             "published_status_history": status_records.get(nid),
             "reconstructed_note_scores_by_model": local_scores.get(nid),
         }
@@ -329,3 +354,48 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
         "notes": results,
         "scope": "Distinct published participants in this snapshot, counted once per note. Deleted ratings may be absent. No Note Factor is published in these ratings.",
     }
+
+
+def save_reader_feedback(directory, snapshot, start, end):
+    """Publish one dated aggregate for RSI after all official ratings shards were read."""
+    count = snapshot["published_ratings_shards"]
+    if not count or snapshot["scanned_ratings_shards"] != list(range(count)) or snapshot["archive_errors"]:
+        return None
+    periods = {}
+    for nid, row in snapshot["notes"].items():
+        created = snowflake_timestamp(nid)
+        if created >= end:
+            continue
+        period = "before_scoring" if created < start else "scoring_window"
+        group = periods.setdefault(period, {
+            "submitted_notes": 0, "counted_notes": 0, "notes_with_votes": 0,
+            "note_rater_pairs": 0, "ballots_with_reason_fields": 0,
+            "levels": Counter(), "reasons": Counter(),
+        })
+        group["submitted_notes"] += 1
+        if row["published_raters"] is None:
+            continue
+        group["counted_notes"] += 1
+        group["notes_with_votes"] += row["published_raters"] > 0
+        group["note_rater_pairs"] += row["published_raters"]
+        group["ballots_with_reason_fields"] += row["observed_ballots_with_reason_fields"]
+        group["levels"].update(row["helpfulness_levels_observed"])
+        group["reasons"].update(row["reader_reason_counts_observed"])
+    if not any(group["counted_notes"] for group in periods.values()):
+        return None
+    day = snapshot["snapshot_date_utc"]
+    report = {
+        "snapshot_date_utc": day, "periods": periods,
+        "scope": "Published votes on this writer's Notes in one cumulative release. Votes may have multiple reasons. Note ages differ. Use recurring reasons to design a trial and compare official CRH at matched ages.",
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"team-reader-feedback-{day}.json"
+    temporary = NamedTemporaryFile(mode="w", dir=directory, delete=False)
+    temporary_path = Path(temporary.name)
+    try:
+        with temporary as stream:
+            json.dump(report, stream)
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+    return path
