@@ -430,6 +430,7 @@ def operational(directory, mode):
                     pass
         for name, fields in (
             ("public-writing-patterns", ("snapshot", "interval_utc", "total", "rsi_evidence", "method")),
+            ("public-paired-readers", ("snapshot", "requested_pairs", "verified_pairs", "distinct_verified_originals", "through_release_across_pairs", "limits")),
             ("public-quote-priority", ("snapshot", "offset", "quote_posts", "slices", "method", "limits")),
             ("public-reader-context", ("snapshot", "reader_disagreements", "later_no_claim", "groups", "limits")),
             ("public-reader-context-team", ("at", "intake", "no_claim_by_context", "limits")),

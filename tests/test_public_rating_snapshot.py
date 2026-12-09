@@ -8,6 +8,7 @@ from zipfile import ZIP_STORED, ZipFile
 
 from requests import HTTPError, Response
 
+from public_paired_readers import study as paired_reader_study
 from public_rating_snapshot import fetch_archive, save_reader_feedback, scan_snapshot
 from quality import snowflake_timestamp
 from rsi_feedback import operational
@@ -67,6 +68,23 @@ class SnapshotTests(TestCase):
         legacy = self.scan(["9"], 2)["notes"]["9"]
         self.assertEqual(legacy["observed_ballots_with_reason_fields"], 1)
         self.assertEqual(legacy["reader_reason_counts_observed"], {"helpfulGoodSources": 1})
+
+    def test_paired_readers_bind_the_same_post_and_compare_the_retained_ballots(self):
+        self.save(N0, b"noteId\ttweetId\tnoteAuthorParticipantId\tcreatedAtMillis\n"
+                  b"11\t42\tleft\t1000\n12\t42\tright\t3000\n13\t43\tthird\t4000\n")
+        self.save(R0, HEADER + b"11\ta\t2000\tNOT_HELPFUL\n12\ta\t3200\tHELPFUL\n11\tb\t1001\tHELPFUL\n")
+        self.save(R1, HEADER + b"11\ta\t3700000\tHELPFUL\n12\tc\t3001\tNOT_HELPFUL\n")
+        report = paired_reader_study(self.root, RELEASE, [("11", "12"), ("11", "12"), ("11", "14")], 2)
+        self.assertEqual((report["requested_pairs"], report["verified_pairs"], report["distinct_verified_originals"]), (2, 1, 1))
+        counted = next(r for r in report["pairs"] if r["coverage"] == "counted")["windows"]
+        self.assertEqual(counted["by_1h"]["shared_raters"], 0)
+        self.assertEqual(counted["by_4h"]["paired_levels_left_then_right"], {"HELPFUL/HELPFUL": 1})
+        self.assertEqual(counted["through_release"]["levels_left_only"], {"HELPFUL": 1})
+        self.assertEqual(counted["through_release"]["levels_right_only"], {"NOT_HELPFUL": 1})
+        self.assertEqual(report["through_release_across_pairs"], counted["through_release"])
+        for pairs, n in [([("11", "13")], 2), ([("11", "12"), ("12", "11")], 2), ([("11", "12")], 3)]:
+            with self.subTest(pairs=pairs, n=n), self.assertRaises(ValueError):
+                paired_reader_study(self.root, RELEASE, pairs, n)
 
     def test_reflection_uses_one_complete_release_and_separate_scoring_periods(self):
         early = "2000000000000000000"
