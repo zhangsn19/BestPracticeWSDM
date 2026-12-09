@@ -77,6 +77,47 @@ class PriorityTests(TestCase):
         self.assertEqual([tuple(row) for row in rows],[("a",-0.2,"gateway_pages"),("b",-0.2,None)])
         self.assertEqual(tuple(self.db.execute("SELECT post,arm,stage FROM submissions").fetchone()),("a",public_quota.ARM,"ready"))
 
+    def test_quota_feedback_counts_unique_posts_and_exact_age_matched_notes(self):
+        def identifier(stamp):
+            return str((int(stamp * 1000) - 1288834974657) << 22)
+
+        start = compete.START
+        original, note = identifier(start - 3600), identifier(start + 60)
+        other = identifier(start - 7200)
+        self.db.executemany(
+            "INSERT INTO public_quota_candidates(post,level,attempts,drafted,score) VALUES(?,3,?,?,?)",
+            [(original, 3, 1, -0.5), (other, 1, 1, None)],
+        )
+        self.db.executemany(
+            """INSERT INTO submissions(mode,post,stage,arm,note_id,draft_digest)
+               VALUES('public',?,'confirmed',?,?,'sent')""",
+            [(original, public_quota.ARM, note), (other, "incumbent", identifier(start + 90))],
+        )
+        self.db.executemany(
+            "INSERT INTO public_rating_receipts VALUES(?,?,?,?,?,?)",
+            [(note, original, "sent", 72, "CRH", 73 * 3600),
+             (note, original, "other text", 168, "CRH", 169 * 3600)],
+        )
+
+        def snapshot(hours):
+            return public_quota.feedback(self.db, start, compete.END, start + 60 + hours * 3600)
+
+        young = snapshot(24)
+        funnel, = young["by_original_period_and_rank"]
+        self.assertEqual(funnel["original_period"], "before_scoring")
+        self.assertEqual((funnel["researched_posts"], funnel["research_attempts"]), (2, 4))
+        self.assertEqual((funnel["drafted_posts"], funnel["confirmed_notes"]), (2, 1))
+        self.assertEqual(young["submitted_by_precheck"][0]["not_yet_due"], 1)
+        self.assertEqual(snapshot(72)["submitted_by_precheck"][0]["window_open"], 1)
+        self.assertEqual(snapshot(73)["full_followup_by_rank"][0]["pending_full_followup"], 2)
+        mature = snapshot(220)
+        early, week = mature["submitted_by_precheck"]
+        self.assertEqual((early["submission_period"], early["precheck"], early["CRH"]),
+                         ("scoring_window", "nonpositive", 1))
+        self.assertEqual(week["missing"], 1)
+        full = mature["full_followup_by_rank"][0]
+        self.assertEqual((full["researched_posts"], full["no_confirmed_note"], full["CRH"]), (2, 1, 1))
+
     def test_quota_research_recovers_service_errors_after_backoff(self):
         ids = ["fresh", "recovered", "waiting", "unneeded", "unverified", "expired"]
         posts = [self.arrive(pid) for pid in ids]

@@ -2,6 +2,7 @@
 
 import json
 import time
+from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 
@@ -14,6 +15,7 @@ from note_writer.llm_util import get_grok_search_json_response
 from note_writer.source_records import citation_links
 from note_writer.write_note import URL_PATTERN, reader_suggestions
 from public_source_review import verify_positive
+from quality import rating_label, snowflake_timestamp
 
 ARM = "public_quota_research"
 HORIZON = 24 * 3600
@@ -69,6 +71,83 @@ def refresh(db, log, now, *, reason="poll"):
     ):
         record(log, event="public_writing_quota", reason=reason, **data)
     return count
+
+
+def feedback(db, start, end, now):
+    """Compare ranked originals after a full research horizon and equal reader follow-up."""
+    def period(stamp):
+        if stamp < start:
+            return "before_scoring"
+        if stamp < end:
+            return "scoring_window"
+        return "after_scoring"
+
+    ranks = {value: name for name, value in LEVEL.items()}
+    funnel = defaultdict(Counter)
+    followup = defaultdict(Counter)
+    submitted = defaultdict(Counter)
+    rows = db.execute(
+        """SELECT q.post,q.level,q.attempts,q.drafted,q.score,s.note_id,
+                  early.rating,early.observed_age,late.rating,late.observed_age
+           FROM public_quota_candidates q
+           LEFT JOIN submissions s ON s.mode='public' AND s.post=q.post AND s.arm=? AND s.stage='confirmed'
+           LEFT JOIN public_rating_receipts early ON early.post=q.post AND early.note_id=s.note_id
+               AND early.digest=s.draft_digest AND early.age_hours=72
+           LEFT JOIN public_rating_receipts late ON late.post=q.post AND late.note_id=s.note_id
+               AND late.digest=s.draft_digest AND late.age_hours=168""",
+        (ARM,),
+    )
+    for post, level, attempts, drafted, score, note_id, early, early_age, late, late_age in rows:
+        born = snowflake_timestamp(post)
+        rank = ranks[level]
+        original_period = period(born)
+        counts = funnel[original_period, rank]
+        counts["ranked_posts"] += 1
+        counts["researched_posts"] += bool(attempts)
+        counts["research_attempts"] += attempts
+        counts["drafted_posts"] += drafted
+        published = snowflake_timestamp(note_id) if note_id else None
+        counts["confirmed_notes"] += published is not None
+        for hours, raw, age in ((72, early, early_age), (168, late, late_age)):
+            first = hours * 3600
+            last = first + 12 * 3600
+            status = None
+            if published is not None:
+                sign = "unavailable" if score is None else ("positive" if score > 0 else "nonpositive")
+                ratings = submitted[period(published), sign, hours]
+                ratings["confirmed_notes"] += 1
+                if age is not None and first <= age < last and published + age <= now:
+                    status = rating_label(raw)
+                if status is None:
+                    if now < published + first:
+                        status = "not_yet_due"
+                    elif now < published + last:
+                        status = "window_open"
+                    else:
+                        status = "missing"
+                ratings[status] += 1
+            if not attempts:
+                continue
+            cohort = followup[original_period, rank, hours]
+            if now < born + HORIZON + last:
+                cohort["pending_full_followup"] += 1
+                continue
+            cohort["researched_posts"] += 1
+            cohort["drafted_posts"] += drafted
+            cohort["confirmed_notes"] += published is not None
+            cohort[status or "no_confirmed_note"] += 1
+    return {
+        "by_original_period_and_rank": [
+            dict(original_period=p, rank=r, **counts) for (p, r), counts in sorted(funnel.items())
+        ],
+        "full_followup_by_rank": [
+            dict(original_period=p, rank=r, age_hours=h, **counts) for (p, r, h), counts in sorted(followup.items())
+        ],
+        "submitted_by_precheck": [
+            dict(submission_period=p, precheck=sign, age_hours=h, **counts)
+            for (p, sign, h), counts in sorted(submitted.items())
+        ],
+    }
 
 
 def classify(posts, model):

@@ -284,6 +284,10 @@ if __name__ == "__main__":
                     log = args.history_db.with_suffix(".jsonl")
                     required = {"public_feed_impressions", "public_overage_observations"}
                     present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if {"public_quota_candidates", "public_rating_receipts", "submissions"} <= present:
+                        from public_quota import feedback as quota_feedback
+
+                        report["public_quota_feedback"] = quota_feedback(db, START, END, datetime.now(UTC).timestamp())
                     if log.is_file() and required <= present:
                         from public_feed_cadence import report as feed_cadence
                         from retry_yield import read_events
