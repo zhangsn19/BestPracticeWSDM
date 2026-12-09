@@ -9,6 +9,7 @@ from unittest.mock import patch
 import compete
 import public_fresh_reach as reach
 import public_post_priority as priority
+import public_quota
 import public_type_shadow as type_shadow
 import quality
 import rsi
@@ -51,6 +52,27 @@ class PriorityTests(TestCase):
                 (pid, self.now),
             )
         return post
+
+    def test_quota_selection_requires_reader_verification_and_keeps_x_score(self):
+        self.args.workers = 2
+        posts = [self.arrive("a"), self.arrive("b")]
+        def assess(post, *args, **kwargs):
+            note = ProposedMisleadingNote(post_id=post.post.post_id, note_text="Correct year. https://example.org/record",
+                                           misleading_tags=["outdated_information"])
+            return compete.Draft("nonpositive", note, -0.2, generated=True)
+        def review(post, note, hosts):
+            return "gateway_pages" if post.post.post_id == "a" else None
+        with (patch("public_quota.time.time", return_value=self.now),
+              patch("public_quota.quota", return_value={"can_write_notes":True,"remaining_quota":2}),
+              patch("public_quota.classify", return_value=[2,3]),
+              patch("public_quota.verify_positive", side_effect=review),
+              patch("compete.flush") as publish):
+            self.assertEqual(public_quota.step(self.db,self.args,posts,assess,compete.remember,publish,compete.END,2),2)
+            self.assertEqual(public_quota.step(self.db,self.args,posts,assess,compete.remember,publish,compete.END,2),0)
+            publish.assert_called_once()
+        rows=list(self.db.execute("SELECT post,score,verified FROM public_quota_candidates ORDER BY post"))
+        self.assertEqual([tuple(row) for row in rows],[("a",-0.2,"gateway_pages"),("b",-0.2,None)])
+        self.assertEqual(tuple(self.db.execute("SELECT post,arm,stage FROM submissions").fetchone()),("a",public_quota.ARM,"ready"))
 
     def test_freeze_before_research_with_error_and_restart(self):
         post = self.arrive("p")

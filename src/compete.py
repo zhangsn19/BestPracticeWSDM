@@ -31,6 +31,7 @@ import public_media
 import public_post_priority
 import public_precheck_pilot
 import public_priority_ties
+import public_quota
 import public_reach_monitor
 import public_reach_pace
 import public_record_shadow
@@ -84,6 +85,7 @@ def initialize(db):
     public_evidence_retry.initialize(db)
     public_media.initialize(db)
     public_post_priority.initialize(db)
+    public_quota.initialize(db)
     public_precheck_pilot.initialize(db)
     public_fresh_reach.initialize(db)
     public_reach_pace.initialize(db)
@@ -905,7 +907,8 @@ def flush(db, log, mode):
     if mode == "public":
         with db:
             db.execute("""UPDATE submissions SET stage='expired',body=NULL WHERE mode='public'
-                          AND stage='ready' AND created<=?""", (now-8*3600,))
+                          AND stage='ready' AND created<=? - CASE WHEN arm=? THEN ? ELSE ? END""",
+                       (now, public_quota.ARM, public_quota.HORIZON, 8*3600))
         if now >= START or public_precheck_pilot.stopped(db):
             with db:
                 db.execute("UPDATE submissions SET stage='expired',body=NULL WHERE mode='public' AND arm=? AND stage='ready'",
@@ -928,6 +931,12 @@ def flush(db, log, mode):
     ).fetchone()
     if not row:
         return
+    if mode == "public" and setting(db, "quota_driven_public", False):
+        snapshot = setting(db, "public_quota_snapshot", {})
+        if snapshot.get("available") == 0 and now < snapshot.get("next_check", 0):
+            return
+        if public_quota.refresh(db, log, now, before_send=True) <= 0:
+            return
     key = (mode, row["post"])
     note = ProposedMisleadingNote.model_validate_json(row["body"])
     with db:
@@ -1996,6 +2005,8 @@ def batch(db, args):
             if reviewed:
                 spare -= reviewed
                 flush(db, args.log, "public")
+        if getattr(args, "public_quota_fill", False) and spare > 0:
+            spare -= public_quota.step(db, args, posts, assess_draft, remember, flush, END, spare)
         if shadow_enabled and spare > 0 and available == len(candidates):
             job = args.record_shadow_job
             if job is not None and job.done():
@@ -2048,6 +2059,7 @@ def run(args):
             raise SystemExit("Another competition writer already owns this database")
         db = rsi.connect(args.db)
         initialize(db)
+        save(db, "quota_driven_public", getattr(args, "public_quota_fill", False))
         if getattr(args, "public_near_zero_pilot", False) and args.publish_when_admitted and not args.public_corpus:
             with db:
                 db.execute("INSERT OR IGNORE INTO state VALUES(?,?)", (public_precheck_pilot.ARM, str(time.time())))
@@ -2213,6 +2225,8 @@ if __name__ == "__main__":
         metavar="1..100",
         help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
+    parser.add_argument("--public-quota-fill", action="store_true",
+                        help="Use available writing quota for an additional ranked search on currently listed posts.")
     parser.add_argument(
         "--workers", type=int, default=4, choices=range(1, 17), metavar="1..16"
     )

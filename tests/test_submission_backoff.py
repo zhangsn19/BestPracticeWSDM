@@ -37,6 +37,29 @@ class SubmissionBackoffTests(TestCase):
             )
         return note
 
+    def test_checked_writing_quota_preserves_ready_drafts_and_rolling_deadlines(self):
+        from public_quota import ARM
+
+        compete.save(self.db, "quota_driven_public", True)
+        for pid,age in [("7", 9 * 3600), ("8", 9 * 3600), ("9", 24 * 3600)]:
+            self.ready(pid, age)
+        self.db.execute("UPDATE submissions SET arm=? WHERE post IN ('7','9')", (ARM,))
+        with (patch.object(compete.time, "time", return_value=self.now),
+              patch("public_quota.quota", return_value={"can_write_notes": False, "remaining_quota": 0}) as check,
+              patch.object(compete,"submit_note") as submit):
+            compete.flush(self.db, self.log, "public")
+            compete.flush(self.db, self.log, "public")
+            check.assert_called_once()
+            submit.assert_not_called()
+        self.assertEqual(dict(self.db.execute("SELECT post,stage FROM submissions")),
+                         {"7":"ready","8":"expired","9":"expired"})
+        with (patch.object(compete.time, "time", return_value=self.now+190),
+              patch("public_quota.quota", return_value={"can_write_notes":True,"remaining_quota":1}),
+              patch.object(compete,"submit_note",return_value={"data":{"id":"123"}}) as submit):
+            compete.flush(self.db, self.log, "public")
+            self.assertEqual(submit.call_args.args[0].post_id,"7")
+            self.assertEqual(self.db.execute("SELECT note_id FROM submissions WHERE post='7'").fetchone()[0],"123")
+
     def test_one_post_refused_then_other_draft_published_with_same_writer(self):
         self.ready("1", 60)
         self.ready("2", 90)
