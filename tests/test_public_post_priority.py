@@ -1161,6 +1161,69 @@ class PriorityTests(TestCase):
             )
             self.assertIn(posts[int(pick)], found)
 
+    def test_forecast_retry_uses_frozen_inputs_after_restart_and_keeps_first_pass_available(self):
+        fit = ("fit", "test", json.dumps({k: 0.2 for k in type_shadow.TYPES}))
+        def capture(pid):
+            post = self.arrive(pid)
+            type_shadow.capture(self.db, post, fit)
+            self.db.commit()
+            return post
+
+        original = [capture(str(i)) for i in range(4)]
+        path = self.root / "test.db"
+        with patch.object(type_shadow.time, "time", return_value=self.now), patch.object(
+            type_shadow, "classify", side_effect=ValueError
+        ):
+            type_shadow.score_one(path, self.args.log)
+            self.assertFalse(type_shadow.pending(self.db))
+        original[0].post.text = "later edit"
+        type_shadow.capture(self.db, original[0], fit)
+        capture("new")
+        with patch.object(type_shadow.time, "time", return_value=self.now + 1), patch.object(
+            type_shadow, "classify", return_value=["event"]
+        ) as classify:
+            type_shadow.score_one(path, self.args.log)
+            self.assertEqual([r["text"] for r in classify.call_args.args[0]], ["original new"])
+        with patch.object(type_shadow.time, "time", return_value=self.now + 60), patch.object(
+            type_shadow, "classify", side_effect=[["event", "quantity", "rule"], RuntimeError]
+        ) as classify:
+            self.assertTrue(type_shadow.pending(self.db))
+            type_shadow.score_one(path, self.args.log)
+            self.assertEqual([r["text"] for r in classify.call_args.args[0]],
+                             ["original 0", "original 1", "original 2"])
+            type_shadow.score_one(path, self.args.log)
+            self.assertFalse(type_shadow.pending(self.db))
+        self.assertEqual(dict(self.db.execute(
+            "SELECT status,count(*) FROM public_type_shadow GROUP BY status")), {"scored":4,"unavailable":1})
+        self.assertEqual(self.db.execute(
+            "SELECT count(*) FROM public_type_shadow WHERE original IS NOT NULL").fetchone()[0], 0)
+        retry = type_shadow.metrics(self.db,compete.START,compete.END,self.now+62)[0]
+        self.assertEqual(retry["scheduled_retries_by_current_status"], {"scored":3,"unavailable":1})
+
+    def test_forecast_retry_expires_and_legacy_unavailable_stays_unknown(self):
+        fit = ("fit", "test", json.dumps({k: 0.2 for k in type_shadow.TYPES}))
+        with self.db:
+            self.db.execute("ALTER TABLE public_type_shadow DROP COLUMN retry_at")
+            self.db.execute("""INSERT INTO public_type_shadow(post,fit,model,weights,status)
+                                 VALUES('legacy','fit','test','{}','unavailable')""")
+        type_shadow.initialize(self.db)
+        post=self.arrive("expiring")
+        with self.db:
+            type_shadow.capture(self.db,post,fit)
+        path=self.root/"test.db"
+        with patch.object(type_shadow.time,"time", return_value=self.now), patch.object(
+            type_shadow,"classify",side_effect=ValueError
+        ):
+            type_shadow.score_one(path,self.args.log)
+        with patch.object(type_shadow.time,"time", return_value=self.now+8*3600), patch.object(
+            type_shadow,"classify"
+        ) as classify:
+            type_shadow.score_one(path,self.args.log)
+            classify.assert_not_called()
+        self.assertEqual([tuple(r) for r in self.db.execute(
+            "SELECT post,status,original,score FROM public_type_shadow ORDER BY seq")],
+            [("legacy","unavailable",None,None),("expiring","expired",None,None)])
+
     def test_type_forecasts_use_frozen_inputs_and_observed_outcomes(self):
         scores = {tag: {"score": 0.1} for tag in type_shadow.TYPES}
         scores["media"]["score"] = 0.2

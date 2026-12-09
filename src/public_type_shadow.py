@@ -13,6 +13,9 @@ from public_post_priority import context_input
 from public_priority_types import ERRORS, RULE, TYPES, classify
 from quality import PUBLIC_AGE
 
+RETRY_DELAY = 60
+RETRY_BATCH = 3
+
 
 def load_fit(path, model):
     data = json.loads(path.read_text())
@@ -37,7 +40,11 @@ def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS public_type_shadow(
         seq INTEGER PRIMARY KEY, post TEXT NOT NULL UNIQUE, fit TEXT NOT NULL,
         model TEXT NOT NULL, weights TEXT NOT NULL, original TEXT,
-        status TEXT NOT NULL DEFAULT 'pending', tag TEXT, score REAL, judged REAL)""")
+        status TEXT NOT NULL DEFAULT 'pending', tag TEXT, score REAL, judged REAL, retry_at REAL)""")
+    if "retry_at" not in {
+        row[1] for row in db.execute("PRAGMA table_info(public_type_shadow)")
+    }:
+        db.execute("ALTER TABLE public_type_shadow ADD COLUMN retry_at REAL")
 
 
 def capture(db, context, fit):
@@ -55,7 +62,9 @@ def capture(db, context, fit):
 def pending(db):
     return (
         db.execute(
-            "SELECT 1 FROM public_type_shadow WHERE status='pending' LIMIT 1"
+            """SELECT 1 FROM public_type_shadow WHERE status='pending'
+           OR (status='retry_pending' AND retry_at<=?) LIMIT 1""",
+            (time.time(),),
         ).fetchone()
         is not None
     )
@@ -63,49 +72,75 @@ def pending(db):
 
 def score_one(path, log):
     with closing(sqlite3.connect(path, timeout=10)) as db:
-        cutoff = time.time() - 8 * 3600
+        now = time.time()
         with db:
             db.execute(
-                """UPDATE public_type_shadow SET original=NULL,status='expired' WHERE status='pending'
-                AND post IN (SELECT post FROM public_feed_impressions WHERE created<=?)""",
-                (cutoff,),
+                """UPDATE public_type_shadow SET original=NULL,status='expired'
+                WHERE status IN ('pending','retry_pending') AND post IN
+                (SELECT post FROM public_feed_impressions WHERE created<=?)""",
+                (now - 8 * 3600,),
             )
-        first = db.execute("""SELECT fit,model,weights FROM public_type_shadow WHERE status='pending'
-                              ORDER BY seq LIMIT 1""").fetchone()
+        first = db.execute(
+            """SELECT fit,model,weights,status FROM public_type_shadow WHERE status='pending'
+               OR (status='retry_pending' AND retry_at<=?) ORDER BY seq LIMIT 1""",
+            (now,),
+        ).fetchone()
         if first is None:
             return
-        fit, model, weights = first
+        fit, model, weights, phase = first
+        retry = phase == "retry_pending"
         rows = db.execute(
             """SELECT s.post,s.original,i.created FROM public_type_shadow s
-            JOIN public_feed_impressions i USING(post) WHERE fit=? AND status='pending'
-            ORDER BY s.seq LIMIT 12""",
-            (fit,),
+            JOIN public_feed_impressions i USING(post) WHERE fit=? AND status=? AND (retry_at IS NULL OR retry_at<=?)
+            ORDER BY s.seq LIMIT ?""",
+            (fit, phase, now, RETRY_BATCH if retry else 12),
         ).fetchall()
+        diagnostic = {}
         try:
             tags = classify([json.loads(raw) for _, raw, _ in rows], model)
-        except ERRORS:
+        except ERRORS as exc:
             tags = [None] * len(rows)
+            diagnostic["error"] = type(exc).__name__
         at = time.time()
         scores = json.loads(weights)
         results = []
         for (pid, _, created), tag in zip(rows, tags, strict=True):
-            status = "scored" if tag is not None else "unavailable"
-            if at >= created + 8 * 3600:
+            deadline = created + 8 * 3600
+            if at >= deadline:
                 status = "expired"
+            elif tag is not None:
+                status = "scored"
+            elif not retry and at + RETRY_DELAY < deadline:
+                status = "retry_pending"
+            else:
+                status = "unavailable"
             results.append(
-                (status, tag, scores[tag] if status == "scored" else None, at, pid)
+                (
+                    status,
+                    tag,
+                    scores[tag] if status == "scored" else None,
+                    at,
+                    status == "retry_pending",
+                    at + RETRY_DELAY if status == "retry_pending" else None,
+                    pid,
+                    phase,
+                )
             )
         with db:
             db.executemany(
-                """UPDATE public_type_shadow SET status=?,tag=?,score=?,judged=?,original=NULL
-                WHERE post=? AND status='pending'""",
+                """UPDATE public_type_shadow SET status=?,tag=?,score=?,judged=?,
+                   original=CASE WHEN ? THEN original ELSE NULL END,
+                   retry_at=coalesce(?,retry_at)
+                   WHERE post=? AND status=?""",
                 results,
             )
         record(
             log,
             event="public_type_shadow_scores",
             fit=fit,
+            pass_number=2 if retry else 1,
             results=dict(Counter(r[0] for r in results)),
+            **diagnostic,
         )
 
 
@@ -123,6 +158,17 @@ class Arrival(NamedTuple):
 
 def metrics(db, start, end, now):
     groups = defaultdict(list)
+    retry_states = defaultdict(Counter)
+    if "retry_at" in {
+        r[1] for r in db.execute("PRAGMA table_info(public_type_shadow)")
+    }:
+        for fit, scoring, status, n in db.execute(
+            """SELECT t.fit,i.seen_at>=?,t.status,count(*) FROM public_type_shadow t
+               JOIN public_feed_impressions i USING(post) WHERE t.retry_at IS NOT NULL
+               GROUP BY 1,2,3""",
+            (start,),
+        ):
+            retry_states[fit, bool(scoring)][status] = n
     for fit, *values in db.execute("""
         SELECT t.fit,i.seen_at,i.created,t.status,t.score,t.judged,s.stage,q.rating,a.drafted,s.at
         FROM public_type_shadow t JOIN public_feed_impressions i USING(post)
@@ -187,6 +233,7 @@ def metrics(db, start, end, now):
                 "period": "scoring_window" if scoring else "before_scoring",
                 "status": dict(Counter(row.status for row in rows)),
                 **counts,
+                "scheduled_retries_by_current_status": dict(retry_states[fit, scoring]),
                 "mature_selections": picks,
             }
         )

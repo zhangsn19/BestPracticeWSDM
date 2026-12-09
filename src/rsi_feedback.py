@@ -419,6 +419,7 @@ def operational(directory, mode):
                 except (OSError, KeyError, TypeError, ValueError):
                     pass
         for name, fields in (
+            ("public-writing-patterns", ("snapshot", "interval_utc", "total", "rsi_evidence", "method")),
             ("public-quote-priority", ("snapshot", "offset", "quote_posts", "slices", "method", "limits")),
             ("public-reader-context", ("snapshot", "reader_disagreements", "later_no_claim", "groups", "limits")),
             ("public-reader-context-team", ("at", "intake", "no_claim_by_context", "limits")),
