@@ -108,12 +108,8 @@ def fetch_archive(directory, day, name):
         temporary.unlink(missing_ok=True)
 
 
-def matching_rows(path, ids, fields, optional=(), *, include_reasons=False, id_column="noteId"):
-    """Match IDs only in column zero. Consume the entire member so ZIP verifies its CRC."""
-    pattern = re.compile(
-        rb"^(?:" + b"|".join(re.escape(n.encode("ascii")) for n in ids) + rb")\t[^\n]*",
-        re.MULTILINE,
-    )
+def matching_rows(path, ids, fields, optional=(), *, include_reasons=False, id_column="noteId", match_column=None):
+    """Match complete IDs in the selected column. Read the entire member to verify its CRC."""
     with ZipFile(path) as archive:
         members = [m for m in archive.infolist() if not m.is_dir()]
         if len(members) != 1 or members[0].filename != path.stem + ".tsv":
@@ -122,6 +118,12 @@ def matching_rows(path, ids, fields, optional=(), *, include_reasons=False, id_c
             header = stream.readline().decode("utf-8-sig").rstrip("\r\n").split("\t")
             if header[0] != id_column:
                 raise ValueError(f"Expected {id_column} in column zero")
+            index = header.index(match_column) if match_column else 0
+            prefix = rb"(?:[^\t\n]*\t){" + str(index).encode() + rb"}" if index else b""
+            pattern = re.compile(
+                rb"^" + prefix + rb"(?:" + b"|".join(re.escape(n.encode("ascii")) for n in ids) + rb")(?=\t|\r?$)[^\n]*",
+                re.MULTILINE,
+            )
             indices = [header.index(name) for name in fields]
             indices.extend(
                 header.index(name) if name in header else None for name in optional
@@ -233,7 +235,7 @@ def read_status_history(path, ids):
     return statuses
 
 
-def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
+def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=(), receipt_posts=None):
     """A zero needs a complete ratings inventory and evidence the note is in this release."""
     ids = set(note_ids)
     if any(not n.isascii() or not n.isdecimal() for n in ids):
@@ -255,6 +257,33 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
     present = set()
     status_records = {}
     status_shards = []
+    peer_records = {}
+    peer_shards = []
+    peer_errors = {}
+    matched_team = set()
+    pairs = []
+    if receipt_posts is not None and eligible:
+        from public_paired_readers import read_post_notes, team_pairs
+
+        known_posts = {
+            nid: pid for nid, pid in receipt_posts.items()
+            if nid in eligible and pid and pid.isascii() and pid.isdecimal()
+        }
+        if known_posts:
+            for path, records in read_shards(
+                directory, day, "notes", fetch, peer_errors, read_post_notes, set(known_posts.values())
+            ):
+                peer_shards.append(path.name)
+                for nid, item in records:
+                    if peer_records.setdefault(nid, item) != item:
+                        peer_errors[path.name] = "Conflicting Note records"
+            if not peer_errors:
+                try:
+                    matched_team, pairs = team_pairs(known_posts, peer_records, ids)
+                except ValueError as exc:
+                    peer_errors["receipt_match"] = str(exc)
+            present.update(matched_team)
+    targets = eligible | {right for _, right in pairs}
     if eligible:
         for path, local in read_shards(
             directory,
@@ -263,7 +292,7 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
             fetch,
             errors,
             read_status_history,
-            eligible,
+            targets,
         ):
             status_shards.append(path.name)
             for nid, value in local.items():
@@ -275,7 +304,7 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
                 else:
                     status_records[nid] = value
         for path, local in read_shards(
-            directory, day, "noteRatings", fetch, errors, read_ratings, eligible
+            directory, day, "noteRatings", fetch, errors, read_ratings, targets
         ):
             scanned.add(int(path.stem.split("-")[-1]))
             for key, (at, level, reasons) in local.items():
@@ -290,12 +319,14 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
     reasons_by_note = defaultdict(Counter)
     reason_ballots = Counter()
     for (nid, _), (_, level, reasons) in votes.items():
+        if nid not in ids:
+            continue
         levels[nid][level.decode("ascii") if level in VOTE_LEVELS else "UNKNOWN"] += 1
         if reasons is not None:
             reason_ballots[nid] += 1
             reasons_by_note[nid].update(reasons)
     # Only a note with no published rating needs a separate membership check for a zero.
-    unproven = eligible - levels.keys()
+    unproven = eligible - levels.keys() - present
     if complete and unproven:
         for _, found in read_shards(
             directory, day, "notes", fetch, errors, read_notes, unproven
@@ -337,7 +368,7 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
             "published_status_history": status_records.get(nid),
             "reconstructed_note_scores_by_model": local_scores.get(nid),
         }
-    return {
+    report = {
         "snapshot_date_utc": day.isoformat(),
         "latest_possible_data_cutoff_exclusive": latest_cutoff.isoformat(),
         "published_ratings_shards": published_shards,
@@ -352,6 +383,37 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=()):
         "notes": results,
         "scope": "Distinct published participants in this snapshot, counted once per note. Deleted ratings may be absent. No Note Factor is published in these ratings.",
     }
+    if receipt_posts is not None:
+        from public_paired_readers import pair_windows
+
+        pair_rows = []
+        if complete and pairs:
+            created = {nid: item[2] for nid, item in peer_records.items()}
+            paired_ids = {nid for pair in pairs for nid in pair}
+            ballots = defaultdict(dict)
+            for (nid, rater), ballot in votes.items():
+                if nid in paired_ids:
+                    if ballot[0] < created[nid]:
+                        peer_errors["rating_time"] = "Published ballot predates a matched Note"
+                        break
+                    ballots[nid][rater] = ballot
+            if not peer_errors:
+                for left, right in pairs:
+                    pair_rows.append({
+                        "left": left, "right": right, "coverage": "counted",
+                        "archived_statuses": [(status_records.get(nid) or {}).get("current_status") or "unknown" for nid in (left, right)],
+                        "windows": pair_windows(day, created, ballots, left, right),
+                    })
+        report["same_post_readers"] = {
+            "matched_team_notes": sorted(matched_team),
+            "team_notes_with_original_id": sum(bool(receipt_posts.get(n)) for n in ids),
+            "matched_pairs": len(pairs), "pairs": pair_rows, "scanned_note_shards": peer_shards,
+            "ratings_complete": complete, "discovery_errors": peer_errors,
+            "scope": "Left is the team's Note. Right is another writer's corrective Note on the same original. "
+                     "Discovery covers supplied Notes shards. Missing Notes or votes leave exposure unknown. "
+                     "Pairs can share a Note or reader. Fixed-age counts use timestamps of retained ballots.",
+        }
+    return report
 
 
 def save_reader_feedback(directory, snapshot, start, end):
@@ -360,11 +422,13 @@ def save_reader_feedback(directory, snapshot, start, end):
     if not count or snapshot["scanned_ratings_shards"] != list(range(count)) or snapshot["archive_errors"]:
         return None
     periods = {}
+    note_periods = {}
     for nid, row in snapshot["notes"].items():
         created = snowflake_timestamp(nid)
         if created >= end:
             continue
         period = "before_scoring" if created < start else "scoring_window"
+        note_periods[nid] = period
         group = periods.setdefault(period, {
             "submitted_notes": 0, "counted_notes": 0, "notes_with_votes": 0,
             "note_rater_pairs": 0, "ballots_with_reason_fields": 0,
@@ -386,14 +450,33 @@ def save_reader_feedback(directory, snapshot, start, end):
         "snapshot_date_utc": day, "periods": periods,
         "scope": "Published votes on this writer's Notes in one cumulative release. Votes may have multiple reasons. Note ages differ. Use recurring reasons to design a trial and compare official CRH at matched ages.",
     }
+    peer = snapshot.get("same_post_readers")
+    if peer and peer["scanned_note_shards"] and not peer["discovery_errors"] and peer["ratings_complete"]:
+        from public_paired_readers import sum_pair_counts
+
+        groups = {}
+        for period in periods:
+            pairs = [row for row in peer["pairs"] if note_periods.get(row["left"]) == period]
+            mature = [p for p in pairs if p["windows"]["by_4h"]["both_age_windows_before_conservative_cutoff"]]
+            groups[period] = {
+                "team_notes_in_supplied_archive": sum(note_periods.get(nid) == period for nid in peer["matched_team_notes"]),
+                "team_notes_with_peer": len({p["left"] for p in pairs}),
+                "pairs": len(pairs),
+                "archived_status_pairs_team_then_peer": dict(Counter("/".join(p["archived_statuses"]) for p in pairs)),
+                "through_release_across_pairs": sum_pair_counts(pairs),
+                "by_4h_on_mature_pairs": {"pairs": len(mature), **sum_pair_counts(mature, "by_4h")},
+            }
+        report["same_post_readers"] = {
+            "periods": groups, "scanned_note_shards": peer["scanned_note_shards"], "scope": peer["scope"],
+        }
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"team-reader-feedback-{day}.json"
-    temporary = NamedTemporaryFile(mode="w", dir=directory, delete=False)
-    temporary_path = Path(temporary.name)
-    try:
-        with temporary as stream:
+    with NamedTemporaryFile(mode="w", dir=directory, delete=False) as stream:
+        temporary_path = Path(stream.name)
+        try:
             json.dump(report, stream)
-        temporary_path.replace(path)
-    finally:
-        temporary_path.unlink(missing_ok=True)
+            stream.close()
+            temporary_path.replace(path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
     return path

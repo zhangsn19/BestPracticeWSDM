@@ -9,7 +9,12 @@ from zipfile import ZIP_STORED, ZipFile
 from requests import HTTPError, Response
 
 from public_paired_readers import study as paired_reader_study
-from public_rating_snapshot import fetch_archive, save_reader_feedback, scan_snapshot
+from public_rating_snapshot import (
+    fetch_archive,
+    read_ratings,
+    save_reader_feedback,
+    scan_snapshot,
+)
 from quality import snowflake_timestamp
 from rsi_feedback import operational
 
@@ -102,6 +107,36 @@ class SnapshotTests(TestCase):
         self.assertEqual(latest["periods"]["before_scoring"]["levels"], {"HELPFUL": 1})
         self.assertEqual(latest["periods"]["scoring_window"]["levels"], {"NOT_HELPFUL": 1})
         self.assertNotIn("team_published_reader_feedback", operational(self.root, "test"))
+
+    def test_official_reader_report_discovers_corrective_peers_and_reads_ballots_once(self):
+        fields = b"noteId\tnoteAuthorParticipantId\tcreatedAtMillis\ttweetId\tclassification\n"
+        corrective = b"MISINFORMED_OR_POTENTIALLY_MISLEADING\n"
+        self.save(N0, fields + b"11\tleft\t1000\t42\t" + corrective + b"12\tright\t2000\t42\t" + corrective
+                  + b"13\tleft\t1000\t42\t" + corrective + b"42\talt\t1000\t43\t" + corrective
+                  + b"14\talt\t2000\t42\tNOT_MISLEADING\n" + b"17\tleft\t2000\t46\t" + corrective
+                  + b"18\tright\t3000\t46\t" + corrective)
+        self.save(R0, HEADER + b"11\ta\t1001\tHELPFUL\n12\ta\t2001\tHELPFUL\n12\tb\t2002\tHELPFUL\n"
+                  + b"13\tc\t1001\tNOT_HELPFUL\n14\td\t2001\tNOT_HELPFUL\n")
+        receipts = {"11": "42", "15": "45", "17": "46"}
+        with patch("public_rating_snapshot.read_ratings", wraps=read_ratings) as ballot_reader:
+            report = scan_snapshot(receipts, self.root, RELEASE, 1, receipt_posts=receipts)
+            self.assertEqual(ballot_reader.call_count, 1)
+        peer = report["same_post_readers"]
+        self.assertEqual(peer["matched_team_notes"], ["11", "17"])
+        self.assertEqual([(p["left"], p["right"]) for p in peer["pairs"]], [("11", "12"), ("17", "18")])
+        self.assertEqual(peer["pairs"][0]["archived_statuses"], ["unknown", "unknown"])
+        self.assertEqual(peer["pairs"][0]["windows"]["by_4h"]["paired_levels_left_then_right"], {"HELPFUL/HELPFUL": 1})
+        self.assertEqual(report["notes"]["17"]["published_raters"], 0)
+        self.assertIsNone(report["notes"]["15"]["published_raters"])
+        self.assertEqual(set(report["notes"]), set(receipts))
+        save_reader_feedback(self.root, report, 0, 2e9)
+        latest = operational(self.root, "public")["team_published_reader_feedback"]
+        self.assertEqual(latest["periods"]["scoring_window"]["levels"], {"HELPFUL": 1})
+        summary = latest["same_post_readers"]["periods"]["scoring_window"]
+        self.assertEqual(summary["pairs"], 2)
+        self.assertEqual(summary["by_4h_on_mature_pairs"]["shared_raters"], 1)
+        partial = scan_snapshot(receipts, self.root, RELEASE, 2, receipt_posts=receipts)["same_post_readers"]
+        self.assertEqual((partial["matched_pairs"], partial["ratings_complete"], partial["pairs"]), (2, False, []))
 
     def test_reverted_final_status_and_threshold_state_are_independent(self):
         header = b"noteId\tcreatedAtMillis\tcurrentStatus\tfirstNonNMRStatus\ttimestampMillisOfFirstNonNMRStatus"

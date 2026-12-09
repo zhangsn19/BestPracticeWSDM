@@ -345,6 +345,7 @@ if __name__ == "__main__":
                 args.rating_snapshot,
                 args.published_rating_shards,
                 fetch=args.fetch_archive,
+                receipt_posts={n["note_id"]: n["post_id"] for n in report["notes"]} if args.save_reader_feedback else None,
             )
             if args.save_reader_feedback:
                 from public_rating_snapshot import save_reader_feedback

@@ -2,13 +2,56 @@
 
 import argparse
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from public_rating_snapshot import VOTE_LEVELS, matching_rows, merge_vote, read_ratings
 from source_history import HOUR
+
+
+def read_post_notes(path, posts):
+    fields = (
+        "noteId",
+        "tweetId",
+        "noteAuthorParticipantId",
+        "createdAtMillis",
+        "classification",
+    )
+    return [
+        (nid.decode(), (pid.decode(), author, int(at), kind))
+        for nid, pid, author, at, kind in matching_rows(
+            path, posts, fields, match_column="tweetId"
+        )
+    ]
+
+
+def team_pairs(receipts, records, team_ids):
+    """Freeze the matches using the original and the writers before inspecting any ballots."""
+    by_post = defaultdict(list)
+    for nid, (post, author, _, kind) in records.items():
+        if (
+            author
+            and kind == b"MISINFORMED_OR_POTENTIALLY_MISLEADING"
+            and nid not in team_ids
+        ):
+            by_post[post].append(nid)
+    pairs = []
+    matched = set()
+    for nid, post in receipts.items():
+        if nid not in records:
+            continue
+        pid, author, _, _ = records[nid]
+        if pid != post or not author:
+            raise ValueError(
+                "Archived team Note disagrees with its receipt or has no author"
+            )
+        matched.add(nid)
+        pairs.extend(
+            (nid, other) for other in by_post[pid] if author != records[other][1]
+        )
+    return matched, sorted(pairs)
 
 
 def compare(left, right):
@@ -25,7 +68,7 @@ def compare(left, right):
     }
 
 
-def sum_pair_counts(rows):
+def sum_pair_counts(rows, window_name="through_release"):
     totals = Counter()
     levels = {
         key: Counter()
@@ -37,13 +80,36 @@ def sum_pair_counts(rows):
     }
     for row in rows:
         if row["coverage"] == "counted":
-            window = row["windows"]["through_release"]
+            window = row["windows"][window_name]
             totals.update(
                 {k: window[k] for k in ("left_raters", "right_raters", "shared_raters")}
             )
             for key, counts in levels.items():
                 counts.update(window[key])
     return {**totals, **levels}
+
+
+def pair_windows(day, created, ballots, left, right):
+    conservative_cutoff = int(
+        (datetime.combine(day, time.min, UTC) - timedelta(hours=48)).timestamp() * 1000
+    )
+    windows = {}
+    for age in (1, 4, None):
+        views = [
+            {
+                r: level.decode() if level in VOTE_LEVELS else "UNKNOWN"
+                for r, (at, level, _) in ballots[nid].items()
+                if age is None or at - created[nid] <= age * HOUR
+            }
+            for nid in (left, right)
+        ]
+        window = compare(*views)
+        if age is not None:
+            window["both_age_windows_before_conservative_cutoff"] = (
+                max(created[left], created[right]) + age * HOUR <= conservative_cutoff
+            )
+        windows["through_release" if age is None else f"by_{age}h"] = window
+    return windows
 
 
 def study(directory, day, pairs, shard_count):
@@ -102,27 +168,9 @@ def study(directory, day, pairs, shard_count):
                     raise ValueError("A ballot predates its Note")
                 merge_vote(ballots[nid], rater, at, level, reasons)
 
-    # Even a release assembled at midnight UTC has passed this 48h publication delay.
-    conservative_cutoff = int(
-        (datetime.combine(day, time.min, UTC) - timedelta(hours=48)).timestamp() * 1000
-    )
+    created = {nid: note[2] for nid, note in notes.items()}
     for a, b in valid:
-        windows = {}
-        for age in (1, 4, None):
-            views = [
-                {
-                    r: level.decode() if level in VOTE_LEVELS else "UNKNOWN"
-                    for r, (at, level, _) in ballots[nid].items()
-                    if age is None or at - notes[nid][2] <= age * HOUR
-                }
-                for nid in (a, b)
-            ]
-            window = compare(*views)
-            if age is not None:
-                window["both_age_windows_before_conservative_cutoff"] = (
-                    max(notes[a][2], notes[b][2]) + age * HOUR <= conservative_cutoff
-                )
-            windows["through_release" if age is None else f"by_{age}h"] = window
+        windows = pair_windows(day, created, ballots, a, b)
         rows.append({"left": a, "right": b, "coverage": "counted", "windows": windows})
     return {
         "snapshot": day.isoformat(),
