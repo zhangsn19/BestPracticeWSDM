@@ -42,12 +42,12 @@ def quota():
     return data
 
 
-def refresh(db, log, now, *, before_send=False):
+def refresh(db, log, now, *, reason="poll"):
     row = db.execute(
         "SELECT value FROM state WHERE key='public_quota_snapshot'"
     ).fetchone()
     saved = json.loads(row[0]) if row else {}
-    if not before_send and now < saved.get("next_check", 0):
+    if reason == "poll" and now < saved.get("next_check", 0):
         return saved["available"]
     try:
         data = quota()
@@ -62,11 +62,11 @@ def refresh(db, log, now, *, before_send=False):
             (json.dumps(snapshot),),
         )
     if (
-        before_send
+        reason != "poll"
         or saved.get("available") != count
         or saved.get("error") != data.get("error")
     ):
-        record(log, event="public_writing_quota", before_send=before_send, **data)
+        record(log, event="public_writing_quota", reason=reason, **data)
     return count
 
 

@@ -935,7 +935,7 @@ def flush(db, log, mode):
         snapshot = setting(db, "public_quota_snapshot", {})
         if snapshot.get("available") == 0 and now < snapshot.get("next_check", 0):
             return
-        if public_quota.refresh(db, log, now, before_send=True) <= 0:
+        if public_quota.refresh(db, log, now, reason="before_send") <= 0:
             return
     key = (mode, row["post"])
     note = ProposedMisleadingNote.model_validate_json(row["body"])
@@ -995,6 +995,8 @@ def flush(db, log, mode):
             "UPDATE submissions SET stage='confirmed',body=NULL,note_id=? WHERE mode=? AND post=?",
             (note_id, *key),
         )
+    if mode == "public" and setting(db, "quota_driven_public", False):
+        public_quota.refresh(db, log, time.time(), reason="confirmed")
     record(
         log,
         event="submitted",
