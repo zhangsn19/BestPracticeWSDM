@@ -6,8 +6,6 @@ from public_writing_patterns import compare, counts, features, same_post
 
 class WritingPatternTest(TestCase):
     def test_english_writing_cues_exclude_source_urls(self):
-        from types import SimpleNamespace
-
         note = SimpleNamespace(post=str((1_780_000_000_000 - 1288834974657) << 22),
                                at=1_780_000_000_001, sources=["https://example.org/parody/2026"], length=20,
                                summary="This remains unconfirmed. https://example.org/parody/2026")
@@ -44,7 +42,12 @@ class WritingPatternTest(TestCase):
             row("s", "7", "d", 80, ["x", "u"], True),
             row("s", "8", "e", 0, ["x"], True),
         ]
-        result = same_post(rows)["multiple_urls_shared_source"]
+        for item in rows:
+            item["tags"] = ["satire"]
+            item["cue_satire"] = "present" if item["id"] in {"2", "3", "4", "5", "7"} else "absent"
+        pairs = same_post(rows)
+        result = pairs["multiple_urls_shared_source"]
+        self.assertEqual(pairs["cue_satire_shared_source"]["overall"], result["overall"])
         for key in ("overall", "writer_balanced"):
             self.assertEqual(result[key]["pairs"], 2)
             self.assertEqual(result[key]["both_known"], 1)

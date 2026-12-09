@@ -130,6 +130,11 @@ def same_post(rows):
                 continue
             common = a["sources"] == b["sources"]
             options = []
+            if a["lang"] == "en":
+                for tag in WRITING_CUES:
+                    cue = "cue_" + tag
+                    if tag in a["tags"] and tag in b["tags"] and a[cue] != b[cue]:
+                        options.append((cue + "_shared_source", a[cue] == "present"))
             if a["urls"] != b["urls"]:
                 options.append(("multiple_urls_shared_source", a["urls"] == "multiple"))
             if common and a["year"] != b["year"]:
@@ -301,6 +306,9 @@ def reflection(study):
             },
             "original_age": group["age"],
             "english_writing_cues_by_tag": group.get("english_writing_cues_by_tag", {}),
+            "english_cues_same_post_shared_source": {
+                tag: group["same_post"].get("cue_" + tag + "_shared_source", {}) for tag in WRITING_CUES
+            },
         }
     return result
 
