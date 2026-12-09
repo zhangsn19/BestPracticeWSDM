@@ -266,6 +266,11 @@ if __name__ == "__main__":
                         report["observed_high_before_4h"] = intake_metrics(
                             db, START, END, datetime.now(UTC).timestamp()
                         )["observed_high_before_4h"]
+                    if "public_gap_followup" in present:
+                        from public_fresh_reach import timed_gap_report, trial_metrics
+
+                        now = datetime.now(UTC).timestamp()
+                        report["timed_evidence_gaps"] = timed_gap_report(db, START, END, now, trial_metrics(db, START, END, now))
                     if db.execute("SELECT 1 FROM sqlite_master WHERE name='public_reach_readings'").fetchone():
                         from public_reach_pace import forecasts
 

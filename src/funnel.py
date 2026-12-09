@@ -9,6 +9,8 @@ from pathlib import Path
 
 from quality import rate, rating_label
 
+TIMED_GAP = "growing_2_to_4h_after_early_gap"
+
 
 def reach(successes, posts):
     good, count = len(successes & posts), len(posts)
@@ -17,6 +19,15 @@ def reach(successes, posts):
         "observed_posts": count,
         "fraction_to_date": good / count if count else None,
     }
+
+
+def remember_timed_gap_draft(db, post, at, route="usual"):
+    """Count a drafted post once per route and only after assignment to the timed trial."""
+    db.execute(
+        """INSERT OR IGNORE INTO public_timed_gap_drafts(post,route,at)
+           SELECT post,?,? FROM public_reach_trials WHERE post=? AND entry=? AND at<=?""",
+        (route, at, post, TIMED_GAP, at),
+    )
 
 
 def public_intake(db, start, end, now):

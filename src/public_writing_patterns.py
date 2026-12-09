@@ -26,9 +26,22 @@ TAGS = {
 YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 
 
+# Keep the cue and its wording controls in one Note language.
+WRITING_CUES = {
+    "satire": re.compile(r"\b(?:satir(?:e|ic|ical)|parod(?:y|ies|ic|ical))\b", re.IGNORECASE),
+    "unverified_claim": re.compile(
+        r"\b(?:unconfirmed|unverified|no (?:credible |reliable |official )?(?:evidence|confirmation)|"
+        r"(?:has|have) not (?:been )?(?:confirmed|verified))\b", re.IGNORECASE
+    ),
+    "manipulated_media": re.compile(r"\b(?:19|20)\d{2}\b"),
+}
+
+
 def features(note):
     age = post_age_ms(note.post, note.at) / HOUR
+    prose = LINK.sub(" ", note.summary)
     return {
+        **{"cue_" + tag: "present" if pattern.search(prose) else "absent" for tag, pattern in WRITING_CUES.items()},
         "age": "0-1h"
         if age < 1
         else "1-2h"
@@ -202,6 +215,10 @@ def cohort(rows):
             "multiple_vs_one_url": compare(within, "urls", "multiple", "one"),
             "first_vs_last_age_band": compare(within, "age", "0-1h", "4-8h"),
         }
+    groups["english_writing_cues_by_tag"] = {
+        tag: compare([r for r in rows if r["lang"] == "en" and tag in r["tags"]], "cue_" + tag, "present", "absent")
+        for tag in WRITING_CUES
+    }
     return groups
 
 
@@ -259,7 +276,8 @@ def run(root, snapshot):
         "first_two_weeks": cohort([r for r in rows if r["week"] < 2]),
         "last_two_weeks": cohort([r for r in rows if r["week"] >= 2]),
         "total": counts(rows),
-        "method": "Source-linked misleading-post Notes from snapshot apiEarnedIn writers, written within eight hours of the original. Endpoint is first decisive status CRH by 72 hours. Tags are selected by writers and may overlap. A year is an explicit 19xx or 20xx numeral outside URLs. Length is normalized prose characters excluding URLs. Matched rates use common writer, inferred Note language and week, and original age band for non-age comparisons. Missing status is excluded from matched rates and bounded in raw results. UTC bins use Note creation. Post exposure, topic and reader local time are unavailable. Observational comparisons measure associations.",
+        "english_cue_definitions": {tag: pattern.pattern for tag, pattern in WRITING_CUES.items()},
+        "method": "Source-linked misleading-post Notes from snapshot apiEarnedIn writers, written within eight hours of the original. Endpoint is first decisive status CRH by 72 hours. Tags are selected by writers and may overlap. English cue comparisons use detected English only, with URL text removed. They measure phrase presence, including quotations and negations. A year is an explicit 19xx or 20xx numeral outside URLs. Length is normalized prose characters excluding URLs. Matched rates use common writer, inferred Note language and week, and original age band for non-age comparisons. Missing status is excluded from matched rates and bounded in raw results. UTC bins use Note creation. Post exposure, topic and reader local time are unavailable. Observational comparisons measure associations.",
     }
 
 
@@ -282,6 +300,7 @@ def reflection(study):
                 if k.startswith("utc_")
             },
             "original_age": group["age"],
+            "english_writing_cues_by_tag": group.get("english_writing_cues_by_tag", {}),
         }
     return result
 

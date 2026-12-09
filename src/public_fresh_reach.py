@@ -1,11 +1,12 @@
-"""Measure early reach on eligible posts and test an extra search on unresolved high-reach posts."""
+"""Measure early reach on eligible posts and test spare searches on unresolved, growing posts."""
 
 from collections import Counter, defaultdict
 from hashlib import sha256
 from statistics import median
 
+from funnel import TIMED_GAP
 from public_evidence_retry import OUTCOMES
-from quality import PUBLIC_AGE, PUBLIC_WEEK, snowflake_timestamp
+from quality import PUBLIC_AGE, PUBLIC_WEEK, rating_label, snowflake_timestamp
 
 FRESH = 4 * 3600
 HIGH = 100_000
@@ -17,6 +18,10 @@ def initialize(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS public_early_reach(
             post TEXT PRIMARY KEY, observed REAL NOT NULL, impressions INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS public_gap_followup(
+            post TEXT PRIMARY KEY, observed REAL NOT NULL, growth_at REAL, growth_count INTEGER);
+        CREATE TABLE IF NOT EXISTS public_timed_gap_drafts(
+            post TEXT NOT NULL, route TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(post,route));
         CREATE TABLE IF NOT EXISTS published_post_impressions(
             note_id TEXT NOT NULL, hours INTEGER NOT NULL, observed REAL NOT NULL,
             impressions INTEGER NOT NULL, PRIMARY KEY(note_id,hours));
@@ -76,6 +81,37 @@ def observe(db, posts, at, *, requested=None):
             SELECT post,?,? FROM public_feed_impressions WHERE post=? AND seen_at<=?""",
             rows,
         )
+        if requested is not None:
+            observe_timed_gaps(db, posts, requested, at)
+
+
+def observe_timed_gaps(db, posts, requested, at):
+    """Freeze the first 2–4h revisit and the first qualifying reading on a later feed request."""
+    db.execute("INSERT OR IGNORE INTO state VALUES('timed_gap_monitoring_since',?)", (str(requested),))
+    counts = {p.post.post_id: p.post.impression_count for p in posts}
+    if not counts or at < requested:
+        return
+    # Count window coverage even when the feed omits impressions or the counter decreases.
+    gaps = db.execute(
+        """SELECT i.post,i.impressions,i.created FROM public_feed_impressions i
+           JOIN public_post_priority p USING(post)
+           WHERE p.first_outcome IN (?,?) AND i.created<=i.seen_at AND i.seen_at<=p.first_gap_at
+           AND p.first_gap_at<i.created+? AND p.first_gap_at+?<=?
+           AND i.created>? AND i.created<=?""",
+        (*OUTCOMES, FRESH // 2, READING_WINDOW, requested, at - FRESH, requested - FRESH // 2),
+    )
+    readings = []
+    for pid, baseline, created in gaps:
+        if pid in counts:
+            count = counts[pid]
+            growing = (baseline is not None and count is not None and 0 <= baseline < count < HIGH
+                       and count * FRESH >= HIGH * (at - created))
+            readings.append((pid, at, at if growing else None, count if growing else None))
+    db.executemany(
+        """INSERT INTO public_gap_followup VALUES(?,?,?,?)
+           ON CONFLICT(post) DO UPDATE SET growth_at=excluded.growth_at,growth_count=excluded.growth_count
+           WHERE public_gap_followup.growth_at IS NULL AND excluded.growth_at IS NOT NULL""", readings,
+    )
 
 
 def observe_published(db, posts, at, requested=None):
@@ -169,7 +205,7 @@ def after_publication(db, start, end, now):
 
 def pending_searches(db, model, now):
     return db.execute(
-        """SELECT t.post,t.generation,t.policy FROM public_reach_trials t
+        """SELECT t.post,t.generation,t.policy,t.entry FROM public_reach_trials t
         JOIN public_feed_impressions i USING(post)
         WHERE t.model=? AND t.arm='search' AND t.outcome IS NULL
         AND i.created>? AND i.created<=?
@@ -182,16 +218,23 @@ def pending_searches(db, model, now):
 def candidates(db, model, now):
     """A completed comparison can release a post that did not receive its research slot."""
     return db.execute(
-        """SELECT p.post,CASE WHEN t.id IS NOT NULL THEN 'unchosen_in_completed_pair'
+        """SELECT p.post,CASE WHEN h.post IS NULL THEN ? WHEN t.id IS NOT NULL THEN 'unchosen_in_completed_pair'
                   WHEN EXISTS(SELECT 1 FROM quality_assignments q WHERE q.mode='public' AND q.post=p.post)
                   THEN 'skipped_quality' ELSE 'ordinary' END AS entry
         FROM public_post_priority p
         JOIN public_feed_impressions i USING(post)
-        JOIN public_early_reach h USING(post)
+        LEFT JOIN public_early_reach h USING(post)
+        LEFT JOIN public_gap_followup g USING(post)
         JOIN work w ON w.post=p.post AND w.mode='public/'||p.model AND w.retry_at IS NULL
         LEFT JOIN public_evidence_retry e ON e.post=p.post
         LEFT JOIN public_priority_trials t ON t.id=p.trial_id AND t.model=p.model
-        WHERE p.model=? AND i.created>? AND i.created<=? AND p.level>=1 AND h.observed<=?
+        WHERE p.model=? AND i.created>? AND i.created<=? AND p.level>=1
+          AND (h.observed<=? OR (h.post IS NULL AND g.growth_at<=?
+              AND p.trial_id IS NULL AND e.post IS NULL
+              AND NOT EXISTS(SELECT 1 FROM public_precheck_pilot z WHERE z.post=p.post)
+              AND NOT EXISTS(SELECT 1 FROM public_shadow_rechecks z WHERE z.post=p.post)
+              AND NOT EXISTS(SELECT 1 FROM quality_assignments z WHERE z.mode='public' AND z.post=p.post)
+              AND NOT EXISTS(SELECT 1 FROM public_revision_cases z WHERE z.post=p.post)))
           AND (p.trial_id IS NULL OR (t.pick!=p.post AND t.outcome IS NOT NULL))
           AND p.first_outcome IN (?,?, 'nonpositive')
           AND (e.post IS NULL OR e.outcome IN (?,?,'nonpositive'))
@@ -203,23 +246,34 @@ def candidates(db, model, now):
                          AND q.mode='public' AND q.outcome IS NOT 'skipped')
           AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.post=p.post AND s.mode='public')
           AND NOT EXISTS(SELECT 1 FROM public_reach_trials t WHERE t.post=p.post)
-        ORDER BY h.observed,p.seq""",
-        (model, now - FRESH, now, now, *OUTCOMES, *OUTCOMES, *OUTCOMES),
+        ORDER BY h.post IS NULL,coalesce(h.observed,g.growth_at),p.seq""",
+        (TIMED_GAP, model, now - FRESH, now, now, now, *OUTCOMES, *OUTCOMES, *OUTCOMES),
     )
 
 
 def extra_trial(db, model, visible, now, start, generation, policy):
-    """Assign a fresh high-reach post once. A control continues receiving ordinary service."""
-    active = {pid for pid, context in visible.items() if fresh_high(context.post, now)}
-    if not active:
+    """Assign one spare research opportunity. Controls continue receiving ordinary service."""
+    hot = {pid for pid, context in visible.items() if fresh_high(context.post, now)}
+    # A timed assignment freezes its exposure signal before branching. Resume only on a fresh listing.
+    timed = {pid for pid, ctx in visible.items() if FRESH // 2 <= now - ctx.post.created_at.timestamp() < FRESH}
+    if not hot and not timed:
         return None
-    for pid, gen, saved in pending_searches(db, model, now):
-        if pid in active:
+    for pid, gen, saved, entry in pending_searches(db, model, now):
+        if pid in (timed if entry == TIMED_GAP else hot):
             return pid, "search", gen, saved
-    candidate = next((r for r in candidates(db, model, now) if r[0] in active), None)
-    if candidate is None:
+    for pid, entry in candidates(db, model, now):
+        if entry != TIMED_GAP:
+            if pid in hot:
+                break
+        elif pid in timed:
+            post = visible[pid].post
+            count = post.impression_count
+            if (count is not None and count < HIGH and count * FRESH >= HIGH * (now - post.created_at.timestamp())
+                    and db.execute("SELECT 1 FROM public_gap_followup WHERE post=? AND growth_count<=?",
+                                   (pid, count)).fetchone()):
+                break
+    else:
         return None
-    pid, entry = candidate
     with db:
         n = db.execute(
             "SELECT count(*) FROM public_reach_trials WHERE model=? AND (at>=?)=? AND entry=?",
@@ -355,7 +409,7 @@ def intake_metrics(db, start, end, now):
     }
 
 
-def metrics(db, start, end, now):
+def trial_metrics(db, start, end, now):
     arms = defaultdict(Counter)
     # Read-only reports can use archives taken before the new entry groups existed.
     columns = {r[1] for r in db.execute("PRAGMA table_info(public_reach_trials)")}
@@ -373,12 +427,16 @@ def metrics(db, start, end, now):
         submitted,
         early,
         week,
+        latest_rating,
     ) in db.execute(f"""
-        SELECT t.model,t.at,t.arm,{entry_column},t.outcome,t.drafted,i.created,s.stage,s.arm,s.at,r.rating,w.rating
+        SELECT t.model,t.at,t.arm,{entry_column},t.outcome,t.drafted,i.created,s.stage,s.arm,s.at,r.rating,w.rating,
+               (SELECT c.rating FROM public_status_changes c WHERE c.note_id=s.note_id AND c.observed_at<=?
+                ORDER BY c.sequence DESC LIMIT 1)
         FROM public_reach_trials t JOIN public_feed_impressions i USING(post)
-        LEFT JOIN submissions s ON s.post=t.post AND s.mode='public'
-        LEFT JOIN public_rating_receipts r ON r.note_id=s.note_id AND r.post=s.post AND r.digest=s.draft_digest AND r.age_hours=72
-        LEFT JOIN public_rating_receipts w ON w.note_id=s.note_id AND w.post=s.post AND w.digest=s.draft_digest AND w.age_hours=168"""):
+        LEFT JOIN submissions s ON s.post=t.post AND s.mode='public' AND s.at<=?
+        LEFT JOIN public_rating_receipts r ON r.note_id=s.note_id AND r.post=s.post AND r.digest=s.draft_digest AND r.age_hours=72 AND s.at+r.observed_age<=?
+        LEFT JOIN public_rating_receipts w ON w.note_id=s.note_id AND w.post=s.post AND w.digest=s.draft_digest AND w.age_hours=168 AND s.at+w.observed_age<=?
+        WHERE t.at<=? AND t.at<?""", (now, now, now, now, now, end)):
         c = arms[
             model, "before_scoring" if at < start else "scoring_window", arm, entry
         ]
@@ -396,6 +454,8 @@ def metrics(db, start, end, now):
             confirmed=int(confirmed),
             confirmed_from_extra=int(confirmed and source == PHASE + "/search"),
         )
+        if confirmed:
+            c["latest_" + (rating_label(latest_rating) or "unknown")] += 1
         for hours, horizon, rating in (
             (72, PUBLIC_AGE, early),
             (168, PUBLIC_WEEK, week),
@@ -417,11 +477,61 @@ def metrics(db, start, end, now):
         key = (model, period, arm)
         totals[key].update(counts)
         by_entry[key][entry] = counts
+    return [
+        {"model": m, "period": p, "arm": a, **c, "by_entry": by_entry[m, p, a]}
+        for (m, p, a), c in sorted(totals.items())
+    ]
+
+
+def timed_gap_report(db, start, end, now, trials):
+    monitoring = db.execute("SELECT value FROM state WHERE key='timed_gap_monitoring_since'").fetchone()
+    if not monitoring:
+        return {"monitoring_since": None, "coverage": [], "arms": []}
+    since = float(monitoring[0])
+    coverage = []
+    for model, period, gaps, revisited, growing, awaiting in db.execute(
+        """SELECT p.model,CASE WHEN p.first_gap_at<? THEN 'before_scoring' ELSE 'scoring_window' END,
+                  count(*),count(f.observed),count(CASE WHEN f.growth_at<=? THEN 1 END),
+                  sum(CASE WHEN f.post IS NULL AND i.created+?>? THEN 1 ELSE 0 END)
+           FROM public_post_priority p JOIN public_feed_impressions i USING(post)
+           LEFT JOIN public_gap_followup f ON f.post=p.post AND f.observed<=?
+           WHERE p.first_outcome IN (?,?) AND i.created<=i.seen_at AND i.seen_at<=p.first_gap_at
+             AND p.first_gap_at<i.created+? AND i.created+?>?
+             AND p.first_gap_at<=? AND p.first_gap_at<? GROUP BY 1,2""",
+        (start, now, FRESH, now, now, *OUTCOMES, FRESH // 2, FRESH, since, now, end),
+    ):
+        coverage.append({
+            "model": model, "first_decision_period": period, "early_gaps": gaps, "revisited_2_to_4h": revisited,
+            "observed_growth_below_100k": growing, "awaiting_first_revisit": awaiting,
+            "expired_without_revisit": gaps - revisited - awaiting,
+        })
+    drafts = {
+        (model, period, arm): (any_route, usual, mature)
+        for model, period, arm, any_route, usual, mature in db.execute(
+            """SELECT t.model,CASE WHEN t.at<? THEN 'before_scoring' ELSE 'scoring_window' END,t.arm,
+                      count(DISTINCT d.post),count(DISTINCT CASE WHEN d.route='usual' THEN d.post END),
+                      count(DISTINCT CASE WHEN min(?,i.created+8*3600)+84*3600<=? THEN d.post END)
+               FROM public_reach_trials t JOIN public_feed_impressions i USING(post)
+               LEFT JOIN public_timed_gap_drafts d ON d.post=t.post AND d.at<=?
+               WHERE t.entry=? AND t.at<=? AND t.at<? GROUP BY 1,2,3""", (start, end, now, now, TIMED_GAP, now, end),
+        )
+    }
+    arms = []
+    for row in trials:
+        if counts := row["by_entry"].get(TIMED_GAP):
+            m, period, arm = row["model"], row["period"], row["arm"]
+            any_route, usual, mature = drafts[m, period, arm]
+            arms.append({"model": m, "assignment_period": period, "arm": arm, **counts,
+                         "drafted_after_assignment": any_route, "drafted_after_assignment_usual_routes": usual,
+                         "mature_drafted_72h": mature})
+    return {"monitoring_since": since, "coverage": coverage, "arms": arms}
+
+
+def metrics(db, start, end, now):
+    trials = trial_metrics(db, start, end, now)
     return {
         **intake_metrics(db, start, end, now),
         "after_publication": after_publication(db, start, end, now),
-        "trial": [
-            {"model": m, "period": p, "arm": a, **c, "by_entry": by_entry[m, p, a]}
-            for (m, p, a), c in sorted(totals.items())
-        ],
+        "timed_evidence_gaps": timed_gap_report(db, start, end, now, trials),
+        "trial": trials,
     }

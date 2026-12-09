@@ -1167,10 +1167,17 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                 f"Coverage {dict(data['coverage'])}. Median paired gain {data['median_impression_gain']}. "
                 f"Same-text 72h reader outcomes by gain {data['ratings_by_gain']}."
             )
+        for row in fresh_reach.get("timed_evidence_gaps", {}).get("coverage", []):
+            if row["model"] == model:
+                lines.append(
+                    f"Evidence gaps before age two hours ({row['first_decision_period']}). "
+                    f"{row['early_gaps']} posts, {row['revisited_2_to_4h']} revisited at age 2–4h, "
+                    f"{row['observed_growth_below_100k']} qualifying growing posts below 100,000 impressions."
+                )
         for row in fresh_reach.get("trial", []):
             if row["model"] == model:
                 lines.append(
-                    f"Fresh posts at 100,000 impressions ({row['period']}, {row['arm']}): {row['assigned']} "
+                    f"Extra research on fresh posts across reach cohorts ({row['period']}, {row['arm']}): {row['assigned']} "
                     f"assigned, {row['extra_searches']} additional searches, {row['extra_drafts']} additional "
                     f"drafts and {row['confirmed']} team submissions across all routes after assignment. "
                     f"72h: {row.get('CRH_72h',0)} CRH in {row.get('mature_72h',0)} mature assignments, "
@@ -1180,7 +1187,7 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
                 for entry, counts in row.get("by_entry", {}).items():
                     lines.append(
                         f"  {entry} contributed {counts['assigned']} assignments and {counts['confirmed']} "
-                        f"confirmed Notes, with {counts.get('CRH_72h', 0)} CRH across "
+                        f"confirmed Notes and {counts.get('extra_drafts', 0)} extra drafts, with {counts.get('CRH_72h', 0)} CRH across "
                         f"{counts.get('mature_72h', 0)} mature slots at 72h."
                     )
         for row in receipts.get("public_reader_allocation", []):

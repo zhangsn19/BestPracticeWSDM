@@ -307,6 +307,103 @@ class PriorityTests(TestCase):
             quality.summary(self.db, 1, "public")["incumbent"]["reserved"], 0
         )
 
+    def test_restore_early_gap_only_from_matching_first_ordinary_skip(self):
+        self.arrive("known", 2)
+        self.arrive("conflicting", 2)
+        self.arrive("published", 2)
+        before = self.now - 10
+        events = []
+        for pid, initial, final in (("known", "NOT ENOUGH EVIDENCE", "skipped"),
+                                    ("conflicting", "NO NOTE NEEDED", "skipped"),
+                                    ("published", "NOT ENOUGH EVIDENCE", "positive"),
+                                    ("conflicting", "NOT ENOUGH EVIDENCE", "skipped")):
+            stamp = datetime.fromtimestamp(before, UTC).isoformat()
+            events.append({"event": "decision", "mode": "public", "generation": 1, "post_id": pid,
+                           "incumbent": initial, "outcome": final, "at": stamp})
+            before += 1
+        self.args.log.write_text("".join(json.dumps(e) + "\n" for e in events))
+        self.db.execute("UPDATE public_post_priority SET first_outcome='NOT ENOUGH EVIDENCE'")
+        priority.restore_first_outcomes(self.db, "test", self.now, self.args.log)
+        times = dict(self.db.execute("SELECT post,first_gap_at FROM public_post_priority"))
+        self.assertEqual(times, {"known": self.now - 10, "conflicting": None, "published": None})
+
+    def test_timed_gap_needs_a_later_feed_reading_and_growing_reach(self):
+        created = self.now - 2 * 3600
+        posts = {}
+        for pid in ("A", "B", "other_trial", "flat", "missing", "slow", "late", "closed", "too_recent"):
+            post = self.arrive(pid, 2)
+            posts[pid] = post
+            post.post.created_at = datetime.fromtimestamp(created, UTC)
+            post.post.impression_count = {"flat": 45_000, "missing": None, "slow": 49_999}.get(pid, 65_000)
+            self.db.execute("UPDATE public_feed_impressions SET seen_at=?,created=?,impressions=45000 WHERE post=?",
+                            (created + 2000, created, pid))
+            if pid != "other_trial":
+                self.db.execute("DELETE FROM public_evidence_retry WHERE post=?", (pid,))
+            outcome = "NO NOTE NEEDED" if pid == "closed" else "NOT ENOUGH EVIDENCE"
+            decision = {"late": self.now, "too_recent": self.now - 590}.get(pid, created + 3700)
+            priority.remember_first_outcome(self.db, "test", pid, outcome, decision)
+        def observe(requested, at):
+            reach.observe(self.db, list(posts.values()), at, requested=requested)
+
+        observe(self.now - 1, self.now + 1)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM public_gap_followup").fetchone()[0], 0)
+        observe(self.now, self.now + 1)
+        counts = reach.metrics(self.db, compete.START, compete.END, self.now + 1)["timed_evidence_gaps"]["coverage"][0]
+        self.assertEqual((counts["early_gaps"], counts["revisited_2_to_4h"], counts["observed_growth_below_100k"]),
+                         (7, 6, 3))
+        self.assertEqual(dict(reach.candidates(self.db, "test", self.now + 2)),
+                         {"A": reach.TIMED_GAP, "B": reach.TIMED_GAP})
+        # A later decreasing counter cannot trigger a first assignment even while its average pace is high.
+        posts["A"].post.impression_count = 64_999
+        def assign(pid, policy="initial", at=None):
+            return reach.extra_trial(self.db, "test", {pid: posts[pid]}, self.now + 5 if at is None else at,
+                                     compete.START, 1, policy)
+        self.assertIsNone(assign("A"))
+        posts["A"].post.impression_count = 65_000
+        allocated = {}
+        for pid in ("A", "B"):
+            row = assign(pid)
+            allocated[row[1]] = pid
+            self.assertEqual(row[0], pid)
+        self.assertEqual(set(allocated), {"search", "usual"})
+        self.assertEqual(self.db.execute("SELECT count(*) FROM submissions").fetchone()[0], 0)
+        # Initialization and a weaker reading keep an existing reservation and its frozen search policy.
+        compete.initialize(self.db)
+        search = allocated["search"]
+        posts[search].post.impression_count = None
+        self.assertEqual(assign(search, "replacement"), (search, "search", 1, "initial"))
+        self.assertIsNone(assign(search, at=created + reach.FRESH))
+        self.assertIsNone(assign(allocated["usual"]))
+        with self.db:
+            reach.finish(self.db, search, compete.Draft("NOT ENOUGH EVIDENCE"))
+        self.assertIsNone(assign(search))
+        # The same below-100k signal can appear on a later poll for a post that had initially been flat.
+        posts["flat"].post.impression_count = 55_000
+        observe(self.now + 30, self.now + 31)
+        self.assertEqual(tuple(self.db.execute("SELECT observed,growth_at FROM public_gap_followup WHERE post='flat'").fetchone()),
+                         (self.now + 1, self.now + 31))
+        # An ordinary post can produce several drafts after assignment and counts only once.
+        for _ in range(2):
+            with patch("compete.time.time", return_value=self.now + 30):
+                ordinary = compete.Draft("nonpositive", generated=True)
+                compete.remember(self.db, "public", posts[allocated["usual"]], rsi.Trial(1, "test", "", "", "screen"),
+                                 (ordinary, None, None, compete.Draft("skipped")), "public/test")
+        # Mature missing receipts, non-submissions and same-text results have distinct denominators.
+        self.db.execute("""INSERT INTO submissions(mode,post,stage,at,note_id,draft_digest)
+                           VALUES('public',?,'confirmed',?,'n','submitted')""", (allocated["usual"], self.now + 60))
+        self.db.execute("INSERT INTO public_rating_receipts VALUES('n',?,'different',72,'CRH',?)",
+                        (allocated["usual"], 73 * 3600))
+        self.db.execute("INSERT INTO public_rating_receipts VALUES('n',?,'submitted',168,'CRH',?)",
+                        (allocated["usual"], 169 * 3600))
+        self.db.execute("INSERT INTO public_status_changes(note_id,rating,observed_at) VALUES('n','CRH',?)",
+                        (self.now + 168 * 3600,))
+        report = reach.metrics(self.db, compete.START, compete.END, self.now + 190 * 3600)["timed_evidence_gaps"]
+        arms = {r["arm"]: r for r in report["arms"]}
+        self.assertEqual((arms["usual"]["drafted_after_assignment"], arms["usual"]["drafted_after_assignment_usual_routes"],
+                          arms["usual"]["mature_drafted_72h"], arms["search"]["drafted_after_assignment"]), (1, 1, 1, 0))
+        self.assertEqual((arms["search"]["no_submission_72h"], arms["usual"]["missing_72h"],
+                          arms["usual"]["CRH_168h"], arms["usual"]["latest_CRH"]), (1, 1, 1, 1))
+
     def test_later_reach_crossing_allocation_and_receipts(self):
         posts = [self.arrive(str(i), 2) for i in range(4)]
         self.args.public_fresh_reach = True
@@ -915,7 +1012,7 @@ class PriorityTests(TestCase):
         )
         # Simulate resuming an older writer. Only its ordinary completed decision in this model's generation counts.
         self.db.execute(
-            "UPDATE public_post_priority SET first_outcome=NULL WHERE post='7'"
+            "UPDATE public_post_priority SET first_outcome=NULL,first_gap_at=NULL WHERE post='7'"
         )
         log = self.args.log
         for mode, event, gen, reason in (

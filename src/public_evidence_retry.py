@@ -12,6 +12,7 @@ from urllib.parse import urldefrag
 import public_image_query
 import rsi
 import rsi_feedback
+from funnel import remember_timed_gap_draft
 from iterate import record
 from note_writer.source_records import citation_links
 from note_writer.write_note import (
@@ -380,6 +381,8 @@ def run(
                         (route if outcome == "positive" else None, pid),
                     )
                 if done < end:
+                    if generated:
+                        remember_timed_gap_draft(db, pid, done)
                     db.execute(
                         """INSERT INTO public_attempts VALUES(?,?,?)
                                ON CONFLICT(window_start,post) DO UPDATE SET drafted=max(drafted,excluded.drafted)""",

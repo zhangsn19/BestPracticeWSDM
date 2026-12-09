@@ -66,7 +66,7 @@ def initialize(db):
     db.executescript("""
         CREATE TABLE IF NOT EXISTS public_post_priority(
             seq INTEGER PRIMARY KEY, post TEXT NOT NULL UNIQUE, model TEXT NOT NULL, rule TEXT NOT NULL,
-            frozen_input TEXT, level INTEGER, retry_at REAL DEFAULT 0, trial_id INTEGER, first_outcome TEXT);
+            frozen_input TEXT, level INTEGER, retry_at REAL DEFAULT 0, trial_id INTEGER, first_outcome TEXT, first_gap_at REAL);
         CREATE TABLE IF NOT EXISTS public_priority_trials(
             id INTEGER PRIMARY KEY, model TEXT NOT NULL, rule TEXT NOT NULL, arm TEXT NOT NULL,
             fifo TEXT NOT NULL, ranked TEXT NOT NULL, pick TEXT NOT NULL UNIQUE,
@@ -80,17 +80,18 @@ def initialize(db):
         db.execute("ALTER TABLE public_priority_trials ADD COLUMN quote_control TEXT")
     if "tie_verdict" not in columns:
         db.execute("ALTER TABLE public_priority_trials ADD COLUMN tie_verdict TEXT")
-    if "first_outcome" not in {
-        r[1] for r in db.execute("PRAGMA table_info(public_post_priority)")
-    }:
+    post_columns = {r[1] for r in db.execute("PRAGMA table_info(public_post_priority)")}
+    if "first_outcome" not in post_columns:
         db.execute("ALTER TABLE public_post_priority ADD COLUMN first_outcome TEXT")
+    if "first_gap_at" not in post_columns:
+        db.execute("ALTER TABLE public_post_priority ADD COLUMN first_gap_at REAL")
 
 
-def remember_first_outcome(db, model, post, initial):
+def remember_first_outcome(db, model, post, initial, gap_at=None):
     db.execute(
-        """UPDATE public_post_priority SET first_outcome=?
+        """UPDATE public_post_priority SET first_outcome=?,first_gap_at=?
            WHERE model=? AND post=? AND first_outcome IS NULL""",
-        (initial, model, post),
+        (initial, gap_at, model, post),
     )
 
 
@@ -100,7 +101,8 @@ def restore_first_outcomes(db, model, now, log):
         r[0]
         for r in db.execute(
             """SELECT p.post FROM public_post_priority p JOIN public_feed_impressions i USING(post)
-           WHERE p.model=? AND p.first_outcome IS NULL AND p.trial_id IS NULL
+           WHERE p.model=? AND (p.first_outcome IS NULL OR
+               (p.first_gap_at IS NULL AND p.first_outcome IN ('DRAFT FAILED EVIDENCE CHECK','NOT ENOUGH EVIDENCE')))
              AND i.created>? AND i.created<=?
              AND EXISTS (SELECT 1 FROM work w WHERE w.mode='public/'||p.model
                          AND w.post=p.post AND w.retry_at IS NULL)""",
@@ -129,7 +131,19 @@ def restore_first_outcomes(db, model, now, log):
                 and event.get("outcome") in ("skipped", "positive")
                 and event.get("incumbent")
             ):
-                remember_first_outcome(db, model, post, event["incumbent"])
+                try:
+                    stamp = datetime.fromisoformat(event["at"])
+                    at = stamp.timestamp() if stamp.tzinfo else None
+                except (KeyError, TypeError, ValueError):
+                    at = None
+                initial = event["incumbent"]
+                if event["outcome"] != "skipped" or initial not in ("DRAFT FAILED EVIDENCE CHECK", "NOT ENOUGH EVIDENCE"):
+                    at = None
+                db.execute(
+                    """UPDATE public_post_priority SET first_outcome=?,first_gap_at=?
+                       WHERE model=? AND post=? AND first_gap_at IS NULL
+                       AND (first_outcome IS NULL OR first_outcome=?)""", (initial, at, model, post, initial),
+                )
                 missing.remove(post)
                 if not missing:
                     break

@@ -57,7 +57,7 @@ from cnapi.submit_note import submit_note
 from cnapi.xurl_util import check_xurl_ready
 from data_models import ProposedMisleadingNote
 from draft import Draft
-from funnel import public_intake, public_yield
+from funnel import public_intake, public_yield, remember_timed_gap_draft
 from iterate import evaluate, record
 from note_writer.llm_util import model_api_key
 from note_writer.source_records import citation_links
@@ -775,7 +775,8 @@ def remember(
         elif mode == "public" and (now := time.time()) < END:
             public_window = START if now >= START else 0
             if work_key == "public/" + trial.model and decision.outcome in ("skipped", "positive"):
-                public_post_priority.remember_first_outcome(db, trial.model, post_id, initial.outcome)
+                gap_at = now if decision.outcome == "skipped" and initial.outcome in public_evidence_retry.OUTCOMES else None
+                public_post_priority.remember_first_outcome(db, trial.model, post_id, initial.outcome, gap_at)
             if (precheck_pilot and not assignment and work_key == "public/" + trial.model
                     and decision.outcome == "skipped"):
                 public_precheck_pilot.enroll(db, trial.model, post.post, initial, decision.scored_revision,
@@ -789,6 +790,8 @@ def remember(
                    ON CONFLICT(window_start,post) DO UPDATE SET drafted=max(drafted,excluded.drafted)""",
                 (public_window, post_id, int(drafted)),
             )
+            if drafted:
+                remember_timed_gap_draft(db, post_id, now, "extra" if trial.phase == public_fresh_reach.PHASE else "usual")
             if (trial.phase in {"screen", "confirm"} and not assignment and not shadow_pending
                     and alternate is None and decision.outcome == "skipped" and initial.outcome in public_evidence_retry.OUTCOMES):
                 db.execute(
@@ -885,6 +888,7 @@ def finish_public_shadow(db, trial, post, result, shadow, public_window, learn):
             (shadow.outcome, trial.generation, trial.phase, trial.model, pid),
         )
         if public_window is not None and (shadow.generated or shadow.note):
+            remember_timed_gap_draft(db, pid, time.time())
             db.execute(
                 "UPDATE public_attempts SET drafted=1 WHERE window_start=? AND post=?",
                 (public_window, pid),

@@ -1,10 +1,22 @@
 from types import SimpleNamespace
 from unittest import TestCase
 
-from public_writing_patterns import compare, counts, same_post
+from public_writing_patterns import compare, counts, features, same_post
 
 
 class WritingPatternTest(TestCase):
+    def test_english_writing_cues_exclude_source_urls(self):
+        from types import SimpleNamespace
+
+        note = SimpleNamespace(post=str((1_780_000_000_000 - 1288834974657) << 22),
+                               at=1_780_000_000_001, sources=["https://example.org/parody/2026"], length=20,
+                               summary="This remains unconfirmed. https://example.org/parody/2026")
+        cues = features(note)
+        self.assertEqual((cues["cue_unverified_claim"], cues["cue_manipulated_media"], cues["cue_satire"]),
+                         ("present", "absent", "absent"))
+        note.summary = "This parody was first archived in 2019."
+        self.assertEqual((features(note)["cue_satire"], features(note)["cue_manipulated_media"]), ("present", "present"))
+
     def test_close_pair_chosen_before_labels_and_crossover_balances_writers(self):
         def row(post, nid, author, mins, sources, y, lang="en"):
             return {
