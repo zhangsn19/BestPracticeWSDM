@@ -55,12 +55,15 @@ class PriorityTests(TestCase):
 
     def test_quota_selection_requires_reader_verification_and_keeps_x_score(self):
         self.args.workers = 2
+        self.args.public_quota_model = "other-model"
         posts = [self.arrive("a"), self.arrive("b")]
         def assess(post, *args, **kwargs):
+            self.assertEqual((kwargs["research_model"], kwargs["verification_model"]), ("other-model", "other-model"))
             note = ProposedMisleadingNote(post_id=post.post.post_id, note_text="Correct year. https://example.org/record",
                                            misleading_tags=["outdated_information"])
             return compete.Draft("nonpositive", note, -0.2, generated=True)
-        def review(post, note, hosts):
+        def review(post, note, hosts, *, model):
+            self.assertEqual(model, "other-model")
             return "gateway_pages" if post.post.post_id == "a" else None
         with (patch("public_quota.time.time", return_value=self.now),
               patch("public_quota.quota", return_value={"can_write_notes":True,"remaining_quota":2}),

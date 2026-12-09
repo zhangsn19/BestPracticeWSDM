@@ -165,8 +165,9 @@ def candidates(db, posts, model, now, log):
     return [visible[item[-1]] for item in sorted(best, reverse=True)]
 
 
-def study(post, log, policy, assess, hosts):
-    draft = assess(post, log, policy, mode="public", trace_stage=ARM)
+def study(post, log, policy, assess, hosts, model=None):
+    model_args = {"research_model": model, "verification_model": model} if model else {}
+    draft = assess(post, log, policy, mode="public", trace_stage=ARM, **model_args)
     if draft.outcome not in ("positive", "nonpositive") or not draft.note:
         return draft, None
     note = draft.note
@@ -179,7 +180,7 @@ def study(post, log, policy, assess, hosts):
         return Draft("invalid", generated=True), None
     # The X evaluation is a claim/opinion score. An independent reader check establishes
     # necessity and checks the evidence; retain its original score in the quota audit.
-    route = verify_positive(post, note, hosts)
+    route = verify_positive(post, note, hosts, **({"model": model} if model else {}))
     if not route:
         return Draft("unverified", generated=True, score=draft.score), None
     return draft, route
@@ -195,7 +196,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs):
     serving = rsi.latest_trial(db, args.model, "public")
     if not serving:
         return 0
-    pool = candidates(db, posts, args.model, now, args.log)
+    research_model = getattr(args, "public_quota_model", None)
+    pool = candidates(db, posts, research_model or args.model, now, args.log)
     selected = pool[: min(available_jobs, args.workers, remaining)]
     if not selected:
         return 0
@@ -213,6 +215,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs):
     record(
         args.log,
         event="public_quota_batch",
+        research_model=research_model or args.model,
         ranked_available=len(pool),
         selected=len(selected),
         remaining=remaining,
@@ -226,6 +229,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs):
                 policy,
                 assess,
                 getattr(args, "public_scope_publisher", ()) or (),
+                research_model,
             ): p
             for p in selected
         }

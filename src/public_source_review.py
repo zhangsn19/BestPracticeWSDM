@@ -143,7 +143,7 @@ def assign(db, model, parent, now, start):
         return arm
 
 
-def verify_positive(post, note, hosts):
+def verify_positive(post, note, hosts, *, model=None):
     links = set(citation_links(note.note_text))
     x_links = {url for url in links if status_id(url)}
     # Local network retrieval is restricted to official X lookups and operator-specified publisher hosts.
@@ -170,6 +170,7 @@ def verify_positive(post, note, hosts):
         page_actions=opened,
         open_citations=True,
         source_records=records,
+        **({"model": model} if model else {}),
     )
     direct = {r["url"] for r in records}
     checked = {urldefrag(u).url for u in opened}

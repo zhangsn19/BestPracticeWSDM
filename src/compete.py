@@ -496,6 +496,7 @@ def assess(
     image_inputs=None,
     failed_evidence=None,
     research_model=None,
+    verification_model=None,
     revision_hint="",
     require_changed_text=False,
     previously_scored_hashes=(),
@@ -542,6 +543,7 @@ def assess(
         use_official_x_records=strategy.use_official_x_records,
         record_counts=record_counts,
         research_model=research_model,
+        **({"verification_model": verification_model} if verification_model else {}),
         revision_hint=revision_hint,
         revision_source_scope=revision_source_scope,
     )
@@ -603,6 +605,7 @@ def assess(
         **({"unavailable_reference_roles": [r.relation for r in post.unavailable_references]}
            if post.unavailable_references else {}),
         research_model=research_model or os.getenv("NOTE_MODEL_NAME", "grok-4.3"),
+        **({"verification_model": verification_model} if verification_model else {}),
         **({"error_stage": result.error} if result.error else {}),
         **({"revision_hint": revision_hint} if revision_hint else {}),
         **({"revision_source_scope": revision_source_scope} if revision_source_scope else {}),
@@ -2227,6 +2230,8 @@ if __name__ == "__main__":
         metavar="1..100",
         help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
+    parser.add_argument("--public-quota-model",
+                        help="Model for quota candidate ranking, source research and both evidence checks.")
     parser.add_argument("--public-quota-fill", action="store_true",
                         help="Use available writing quota for an additional ranked search on currently listed posts.")
     parser.add_argument(
