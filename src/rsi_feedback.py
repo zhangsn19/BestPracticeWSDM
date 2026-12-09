@@ -1301,8 +1301,10 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             )
             for week in activity["weeks"]:
                 if week["period"] == "current":
+                    target = activity["required_notes_per_week"]
+                    short = max(0, target - week["confirmed_public_notes"])
                     lines.append(f"Week {week['week']} has {week['confirmed_public_notes']} confirmed notes "
-                                 f"and needs {week['notes_short_of_100']} more to reach 100.")
+                                 f"and needs {short} more to reach {target}.")
     if quality:
         label = "three High" if mode == "test" else "CRH at 72–84 hours"
         lines += [

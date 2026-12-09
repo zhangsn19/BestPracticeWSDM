@@ -71,7 +71,7 @@ X 一旦开放正式 feed，writer 就持续写正式 Note，包括计分前。�
 
 启用 `--learn-from-feedback --compare-media` 时，RSI 可以根据实际附件覆盖和过去单独测试媒体输入的配对结果，提出“开启或关闭图片输入”这一项变化。在仍可见、未投稿且证据补查后仍无法核实的正式帖上，用 `src/replay_public_media.py --model MODEL --log .run/replays/public-media-RUN.jsonl` 比较附图与纯文本研究。两组使用相同检索、核验和 X 预评。回放仅记录结果，正式 writer 在新帖子上检验策略并跟踪人评。
 
-领奖活跃度要求是八个正式计分周中至少六周各提交 100 条。公开回执里的 `weekly_prize_activity` 用正式 Note ID 的创建时间归周，给出各周已确认条数、距 100 条的差额和已达标周数。总榜按计分期 CRH 总数排序，同分时先比较投稿总数，较少者优先。[赛事排名与领奖规则](https://wsdmcup2027.github.io/)
+领奖活跃度要求是八个正式计分周中至少六周各提交 35 条。公开回执里的 `weekly_prize_activity` 用正式 Note ID 的创建时间归周，给出各周已确认条数、距 35 条的差额和已达标周数。总榜按计分期 CRH 总数排序，同分时先比较投稿总数，较少者优先。[赛事排名与领奖规则](https://wsdmcup2027.github.io/)
 
 当前参赛使用 `.venv/bin/python src/compete.py --model MODEL --publish-when-admitted` 启动单个 writer。X 正式 feed 首次成功响应后，它记录当时已存在的帖子。每个正式批次结束后等待 30 秒，再检查新到的候选。按原帖在正式提交时的年龄分组，比较提交后 72–84 小时的 CRH 率。首条提交成功后继续处理下一条，计分前也运行。正式 Note ID 确认提交，计分期以 X 的 CRH 和主办方榜单检验成绩。它沿用已有模型、X 授权及核验配置。去掉公开发布参数可以只跑资格赛。另一种入口 `.venv/bin/python src/compete.py --public-corpus --publish-when-admitted` 只用本机文本匹配，独立读取 Full Fact 的公开订阅和 ClaimReview。这个入口要求原帖完整陈述与被核查主张匹配，保留原文的纠正说明，经 X 正分评估后才提交，因而覆盖范围有限。
 

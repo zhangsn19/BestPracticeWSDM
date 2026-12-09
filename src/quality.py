@@ -318,6 +318,7 @@ def snowflake_timestamp(identifier):
 def weekly_prize_activity(db, start, end, now):
     """Count distinct confirmed formal Note IDs in the organizers' scoring weeks."""
     week_seconds = 7 * 86400
+    required_notes = 35
     counts = Counter()
     for (note_id,) in db.execute("""SELECT DISTINCT note_id FROM submissions WHERE mode='public'
                     AND stage='confirmed' AND note_id IS NOT NULL"""):
@@ -330,16 +331,16 @@ def weekly_prize_activity(db, start, end, now):
         begin = start + offset
         finish = min(begin + week_seconds, end)
         week = offset // week_seconds + 1
-        remaining = max(0, 100 - counts[week])
+        remaining = max(0, required_notes - counts[week])
         period = "upcoming" if now < begin else ("closed" if now >= finish else "current")
         weeks.append({
             "week": week, "starts_utc": datetime.fromtimestamp(begin, UTC).date().isoformat(),
-            "period": period, "confirmed_public_notes": counts[week], "notes_short_of_100": remaining,
+            "period": period, "confirmed_public_notes": counts[week], "notes_short_of_target": remaining,
         })
-    met = sum(w["notes_short_of_100"] == 0 for w in weeks)
-    open_weeks = sum(w["period"] != "closed" and w["notes_short_of_100"] > 0 for w in weeks)
+    met = sum(w["notes_short_of_target"] == 0 for w in weeks)
+    open_weeks = sum(w["period"] != "closed" and w["notes_short_of_target"] > 0 for w in weeks)
     return {
-        "required_notes_per_week": 100, "required_weeks": 6, "weeks_met": met,
+        "required_notes_per_week": required_notes, "required_weeks": 6, "weeks_met": met,
         "additional_qualifying_weeks_needed": max(0, 6 - met),
         "unmet_weeks_still_open_or_upcoming": open_weeks,
         "requirement_met": met >= 6, "weeks": weeks,
