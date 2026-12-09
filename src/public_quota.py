@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 
 import rsi
+from cnapi.get_api_eligible_posts import get_public_page
 from cnapi.xurl_util import run_xurl
 from draft import Draft
 from iterate import record
@@ -107,6 +108,27 @@ def classify(posts, model):
     return [LEVEL[values[k]] for k in data]
 
 
+def next_page_candidates(db, args, cursor, now):
+    if not cursor:
+        return []
+    saved = db.execute("SELECT value FROM state WHERE key='next_public_quota_page'").fetchone()
+    if saved and now < float(saved[0]):
+        return []
+    try:
+        posts, _ = get_public_page(getattr(args, "public_page_size", None) or args.posts, cursor)
+    except Exception as exc:  # noqa: BLE001 -- continue with the head on a follow-up page failure
+        posts = []
+        delay = 900
+        record(args.log, event="public_quota_page_error", error=type(exc).__name__)
+    else:
+        delay = 300
+        posts = [p for p in posts if 0 <= now - p.post.created_at.timestamp() < HORIZON]
+        record(args.log, event="public_quota_next_page", within_horizon=len(posts))
+    with db:
+        db.execute("INSERT OR REPLACE INTO state VALUES('next_public_quota_page',?)", (str(now + delay),))
+    return posts
+
+
 def candidates(db, posts, model, now, log):
     visible = {
         p.post.post_id: p
@@ -148,14 +170,17 @@ def candidates(db, posts, model, now, log):
     best = []
     for pid, c in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
-        if level < 2 or (
-            attempts and not (outcome == "error" and attempts < 3 and now - last >= 300)
-        ):
+        if level < 2:
             continue
+        if attempts:
+            delay = min(2700, 300 * 2 ** min(attempts - 1, 4))
+            if outcome != "error" or now - last < delay:
+                continue
         best.append(
             (
                 level,
                 now - c.post.created_at.timestamp() < 8 * 3600,
+                -attempts,
                 bool(c.suggested_source_links_with_counts),
                 c.post.impression_count or 0,
                 c.post.created_at.timestamp(),
@@ -186,7 +211,7 @@ def study(post, log, policy, assess, hosts, model=None):
     return draft, route
 
 
-def step(db, args, posts, assess, remember, flush, end, available_jobs):
+def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_page=None):
     now = time.time()
     if now >= end or available_jobs <= 0:
         return 0
@@ -197,7 +222,10 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs):
     if not serving:
         return 0
     research_model = getattr(args, "public_quota_model", None)
-    pool = candidates(db, posts, research_model or args.model, now, args.log)
+    extra_posts = next_page_candidates(db, args, next_page, now)
+    head_ids = {p.post.post_id for p in posts}
+    listed = [*posts, *(p for p in extra_posts if p.post.post_id not in head_ids)]
+    pool = candidates(db, listed, research_model or args.model, now, args.log)
     selected = pool[: min(available_jobs, args.workers, remaining)]
     if not selected:
         return 0

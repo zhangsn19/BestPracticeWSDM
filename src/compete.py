@@ -1219,7 +1219,7 @@ def fetch(db, args):
                     recovered_at = time.time()
                     public_fresh_reach.observe(db, posts[head_size:], recovered_at, requested=recovery_started)
                     public_reach_pace.observe(db, posts[head_size:], recovered_at)
-            return "public", posts, None
+            return "public", posts, public_cursor
     cursor = setting(db, "cursor")
     try:
         posts, following = get_eligible_page(
@@ -2011,7 +2011,8 @@ def batch(db, args):
                 spare -= reviewed
                 flush(db, args.log, "public")
         if getattr(args, "public_quota_fill", False) and spare > 0:
-            spare -= public_quota.step(db, args, posts, assess_draft, remember, flush, END, spare)
+            spare -= public_quota.step(db, args, posts, assess_draft, remember, flush, END, spare,
+                                       next_page=cursor)
         if shadow_enabled and spare > 0 and available == len(candidates):
             job = args.record_shadow_job
             if job is not None and job.done():

@@ -77,6 +77,43 @@ class PriorityTests(TestCase):
         self.assertEqual([tuple(row) for row in rows],[("a",-0.2,"gateway_pages"),("b",-0.2,None)])
         self.assertEqual(tuple(self.db.execute("SELECT post,arm,stage FROM submissions").fetchone()),("a",public_quota.ARM,"ready"))
 
+    def test_quota_research_recovers_service_errors_after_backoff(self):
+        ids = ["fresh", "recovered", "waiting", "unneeded", "unverified", "expired"]
+        posts = [self.arrive(pid) for pid in ids]
+        posts[-1].post.created_at = datetime.fromtimestamp(self.now - public_quota.HORIZON, UTC)
+        for pid, outcome, age in [
+            ("fresh", None, 0), ("recovered", "error", 1200), ("waiting", "error", 1199),
+            ("unneeded", "NO NOTE NEEDED", 4000), ("unverified", "unverified", 4000),
+            ("expired", "error", 4000),
+        ]:
+            self.db.execute(
+                "INSERT INTO public_quota_candidates(post,level,outcome,attempts,last_attempt) VALUES(?,3,?,?,?)",
+                (pid, outcome, 3 if outcome else 0, self.now - age),
+            )
+        self.assertEqual(
+            [p.post.post_id for p in public_quota.candidates(self.db, posts, "test", self.now, self.args.log)],
+            ["fresh", "recovered"],
+        )
+
+    def test_quota_second_page_uses_official_cursor_only_with_capacity(self):
+        self.args.posts = self.args.public_page_size = self.args.workers = 2
+        head, extra, expired = [self.arrive(pid) for pid in ("head", "extra", "expired")]
+        expired.post.created_at = datetime.fromtimestamp(self.now - public_quota.HORIZON, UTC)
+        visited = []
+        def assess(post, *args, **kwargs):
+            visited.append(post.post.post_id)
+            return compete.Draft("NO NOTE NEEDED")
+        with (patch("public_quota.time.time", return_value=self.now),
+              patch("public_quota.refresh", side_effect=[0, 1, 1]),
+              patch("public_quota.classify", return_value=[2, 3]),
+              patch("public_quota.get_public_page", return_value=([head, extra, expired], "further")) as feed):
+            for expected in (0, 1, 1):
+                used = public_quota.step(self.db, self.args, [head], assess, compete.remember,
+                                         compete.flush, compete.END, 2, next_page="page2")
+                self.assertEqual(used, expected)
+            feed.assert_called_once_with(2, "page2")
+        self.assertEqual(visited, ["extra", "head"])
+
     def test_freeze_before_research_with_error_and_restart(self):
         post = self.arrive("p")
         post.post.text = "edited text with later information"
