@@ -170,6 +170,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--audit-cited-profiles", action="store_true",
                         help="Fetch current bios from X for profile links matched to the author of another post cited by the same Note.")
+    parser.add_argument("--leaderboard-team", metavar="EXACT_NAME",
+                        help="Include the organizer's dated standings for this team in the public receipt report.")
     parser.add_argument("--save-reader-feedback", action="store_true",
                         help="Save the dated aggregate for RSI beside the writer history database after a complete ratings scan.")
     parser.add_argument("--age-reference", type=Path,
@@ -199,6 +201,8 @@ if __name__ == "__main__":
         parser.error("--age-reference requires --public")
     if args.history_db and not args.public:
         parser.error("--history-db requires --public")
+    if args.leaderboard_team and not args.public:
+        parser.error("--leaderboard-team requires --public")
     if args.save_reader_feedback and not (args.history_db and args.rating_snapshot and args.published_rating_shards):
         parser.error("--save-reader-feedback requires --history-db, --rating-snapshot and --published-rating-shards")
     if args.fetch_archive and not args.rating_snapshot:
@@ -232,6 +236,14 @@ if __name__ == "__main__":
         )
     if args.public:
         report = public_report(notes)
+        if args.leaderboard_team:
+            import requests
+            import contest_leaderboard
+
+            try:
+                report["organizer_leaderboard"] = contest_leaderboard.fetch(args.leaderboard_team)
+            except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+                report["organizer_leaderboard_error"] = type(exc).__name__
         if args.audit_cited_profiles:
             from public_profile_citations import audit_cited_profiles
             report["cited_profile_audit"] = audit_cited_profiles(report["notes"])
