@@ -172,6 +172,11 @@ if __name__ == "__main__":
                         help="Fetch current bios from X for profile links matched to the author of another post cited by the same Note.")
     parser.add_argument("--leaderboard-team", metavar="EXACT_NAME",
                         help="Include the organizer's dated standings for this team in the public receipt report.")
+    parser.add_argument("--enrollment-snapshot", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                        help="Match public receipts to a writer in cached X status and enrollment shards. "
+                             "With --leaderboard-team, also check enrollment in the board's input release.")
+    parser.add_argument("--fetch-enrollment", action="store_true",
+                        help="Cache missing status or enrollment shard 00000 for this check, including the board's release.")
     parser.add_argument("--save-reader-feedback", action="store_true",
                         help="Save the dated aggregate for RSI beside the writer history database after a complete ratings scan.")
     parser.add_argument("--age-reference", type=Path,
@@ -180,7 +185,7 @@ if __name__ == "__main__":
         "--archive-root",
         type=Path,
         default=Path(".run/x-public-data"),
-        help="Root containing YYYY/MM/DD/{noteRatings,notes} directories.",
+        help="Root containing dated YYYY/MM/DD archive directories.",
     )
     parser.add_argument(
         "--published-rating-shards",
@@ -203,6 +208,10 @@ if __name__ == "__main__":
         parser.error("--history-db requires --public")
     if args.leaderboard_team and not args.public:
         parser.error("--leaderboard-team requires --public")
+    if args.enrollment_snapshot and not args.public:
+        parser.error("--enrollment-snapshot requires --public")
+    if args.fetch_enrollment and not args.enrollment_snapshot:
+        parser.error("--fetch-enrollment requires --enrollment-snapshot")
     if args.save_reader_feedback and not (args.history_db and args.rating_snapshot and args.published_rating_shards):
         parser.error("--save-reader-feedback requires --history-db, --rating-snapshot and --published-rating-shards")
     if args.fetch_archive and not args.rating_snapshot:
@@ -238,12 +247,29 @@ if __name__ == "__main__":
         report = public_report(notes)
         if args.leaderboard_team:
             import requests
+
             import contest_leaderboard
 
             try:
                 report["organizer_leaderboard"] = contest_leaderboard.fetch(args.leaderboard_team)
             except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
                 report["organizer_leaderboard_error"] = type(exc).__name__
+        if args.enrollment_snapshot:
+            from public_rating_snapshot import ARCHIVE_ERRORS
+            from public_writer_enrollment import reconcile
+
+            board = report.get("organizer_leaderboard", {})
+            board_release = board.get("release_date") if board.get("demo") is False else None
+            try:
+                report["writer_enrollment"] = reconcile(
+                    [row["note_id"] for row in report["notes"]], args.archive_root, args.enrollment_snapshot,
+                    board_day=date.fromisoformat(board_release) if board_release else None,
+                    fetch_missing=args.fetch_enrollment,
+                )
+            except ARCHIVE_ERRORS as exc:
+                report["writer_enrollment_error"] = {
+                    "release_date": args.enrollment_snapshot.isoformat(), "error": type(exc).__name__,
+                }
         if args.audit_cited_profiles:
             from public_profile_citations import audit_cited_profiles
             report["cited_profile_audit"] = audit_cited_profiles(report["notes"])

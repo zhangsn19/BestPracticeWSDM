@@ -34,10 +34,8 @@ ARCHIVE_ERRORS = (
 
 def fetch_archive(directory, day, name):
     """Cache a dated X archive atomically. Target Note IDs never leave the local scan."""
-    if not ARCHIVE_NAME.fullmatch(name):
-        raise ValueError(
-            "Expected an official relative ratings, notes or status-history ZIP name"
-        )
+    if not ARCHIVE_NAME.fullmatch(name) and not re.fullmatch(r"userEnrollment/userEnrollment-[0-9]{5}\.zip", name):
+        raise ValueError("Expected an official relative Community Notes archive name")
     path = directory / name
     path.parent.mkdir(parents=True, exist_ok=True)
     url = f"https://ton.twimg.com/birdwatch-public-data/{day:%Y/%m/%d}/{name}"
@@ -110,10 +108,10 @@ def fetch_archive(directory, day, name):
         temporary.unlink(missing_ok=True)
 
 
-def matching_rows(path, ids, fields, optional=(), *, include_reasons=False):
+def matching_rows(path, ids, fields, optional=(), *, include_reasons=False, id_column="noteId"):
     """Match IDs only in column zero. Consume the entire member so ZIP verifies its CRC."""
     pattern = re.compile(
-        rb"^(?:" + b"|".join(n.encode("ascii") for n in ids) + rb")\t[^\n]*",
+        rb"^(?:" + b"|".join(re.escape(n.encode("ascii")) for n in ids) + rb")\t[^\n]*",
         re.MULTILINE,
     )
     with ZipFile(path) as archive:
@@ -122,8 +120,8 @@ def matching_rows(path, ids, fields, optional=(), *, include_reasons=False):
             raise ValueError("Unexpected TSV member")
         with archive.open(members[0]) as stream:
             header = stream.readline().decode("utf-8-sig").rstrip("\r\n").split("\t")
-            if header[0] != "noteId":
-                raise ValueError("Expected noteId in column zero")
+            if header[0] != id_column:
+                raise ValueError(f"Expected {id_column} in column zero")
             indices = [header.index(name) for name in fields]
             indices.extend(
                 header.index(name) if name in header else None for name in optional
