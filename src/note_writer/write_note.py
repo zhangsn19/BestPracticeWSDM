@@ -270,6 +270,33 @@ Post text:
 
 
 URL_PATTERN = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+# Visible signatures of UTF-8 bytes decoded as Latin-1 or Windows-1252.
+BROKEN_ENCODING = re.compile(r"[\x80-\x9f\ufffd]|[ÃÂ][\xa0-\xbf]|â€[™œ“”˜¦]")
+
+
+def readable_draft(text: str) -> str | None:
+    """Recover a reversible encoding error in prose before verification. Preserve exact citations."""
+    if not BROKEN_ENCODING.search(text):
+        return text
+    pieces = []
+    for part in re.split(f"({URL_PATTERN.pattern})", text, flags=URL_PATTERN.flags):
+        if BROKEN_ENCODING.search(part):
+            if URL_PATTERN.fullmatch(part):
+                return None
+            for encoding in ("latin-1", "cp1252"):
+                try:
+                    recovered = part.encode(encoding).decode("utf-8")
+                except UnicodeError:
+                    continue
+                if not BROKEN_ENCODING.search(recovered):
+                    part = recovered
+                    break
+            else:
+                return None
+        pieces.append(part)
+    return "".join(pieces)
+
+
 VERIFICATION_SCHEMA = {
     "type": "object",
     "properties": {"supported": {"type": "boolean"}},
@@ -529,7 +556,10 @@ def research_post_and_write_note(
         if response["decision"] != "WRITE NOTE":
             return NoteResult(**context, draft=response.get("draft"), refusal=response["decision"])
 
-        draft = response["note_text"].strip()
+        raw_draft = response["note_text"].strip()
+        draft = readable_draft(raw_draft)
+        if draft is None:
+            return NoteResult(**context, draft=raw_draft, refusal="DRAFT FAILED TEXT ENCODING CHECK")
         tags = response["misleading_tags"]
         if rejected is not None and revision_source_scope != "expand":
             old_urls = list(dict.fromkeys(URL_PATTERN.findall(rejected.note_text)))

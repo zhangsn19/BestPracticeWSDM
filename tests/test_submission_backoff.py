@@ -235,6 +235,22 @@ class SubmissionBackoffTests(TestCase):
         self.assertTrue(ctx.exception.post_specific)
         self.assertNotIn(POST_INELIGIBLE, str(ctx.exception))
 
+    def test_corrupt_queued_draft_never_posts_or_consumes_the_other_slot(self):
+        compete.save(self.db, "quota_driven_public", True)
+        self.ready("1", 60)
+        self.ready("2", 90)
+        body, = self.db.execute("SELECT body FROM submissions WHERE post='1'").fetchone()
+        draft = json.loads(body)
+        draft["note_text"] = "Le dÃ©but. https://example.org"
+        self.db.execute("UPDATE submissions SET body=? WHERE post='1'", (json.dumps(draft),))
+        with (patch.object(compete.time, "time", return_value=self.now),
+              patch.object(public_quota, "quota", return_value={"can_write_notes":True,"remaining_quota":1}),
+              patch.object(compete, "submit_note", return_value={"data":{"id":"77"}}) as send):
+            compete.flush(self.db, self.log, "public")
+        self.assertEqual([call.args[0].post_id for call in send.call_args_list], ["2"])
+        self.assertEqual(dict(self.db.execute("SELECT post,stage FROM submissions")),
+                         {"1":"rejected", "2":"confirmed"})
+
     def test_generic_forbidden_does_not_delay_a_different_verified_public_draft(self):
         compete.save(self.db, "quota_driven_public", True)
         self.ready("1", 60)

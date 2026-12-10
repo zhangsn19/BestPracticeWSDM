@@ -65,6 +65,7 @@ from note_writer.source_records import citation_links
 from note_writer.write_note import (
     attached_images,
     reader_suggestions,
+    readable_draft,
     research_post_and_write_note,
 )
 from replay_feedback_revisions import TRAITS
@@ -964,6 +965,12 @@ def send_next_ready(db, log, mode, budget=None):
             return
     key = (mode, row["post"])
     note = ProposedMisleadingNote.model_validate_json(row["body"])
+    if readable_draft(note.note_text) != note.note_text:
+        # Prior checks are tied to these exact bytes. Regeneration must precede any send.
+        with db:
+            db.execute("UPDATE submissions SET stage='rejected',body=NULL WHERE mode=? AND post=? AND stage='ready'", key)
+        record(log, event="submission_text_encoding_rejected", mode=mode, post_id=row["post"])
+        return remaining if quota_driven else None
     with db:
         db.execute(
             "UPDATE submissions SET stage='sending',at=?,draft_digest=? WHERE mode=? AND post=?",

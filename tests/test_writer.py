@@ -31,6 +31,26 @@ class WriterSmokeTest(TestCase):
         self.assertEqual(result.note.note_text, self.draft["note_text"])
         self.assertEqual(self.search.call_count, 2)
 
+    def test_recover_encoding_before_evidence_review_and_preserve_url(self):
+        from note_writer.write_note import readable_draft
+
+        url = "https://example.org/café"
+        prose = "Le début d’une blague. C’est « contagieux »."
+        for encoding in ("latin-1", "cp1252"):
+            with self.subTest(encoding=encoding):
+                self.search.reset_mock()
+                raw = prose.encode("utf-8").decode(encoding) + " " + url
+                self.search.side_effect = [dict(self.draft, note_text=raw), {"supported": True}]
+                result = research_post_and_write_note(self.post)
+                self.assertEqual(result.note.note_text, prose + " " + url)
+                self.assertIn(prose, self.search.call_args.args[0])
+        for clean in ("São Paulo · Éditions", "عربي — 日本語", "SOLOQ · LOS XOKEROS", prose):
+            self.assertEqual(readable_draft(clean), clean)
+        self.assertIsNone(readable_draft("Texte. https://example.org/dÃ©but"))
+        self.assertIsNone(readable_draft("不可恢复 \ufffd"))
+        self.search.side_effect = [dict(self.draft, note_text="不可恢复 \ufffd " + url)]
+        self.assertEqual(research_post_and_write_note(self.post).refusal, "DRAFT FAILED TEXT ENCODING CHECK")
+
     def test_revision_citation_scope_uses_search_and_independent_verification(self):
         from data_models import ProposedMisleadingNote
 
