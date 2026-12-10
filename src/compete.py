@@ -910,6 +910,13 @@ def finish_public_shadow(db, trial, post, result, shadow, public_window, learn):
 
 
 def flush(db, log, mode):
+    budget = send_next_ready(db, log, mode)
+    while budget:
+        budget = send_next_ready(db, log, mode, budget)
+
+
+def send_next_ready(db, log, mode, budget=None):
+    """Return the remaining send budget when the public queue can continue."""
     now = time.time()
     if mode == "public":
         with db:
@@ -933,16 +940,20 @@ def flush(db, log, mode):
             return
     row = db.execute(
         """SELECT * FROM submissions WHERE mode=? AND stage='ready' AND retry_at<=?
-                        ORDER BY CASE WHEN arm=? THEN 1 ELSE 0 END,created DESC LIMIT 1""",
+                        ORDER BY CASE WHEN arm=? THEN 1 ELSE 0 END,
+                                 (mode='public' AND retry_at>0),created DESC LIMIT 1""",
         (mode, now, public_precheck_pilot.ARM),
     ).fetchone()
     if not row:
         return
-    if mode == "public" and setting(db, "quota_driven_public", False):
+    quota_driven = mode == "public" and setting(db, "quota_driven_public", False)
+    if quota_driven:
         snapshot = setting(db, "public_quota_snapshot", {})
         if snapshot.get("available") == 0 and now < snapshot.get("next_check", 0):
             return
         remaining = public_quota.refresh(db, log, now, reason="before_send")
+        if budget is not None:
+            remaining = min(budget, remaining)
         if remaining <= 0:
             return
         row = public_quota.prioritize_ready(
@@ -969,6 +980,9 @@ def flush(db, log, mode):
         # remain 'sending' and are reconciled by sync(); never blindly repeat a POST.
         problem = exc if isinstance(exc, SubmissionError) else None
         details = {"problem_type": problem.problem} if problem and problem.problem else {}
+        if problem and status == 403:
+            details.update(provider_messages=problem.messages, provider_codes=problem.codes)
+        try_other_draft = False
         if status in (401, 403, 429):
             limited_to_post = bool(problem and problem.post_specific)
             fallback = 900 if status == 429 else 1800
@@ -978,14 +992,22 @@ def flush(db, log, mode):
                 retry_at = max(time.time() + 1, retry_at)
             else:
                 retry_at = time.time() + fallback
-            details.update(retry_scope="post" if limited_to_post else "account",
-                           retry_at=retry_at, server_wait=bool(problem and problem.retry_at is not None))
             with db:
+                # A positive quota does not explain a generic 403. One independently ready
+                # original may proceed; two distinct refusals trigger the account cooldown.
+                if quota_driven and problem and problem.generic_forbidden:
+                    prior = setting(db, "public_generic_refusal", {})
+                    try_other_draft = prior.get("until", 0) <= now or prior.get("post") == row["post"]
+                    db.execute("INSERT OR REPLACE INTO state VALUES('public_generic_refusal',?)",
+                               (json.dumps({"post": row["post"], "until": retry_at}),))
+                scope = "post" if limited_to_post else "draft" if try_other_draft else "account"
+                details.update(retry_scope=scope, retry_at=retry_at,
+                               server_wait=bool(problem and problem.retry_at is not None))
                 db.execute(
                     "UPDATE submissions SET stage='ready',retry_at=? WHERE mode=? AND post=?",
                     (retry_at, *key),
                 )
-                if not limited_to_post:
+                if scope == "account":
                     db.execute("INSERT OR REPLACE INTO state VALUES(?,?)",
                                ("submit_after_" + mode, json.dumps(retry_at)))
         elif status in (400, 404, 422):
@@ -1003,14 +1025,18 @@ def flush(db, log, mode):
             error=type(exc).__name__,
             **details,
         )
+        if quota_driven and (try_other_draft or (problem and problem.post_specific)):
+            return remaining
         return
     with db:
         db.execute(
             "UPDATE submissions SET stage='confirmed',body=NULL,note_id=? WHERE mode=? AND post=?",
             (note_id, *key),
         )
-    if mode == "public" and setting(db, "quota_driven_public", False):
-        public_quota.refresh(db, log, time.time(), reason="confirmed")
+        if quota_driven:
+            db.execute("DELETE FROM state WHERE key='public_generic_refusal'")
+    if quota_driven:
+        available = public_quota.refresh(db, log, time.time(), reason="confirmed")
     record(
         log,
         event="submitted",
@@ -1020,6 +1046,8 @@ def flush(db, log, mode):
         generation=row["generation"],
         arm=row["arm"],
     )
+    if quota_driven:
+        return min(remaining - 1, available)
 
 
 def capture_public_head(db, posts, observed_at, *, priority_model=None, type_fit=None):
@@ -2051,7 +2079,14 @@ def batch(db, args):
                selected=len(candidates), deferred=available-len(candidates),
                **({"reader_allocation": reader_allocation} if reader_allocation is not None else {}))
         reconcile_last_test_receipts(db, args.log)
-        return 5 if available > len(candidates) else 30
+        delay = 5 if available > len(candidates) else 30
+        if getattr(args, "public_quota_fill", False):
+            release = setting(db, "public_quota_snapshot", {}).get("estimated_release")
+            if release is not None:
+                until_check = release + 1 - time.time()
+                if 0 < until_check < delay:
+                    return until_check
+        return delay
     if repeat_page:
         return 5
     return (5 if candidates else 30) if cursor else 90

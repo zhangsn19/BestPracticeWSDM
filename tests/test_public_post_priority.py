@@ -215,6 +215,56 @@ class PriorityTests(TestCase):
             ["fresh", "recovered"],
         )
 
+    def test_refused_queue_uses_fresh_checkable_lead_after_stronger_choices(self):
+        posts = [self.arrive(pid) for pid in ("source","empty","skip","record")]
+        posts[0].note_request_suggestions = [{"suggestion":"Check the dated register"}]
+        posts[2].suggested_source_links_with_counts = [{"url":"https://example.org"}]
+        self.db.executemany("INSERT INTO public_quota_candidates(post,level) VALUES(?,?)",
+                            [("source",1),("empty",1),("skip",0),("record",2)])
+        def selected():
+            return [p.post.post_id for p in public_quota.candidates(self.db,posts,"test",self.now,self.args.log)]
+        self.assertEqual(selected(), ["record"])
+        self.db.execute("UPDATE public_quota_candidates SET attempts=1,outcome='unverified' WHERE post='record'")
+        self.assertEqual(selected(), [])
+        self.db.execute("""INSERT INTO submissions(mode,post,arm,stage,created,retry_at)
+                           VALUES('public','blocked',?,'ready',?,?)""", (public_quota.ARM,self.now-60,self.now+1800))
+        self.assertEqual(selected(), ["source"])
+        self.db.execute("UPDATE public_quota_candidates SET attempts=1,outcome='NO NOTE NEEDED' WHERE post='source'")
+        self.assertEqual(selected(), [])
+
+    def test_prepare_one_verified_draft_before_a_matched_quota_release(self):
+        self.args.workers = 2
+        compete.save(self.db,"quota_driven_public",True)
+        created = self.now - 86400 + 100
+        note_id = str((int(created*1000) - 1288834974657) << 22)
+        self.db.execute("""INSERT INTO submissions(mode,post,stage,at,note_id)
+                           VALUES('public','old','confirmed',?,?)""",(created,note_id))
+        closed = {"can_write_notes":False,"remaining_quota":0,"daily_writing_limit":1,"notes_written_in_past_24_hours":1}
+        self.assertIsNone(public_quota.next_rolling_slot(self.db,dict(closed,notes_written_in_past_24_hours=2),self.now))
+        self.assertEqual(public_quota.next_rolling_slot(self.db,closed,self.now), self.now+100)
+        posts = [self.arrive(pid) for pid in ("fresh","aging")]
+        posts[1].post.created_at = datetime.fromtimestamp(created-1,UTC)
+        for post in posts:
+            self.db.execute("INSERT INTO public_quota_candidates(post,level) VALUES(?,2)",(post.post.post_id,))
+        note = ProposedMisleadingNote(post_id="fresh",note_text="The public register gives the date. https://example.org",
+                                      misleading_tags=["factual_error"])
+        with (patch.object(public_quota.time,"time",return_value=self.now),
+              patch.object(public_quota,"quota",return_value=closed),
+              patch.object(public_quota,"study",return_value=(compete.Draft("positive",note,.2,generated=True),"gateway_pages")) as study,
+              patch.object(compete,"submit_note") as submit):
+            for expected in (1,0):
+                self.assertEqual(public_quota.step(self.db,self.args,posts,None,compete.remember,compete.flush,compete.END,2),expected)
+            study.assert_called_once()
+            self.assertEqual(study.call_args.args[0].post.post_id, "fresh")
+            submit.assert_not_called()
+        snap = compete.setting(self.db,"public_quota_snapshot")
+        self.assertEqual(snap["next_check"],self.now+101)
+        with (patch.object(compete.time,"time",return_value=self.now+101),
+              patch.object(public_quota,"quota",return_value=dict(closed,remaining_quota=1,can_write_notes=True)),
+              patch.object(compete,"submit_note",return_value={"data":{"id":"99"}}) as submit):
+            compete.flush(self.db,self.args.log,"public")
+            self.assertEqual(submit.call_args.args[0].post_id,"fresh")
+
     def test_quota_second_page_uses_official_cursor_only_with_capacity(self):
         self.args.posts = self.args.public_page_size = self.args.workers = 2
         head, extra, expired = [self.arrive(pid) for pid in ("head", "extra", "expired")]

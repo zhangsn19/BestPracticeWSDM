@@ -236,6 +236,20 @@ def quota():
     return data
 
 
+def next_rolling_slot(db, data, now):
+    limit = data.get("daily_writing_limit")
+    used = data.get("notes_written_in_past_24_hours")
+    if data.get("remaining_quota") != 0 or type(limit) is not int or type(used) is not int or not 0 < limit <= used:
+        return None
+    confirmed = db.execute("""SELECT DISTINCT note_id FROM submissions
+        WHERE mode='public' AND stage='confirmed' AND note_id IS NOT NULL""")
+    times = sorted(at for (nid,) in confirmed if nid.isascii() and nid.isdecimal()
+                   and now - 86400 < (at := snowflake_timestamp(nid)) <= now)
+    if len(times) == used:
+        return times[used - limit] + 86400
+    return None
+
+
 def refresh(db, log, now, *, reason="poll"):
     row = db.execute(
         "SELECT value FROM state WHERE key='public_quota_snapshot'"
@@ -250,6 +264,8 @@ def refresh(db, log, now, *, reason="poll"):
     count = max(0, data.get("remaining_quota", 0)) if data.get("can_write_notes") else 0
     wait = 60 if "error" in data else 180
     snapshot = {"at": now, "next_check": now + wait, "available": count, **data}
+    if (release := next_rolling_slot(db, data, now)) is not None:
+        snapshot.update(estimated_release=release, next_check=min(snapshot["next_check"], release + 1))
     with db:
         db.execute(
             "INSERT OR REPLACE INTO state VALUES('public_quota_snapshot',?)",
@@ -424,11 +440,12 @@ def next_page_candidates(db, args, cursor, now):
     return posts
 
 
-def candidates(db, posts, model, now, log):
+def candidates(db, posts, model, now, log, *, prepare_for=None):
     visible = {
         p.post.post_id: p
         for p in posts
-        if 0 <= now - p.post.created_at.timestamp() < HORIZON
+        if p.post.created_at.timestamp() <= now
+        and (prepare_for or now) < p.post.created_at.timestamp() + HORIZON
     }
     if not visible:
         return []
@@ -465,15 +482,18 @@ def candidates(db, posts, model, now, log):
                     (c.post.post_id, level),
                 )
     best = []
+    leads = []
     for pid, c in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
-        if level < 2:
+        has_lead = bool(c.suggested_source_links_with_counts or reader_suggestions(c))
+        if level < LEVEL["checkable"] or (level == LEVEL["checkable"] and not has_lead):
             continue
         if attempts:
             delay = min(2700, 300 * 2 ** min(attempts - 1, 4))
             if outcome != "error" or now - last < delay:
                 continue
-        best.append(
+        bucket = leads if level == LEVEL["checkable"] else best
+        bucket.append(
             (
                 level,
                 now - c.post.created_at.timestamp() < 8 * 3600,
@@ -484,6 +504,15 @@ def candidates(db, posts, model, now, log):
                 pid,
             )
         )
+    if not best and leads and (prepare_for is not None or db.execute(
+        """SELECT 1 FROM submissions WHERE mode='public' AND stage='ready' AND retry_at>0
+           AND created > ? - CASE WHEN arm=? THEN ? ELSE ? END LIMIT 1""",
+        (now, ARM, HORIZON, 8*3600),
+    ).fetchone()):
+        # Use an otherwise idle research slot while waiting for a send or quota release.
+        # Reader suggestions are leads. The usual citation and necessity checks apply.
+        best = leads
+        record(log, event="public_quota_alternative_leads", candidates=len(leads), prepare_for=prepare_for)
     return [visible[item[-1]] for item in sorted(best, reverse=True)]
 
 
@@ -513,8 +542,18 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     if now >= end or available_jobs <= 0:
         return 0
     remaining = refresh(db, args.log, now)
+    prepare_for = None
+    budget = min(available_jobs, args.workers, remaining)
     if remaining <= 0:
-        return 0
+        row = db.execute("SELECT value FROM state WHERE key='public_quota_snapshot'").fetchone()
+        prepare_for = json.loads(row[0]).get("estimated_release") if row else None
+        if prepare_for is None or not now < prepare_for < min(end, now + 3600):
+            return 0
+        if db.execute("""SELECT 1 FROM submissions WHERE mode='public' AND stage='ready' AND retry_at=0
+                         AND created + CASE WHEN arm=? THEN ? ELSE ? END > ? LIMIT 1""",
+                      (ARM, HORIZON, 8*3600, prepare_for)).fetchone():
+            return 0
+        budget = 1
     serving = rsi.latest_trial(db, args.model, "public")
     if not serving:
         return 0
@@ -522,9 +561,9 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     extra_posts = next_page_candidates(db, args, next_page, now)
     head_ids = {p.post.post_id for p in posts}
     listed = [*posts, *(p for p in extra_posts if p.post.post_id not in head_ids)]
-    pool = candidates(db, listed, research_model or args.model, now, args.log)
+    pool = candidates(db, listed, research_model or args.model, now, args.log, prepare_for=prepare_for)
     fit = getattr(args, "public_type_fit", None) if getattr(args, "public_reader_priority", False) else None
-    selected = reserve_vote_slot(db, pool, min(available_jobs, args.workers, remaining), fit, now)
+    selected = pool[:1] if prepare_for else reserve_vote_slot(db, pool, budget, fit, now)
     if not selected:
         return 0
     with db:
@@ -553,6 +592,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
         ranked_available=len(pool),
         selected=len(selected),
         remaining=remaining,
+        prepare_for=prepare_for,
     )
     with ThreadPoolExecutor(max_workers=len(selected)) as workers:
         jobs = {

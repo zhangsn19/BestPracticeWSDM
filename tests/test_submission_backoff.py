@@ -235,6 +235,51 @@ class SubmissionBackoffTests(TestCase):
         self.assertTrue(ctx.exception.post_specific)
         self.assertNotIn(POST_INELIGIBLE, str(ctx.exception))
 
+    def test_generic_forbidden_does_not_delay_a_different_verified_public_draft(self):
+        compete.save(self.db, "quota_driven_public", True)
+        self.ready("1", 60)
+        self.ready("2", 90)
+        err = SubmissionError(403, {"title": "Forbidden", "type": "about:blank"})
+        with (patch.object(compete.time, "time", return_value=self.now),
+              patch.object(public_quota, "quota", return_value={"can_write_notes":True,"remaining_quota":1}),
+              patch.object(compete, "submit_note", side_effect=[err,{"data":{"id":"77"}}]) as send):
+            compete.flush(self.db,self.log,"public")
+        self.assertEqual([call.args[0].post_id for call in send.call_args_list], ["1","2"])
+        self.assertEqual(compete.setting(self.db,"submit_after_public",0), 0)
+        self.assertIsNone(compete.setting(self.db,"public_generic_refusal"))
+        row = self.db.execute("SELECT retry_at,stage FROM submissions WHERE post='1'").fetchone()
+        self.assertEqual(tuple(row), (self.now+1800, "ready"))
+
+    def test_distinct_forbidden_responses_stop_the_queue_and_survive_restart(self):
+        compete.save(self.db, "quota_driven_public", True)
+        self.ready("1", 10)
+        err = SubmissionError(403, {"detail": "Forbidden"})
+        with (patch.object(compete.time, "time", return_value=self.now),
+              patch.object(public_quota, "quota", return_value={"can_write_notes":True,"remaining_quota":1}),
+              patch.object(compete, "submit_note", side_effect=err) as send):
+            compete.flush(self.db,self.log,"public")
+            self.ready("2", 30)
+            self.ready("3", 90)
+            with rsi.connect(self.log.parent/"db") as reopened:
+                compete.flush(reopened,self.log,"public")
+                compete.flush(reopened,self.log,"public")
+        self.assertEqual([call.args[0].post_id for call in send.call_args_list], ["1","2"])
+        self.assertEqual(compete.setting(self.db,"submit_after_public"),self.now+1800)
+
+    def test_x_403_wait_and_explicit_permissions_take_priority_over_remaining_quota(self):
+        with patch("cnapi.submission_error.datetime") as clock:
+            clock.now.return_value = datetime.fromtimestamp(self.now, UTC)
+            err = SubmissionError(403, {"detail":POST_INELIGIBLE}, {"Retry-After":"120"})
+        self.assertFalse(err.post_specific or err.generic_forbidden)
+        self.assertEqual(err.retry_at,self.now+120)
+        for body in ({"detail":"App does not have write access"}, {},
+                     {"errors":[{"code":220,"message":"Forbidden"}]},
+                     {"type":"https://api.x.com/2/problems/client-forbidden"}):
+            self.assertFalse(SubmissionError(403,body).generic_forbidden)
+        exhausted = SubmissionError(403, {"detail":"Forbidden"}, {"X-Rate-Limit-Remaining":"0"})
+        self.assertFalse(exhausted.generic_forbidden)
+        self.assertTrue(SubmissionError(403, {"errors":[{"message":POST_INELIGIBLE}]}).post_specific)
+
     def test_reset_fallback_and_missing_headers(self):
         date = datetime.now(UTC)
         future = date + timedelta(seconds=2700)
