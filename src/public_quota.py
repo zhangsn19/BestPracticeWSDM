@@ -1,6 +1,7 @@
 """Use available X writing quota for additional, independently verified corrections."""
 
 import json
+import secrets
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -16,11 +17,24 @@ from note_writer.source_records import citation_links
 from note_writer.write_note import URL_PATTERN, reader_suggestions
 from public_precheck_pilot import ARM as PILOT_ARM
 from public_source_review import verify_positive
+from public_vote_priority import MIN_RATERS, prefer_challenger
 from quality import rating_label, snowflake_timestamp
 
 ARM = "public_quota_research"
 HORIZON = 24 * 3600
 LEVEL = {"skip": 0, "checkable": 1, "specific_record": 2, "apparent_discrepancy": 3}
+# Frozen in public_vote_priority on earlier two-writer posts. Values estimate ten raters by 24h.
+VOTE_TYPE_FIT = "39c0925cfc458620a888f849dbc7e7bebc4749cd978bc2c1bd9c0aaddcdb06da"
+VOTE_FORECAST = {
+    "attribution": 0.4888230541,
+    "event": 0.496712629,
+    "media": 0.5017865844,
+    "other_claim": 0.4856141199,
+    "quantity": 0.4738723404,
+    "rule": 0.5232838218
+}
+
+
 EXPIRED_DRAFT = """stage='expired' AND note_id IS NULL AND receipt_digest IS NULL
     AND body IS NULL AND arm NOT IN (:quota_arm,:pilot_arm) AND retry_at<=:now
     AND created<=:now-28800 AND created>:cutoff"""
@@ -47,6 +61,94 @@ def initialize(db):
         post TEXT PRIMARY KEY, prior_arm TEXT NOT NULL, prior_generation INTEGER, prior_digest TEXT,
         prior_policy TEXT, prior_at REAL, selected_at REAL NOT NULL, attempts INTEGER DEFAULT 0,
         drafted INTEGER DEFAULT 0, outcome TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS public_quota_vote_trials(
+        id INTEGER PRIMARY KEY, assigned_at REAL NOT NULL, fit TEXT NOT NULL, arm TEXT NOT NULL,
+        baseline TEXT NOT NULL, challenger TEXT NOT NULL, chosen TEXT NOT NULL,
+        baseline_crh REAL NOT NULL, baseline_activity REAL NOT NULL,
+        challenger_crh REAL NOT NULL, challenger_activity REAL NOT NULL,
+        UNIQUE(baseline,challenger), UNIQUE(chosen))""")
+
+
+def reserve_vote_slot(db, pool, budget, fit, now):
+    """Test the marginal research slot. Earlier slots and eligibility keep their original order."""
+    selected = pool[:budget]
+    if fit is None or fit[0] != VOTE_TYPE_FIT or not selected or len(pool) <= budget:
+        return selected
+    eligible = pool[budget - 1:]
+    ids = [p.post.post_id for p in eligible]
+    marks = ",".join("?" for _ in ids)
+    # The control and alternative must tie on evidence level, age band, retry history and source leads.
+    rows = db.execute(f"""SELECT q.post,q.level,t.tag,t.score FROM public_quota_candidates q
+        JOIN public_type_shadow t ON t.post=q.post AND t.fit=? AND t.model=? AND t.status='scored'
+          AND t.judged<=? AND t.score BETWEEN 0 AND 1
+        WHERE q.attempts=0 AND q.post IN ({marks})
+          AND NOT EXISTS (SELECT 1 FROM public_quota_vote_trials v
+                          WHERE v.baseline=q.post OR v.challenger=q.post)""", (fit[0], fit[1], now, *ids))
+    features = {post: (level, (score, VOTE_FORECAST[tag]))
+                for post, level, tag, score in rows if tag in VOTE_FORECAST}
+    control = selected[-1]
+    base = features.get(control.post.post_id)
+    if base is None:
+        return selected
+
+    def tie_key(post, values):
+        return (values[0], now - post.post.created_at.timestamp() < 8 * 3600,
+                bool(post.suggested_source_links_with_counts))
+
+    alternatives = [post for post in eligible[1:] if (v := features.get(post.post.post_id))
+                    and tie_key(post, v) == tie_key(control, base) and prefer_challenger(base[1], v[1])]
+    if not alternatives:
+        return selected
+    challenger = max(alternatives, key=lambda post: features[post.post.post_id][1])
+    arm = "both_forecasts" if secrets.randbelow(2) else "existing_order"
+    chosen = challenger if arm == "both_forecasts" else control
+    with db:
+        db.execute("""INSERT INTO public_quota_vote_trials
+            (assigned_at,fit,arm,baseline,challenger,chosen,baseline_crh,baseline_activity,
+             challenger_crh,challenger_activity) VALUES(?,?,?,?,?,?,?,?,?,?)""",
+            (now, fit[0], arm, control.post.post_id, challenger.post.post_id, chosen.post.post_id,
+             *base[1], *features[challenger.post.post_id][1]))
+    selected[-1] = chosen
+    return selected
+
+
+def vote_trial_feedback(db, start, end, now, first_day_raters):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='public_quota_vote_trials'").fetchone():
+        return []
+    rows = db.execute("""SELECT v.assigned_at,v.arm,v.chosen,q.attempts,q.drafted,s.note_id,
+                                early.rating,early.observed_age,s.draft_digest,s.receipt_digest
+        FROM public_quota_vote_trials v JOIN public_quota_candidates q ON q.post=v.chosen
+        LEFT JOIN submissions s ON s.post=v.chosen AND s.mode='public' AND s.arm=? AND s.stage='confirmed'
+        LEFT JOIN public_rating_receipts early ON early.post=s.post AND early.note_id=s.note_id
+          AND early.digest=s.draft_digest AND early.age_hours=72""", (ARM,))
+    groups = defaultdict(Counter)
+    for assigned, arm, post, attempts, drafted, nid, rating, age, digest, receipt in rows:
+        period = "before_scoring" if assigned < start else "scoring_window" if assigned < end else "after_scoring"
+        c = groups[period, arm]
+        c["assigned_slots"] += 1
+        c["confirmed_notes"] += nid is not None
+        mature = now >= snowflake_timestamp(post) + HORIZON + 84 * 3600
+        c["mature_assigned_slots"] += mature
+        c["posts_with_completed_attempt"] += bool(attempts)
+        c["drafted_posts"] += bool(drafted)
+        if nid is None:
+            continue
+        count = first_day_raters.get(nid)
+        state = rating_label(rating) if age is not None and 72 * 3600 <= age < 84 * 3600 else None
+        c["confirmed_with_24h_votes"] += count is not None
+        c["ten_raters_24h"] += count is not None and count >= MIN_RATERS
+        c["published_raters_24h_total"] += count or 0
+        c["unknown_24h_votes"] += count is None
+        c["at_72h_" + (state or "pending_or_missing")] += 1
+        if count is not None and state and digest and digest == receipt:
+            c["both_endpoints_known"] += 1
+            success = count >= MIN_RATERS and state == "CRH"
+            c["ten_raters_and_crh"] += success
+            if mature:
+                c["mature_slot_joint_successes"] += success
+        elif mature:
+            c["mature_slots_with_unresolved_confirmed_note"] += 1
+    return [dict(assignment_period=p, arm=arm, **c) for (p, arm), c in sorted(groups.items())]
 
 
 def quota():
@@ -87,7 +189,7 @@ def refresh(db, log, now, *, reason="poll"):
     return count
 
 
-def feedback(db, start, end, now):
+def feedback(db, start, end, now, *, first_day_raters=None):
     """Compare ranked originals after a full research horizon and equal reader follow-up."""
     def period(stamp):
         if stamp < start:
@@ -171,6 +273,7 @@ def feedback(db, start, end, now):
             cohort["confirmed_notes"] += published is not None
             cohort[status or "no_confirmed_note"] += 1
     return {
+        "vote_priority_trials": vote_trial_feedback(db, start, end, now, first_day_raters or {}),
         "expired_draft_research": [
             dict(selection_period=p, **group) for p, group in sorted(rechecks.items())
         ],
@@ -344,7 +447,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     head_ids = {p.post.post_id for p in posts}
     listed = [*posts, *(p for p in extra_posts if p.post.post_id not in head_ids)]
     pool = candidates(db, listed, research_model or args.model, now, args.log)
-    selected = pool[: min(available_jobs, args.workers, remaining)]
+    fit = getattr(args, "public_type_fit", None) if getattr(args, "public_reader_priority", False) else None
+    selected = reserve_vote_slot(db, pool, min(available_jobs, args.workers, remaining), fit, now)
     if not selected:
         return 0
     with db:

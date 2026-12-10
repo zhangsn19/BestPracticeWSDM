@@ -286,8 +286,12 @@ if __name__ == "__main__":
                     present = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     if {"public_quota_candidates", "public_rating_receipts", "submissions"} <= present:
                         from public_quota import feedback as quota_feedback
+                        from rsi_feedback import latest_reader_feedback
 
-                        report["public_quota_feedback"] = quota_feedback(db, START, END, datetime.now(UTC).timestamp())
+                        report["public_quota_feedback"] = quota_feedback(
+                            db, START, END, datetime.now(UTC).timestamp(),
+                            first_day_raters=latest_reader_feedback(args.history_db.parent).get("published_raters_by_24h", {}),
+                        )
                     if log.is_file() and required <= present:
                         from public_feed_cadence import report as feed_cadence
                         from retry_yield import read_events
@@ -351,6 +355,14 @@ if __name__ == "__main__":
                 from public_rating_snapshot import save_reader_feedback
                 saved = save_reader_feedback(args.history_db.parent, report["public_archive"], START, END)
                 report["rsi_reader_feedback_file"] = saved.name if saved else None
+                if saved and "public_quota_feedback" in report:
+                    from contextlib import closing
+
+                    with closing(sqlite3.connect(args.history_db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+                        report["public_quota_feedback"] = quota_feedback(
+                            db, START, END, datetime.now(UTC).timestamp(),
+                            first_day_raters=json.loads(saved.read_text()).get("published_raters_by_24h", {}),
+                        )
         print(json.dumps(report, indent=2))
     elif args.json:
         print(json.dumps(notes, indent=2))

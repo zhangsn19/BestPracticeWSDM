@@ -6,6 +6,7 @@ import re
 import zlib
 from collections import Counter, defaultdict
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from zipfile import BadZipFile, ZipFile
@@ -166,8 +167,9 @@ def merge_vote(votes, key, at, level, reasons):
             votes[key] = at, level, None
 
 
-def read_ratings(path, eligible):
+def read_ratings(path, eligible, *, first_seen=None):
     votes = {}
+    earliest = {}
     for nid, person, stamp, level, reasons in matching_rows(
         path,
         eligible,
@@ -176,7 +178,13 @@ def read_ratings(path, eligible):
     ):
         if not person or not stamp.isdigit():
             raise ValueError("Invalid target rating")
-        merge_vote(votes, (nid.decode("ascii"), person), int(stamp), level, reasons)
+        key, at = (nid.decode("ascii"), person), int(stamp)
+        merge_vote(votes, key, at, level, reasons)
+        if first_seen is not None:
+            earliest[key] = min(at, earliest.get(key, at))
+    if first_seen is not None:
+        for key, at in earliest.items():
+            first_seen[key] = min(at, first_seen.get(key, at))
     return votes
 
 
@@ -252,6 +260,7 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=(), recei
     latest_cutoff = datetime.combine(day, datetime.min.time(), UTC) - timedelta(days=1)
     eligible = {n for n in ids if snowflake_timestamp(n) < latest_cutoff.timestamp()}
     votes = {}
+    first_seen = {}
     scanned = set()
     errors = {}
     present = set()
@@ -304,7 +313,7 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=(), recei
                 else:
                     status_records[nid] = value
         for path, local in read_shards(
-            directory, day, "noteRatings", fetch, errors, read_ratings, targets
+            directory, day, "noteRatings", fetch, errors, partial(read_ratings, first_seen=first_seen), targets
         ):
             scanned.add(int(path.stem.split("-")[-1]))
             for key, (at, level, reasons) in local.items():
@@ -344,6 +353,17 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=(), recei
             local_scores = reconstructed_scores(score_path, eligible)
         except (OSError, ValueError, csv.Error) as exc:
             errors[score_path.name] = type(exc).__name__
+    born_ms = {nid: round(snowflake_timestamp(nid) * 1000) for nid in ids}
+    first_day = Counter()
+    invalid_times = set()
+    for (nid, _), observed_ms in first_seen.items():
+        if nid in born_ms:
+            age = observed_ms - born_ms[nid]
+            if age < 0:
+                invalid_times.add(nid)
+            elif age <= 86_400_000:
+                first_day[nid] += 1
+    conservative_cutoff = (datetime.combine(day, datetime.min.time(), UTC) - timedelta(days=2)).timestamp()
     results = {}
     for nid in sorted(ids, key=int):
         counts = levels.get(nid, {})
@@ -361,6 +381,8 @@ def scan_snapshot(note_ids, root, day, published_shards=None, *, fetch=(), recei
         results[nid] = {
             "status": status,
             "published_raters": observed if status == "counted" else None,
+            "published_raters_by_24h": (first_day[nid] if status == "counted" and nid not in invalid_times
+                                       and born_ms[nid] / 1000 + 86400 <= conservative_cutoff else None),
             "observed_at_least": observed if counts else None,
             "helpfulness_levels_observed": dict(counts),
             "observed_ballots_with_reason_fields": reason_ballots[nid],
@@ -448,6 +470,8 @@ def save_reader_feedback(directory, snapshot, start, end):
     day = snapshot["snapshot_date_utc"]
     report = {
         "snapshot_date_utc": day, "periods": periods,
+        "published_raters_by_24h": {nid: row["published_raters_by_24h"] for nid, row in snapshot["notes"].items()
+                                    if row.get("published_raters_by_24h") is not None},
         "scope": "Published votes on this writer's Notes in one cumulative release. Votes may have multiple reasons. Note ages differ. Use recurring reasons to design a trial and compare official CRH at matched ages.",
     }
     peer = snapshot.get("same_post_readers")

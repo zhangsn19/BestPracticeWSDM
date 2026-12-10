@@ -53,6 +53,30 @@ class PriorityTests(TestCase):
             )
         return post
 
+    def test_quota_vote_trial_only_changes_marginal_evidence_ties_with_known_forecasts(self):
+        fit = (public_quota.VOTE_TYPE_FIT, "test", "{}")
+        ids = [str((int(self.now * 1000) - 1288834974657) * 2**22 + i) for i in range(5)]
+        pool = [self.arrive(pid) for pid in ids]
+        for i, (post, tag) in enumerate(zip(pool, ("event", "quantity", "no_claim", "rule", "media"))):
+            pid = post.post.post_id
+            self.db.execute("INSERT INTO public_quota_candidates(post,level) VALUES(?,?)", (pid, 2 if i==0 else 3))
+            type_shadow.capture(self.db, post, fit)
+            self.db.execute("UPDATE public_type_shadow SET tag=?,score=?,status='scored',judged=? WHERE post=?",
+                            (tag, i/10, self.now, pid))
+        # No-claim and future classification are ineligible. Slot 1 stays in place.
+        self.db.execute("UPDATE public_type_shadow SET judged=? WHERE post=?", (self.now+2, ids[4]))
+        with patch("public_quota.secrets.randbelow", return_value=1):
+            chosen = public_quota.reserve_vote_slot(self.db, pool, 2, fit, self.now)
+        self.assertEqual([p.post.post_id for p in chosen], [ids[0], ids[3]])
+        self.assertEqual(public_quota.reserve_vote_slot(self.db, pool, 2, fit, self.now), pool[:2])
+        trials = public_quota.vote_trial_feedback(self.db, compete.START, compete.END, self.now, {})
+        self.assertEqual((trials[0]["assigned_slots"], trials[0]["confirmed_notes"]), (1,0))
+        with self.db:
+            self.db.execute("DELETE FROM public_quota_vote_trials")
+            self.db.execute("UPDATE public_quota_candidates SET level=2 WHERE post=?", (ids[3],))
+        self.assertEqual(public_quota.reserve_vote_slot(self.db, pool, 2, fit, self.now), pool[:2])
+        self.assertEqual(self.db.execute("SELECT count(*) FROM public_quota_vote_trials").fetchone()[0],0)
+
     def test_quota_selection_requires_reader_verification_and_keeps_x_score(self):
         self.args.workers = 2
         self.args.public_quota_model = "other-model"

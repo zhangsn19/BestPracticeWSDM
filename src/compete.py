@@ -352,7 +352,10 @@ def sync(db, log, mode):
         metrics["public_fresh_reach"] = public_fresh_reach.metrics(db, START, END, time.time())
         metrics["public_type_shadow"] = public_type_shadow.metrics(db, START, END, time.time())
         metrics["public_post_priority"] = public_post_priority.metrics(db, START, END, time.time())
-        metrics["public_quota_feedback"] = public_quota.feedback(db, START, END, time.time())
+        metrics["public_quota_feedback"] = public_quota.feedback(
+            db, START, END, time.time(),
+            first_day_raters=rsi_feedback.latest_reader_feedback(log.parent).get("published_raters_by_24h", {}),
+        )
         metrics["public_near_zero_pilot"] = public_precheck_pilot.metrics(db, time.time(), START)
         metrics["public_source_reviews"] = public_source_review.metrics(db, START, END, time.time())
         metrics["public_revision_trial"] = public_revision_trial.results(db, START, END, time.time())

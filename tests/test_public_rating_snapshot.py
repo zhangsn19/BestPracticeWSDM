@@ -60,6 +60,27 @@ class SnapshotTests(TestCase):
             row["helpfulness_levels_observed"], {"SOMEWHAT_HELPFUL": 1, "UNKNOWN": 2}
         )
 
+    def test_first_day_is_age_matched_deduplicated_and_requires_full_coverage(self):
+        day_start = datetime.combine(RELEASE, datetime.min.time(), UTC)
+        def snowflake(age_hours):
+            ms = round((day_start - timedelta(hours=age_hours)).timestamp() * 1000)
+            return str((ms - 1288834974657) << 22), ms
+        nid, born = snowflake(80)
+        young, younger_born = snowflake(66)
+        zero, _ = snowflake(81)
+        self.save(N0, f"noteId\n{zero}\n".encode())
+        self.save(R0, HEADER + f"{nid}\ta\t{born + 500}\tHELPFUL\n"
+                  f"{nid}\tb\t{born + 86400001}\tHELPFUL\n{young}\tc\t{younger_born}\tHELPFUL\n".encode())
+        self.save(R1, HEADER + f"{nid}\ta\t{born + 86410000}\tNOT_HELPFUL\n"
+                  f"{nid}\td\t{born + 86400000}\tHELPFUL\n".encode())
+        ids = [nid, young, zero]
+        result = self.scan(ids, 2)["notes"]
+        self.assertEqual(result[nid]["published_raters"], 3)
+        self.assertEqual(result[nid]["published_raters_by_24h"], 2)
+        self.assertEqual(result[zero]["published_raters_by_24h"], 0)
+        self.assertIsNone(result[young]["published_raters_by_24h"])
+        self.assertIsNone(self.scan(ids, 3)["notes"][nid]["published_raters_by_24h"])
+
     def test_reason_counts_follow_latest_ballot_across_shards(self):
         header = HEADER.rstrip() + b"\thelpfulGoodSources\tnotHelpfulMissingKeyPoints\n"
         self.save(R0, header + b"9\ta\t1\tNOT_HELPFUL\t0\t1\n9\tb\t4\tHELPFUL\t1\t0\n")
