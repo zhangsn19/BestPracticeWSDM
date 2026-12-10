@@ -118,6 +118,61 @@ class PriorityTests(TestCase):
         full = mature["full_followup_by_rank"][0]
         self.assertEqual((full["researched_posts"], full["no_confirmed_note"], full["CRH"]), (2, 1, 1))
 
+    def test_research_replaces_only_eligible_expired_drafts_after_fresh_verification(self):
+        born = self.now - 9 * 3600
+        first = (int(born * 1000) - 1288834974657) << 22
+        rows = [
+            ("expired", "challenger", 0, None), ("expired", "incumbent", 0, None),
+            ("ready", "incumbent", 0, None), ("sending", "incumbent", 0, None),
+            ("confirmed", "incumbent", 0, "999"), ("rejected", "incumbent", 0, None),
+            ("expired", public_quota.PILOT_ARM, 0, None), ("expired", public_quota.ARM, 0, None),
+            ("expired", "incumbent", self.now + 60, None), ("expired", "incumbent", 0, "998"),
+        ]
+        posts = []
+        for i, (stage, arm, retry_at, nid) in enumerate(rows):
+            post = self.arrive(str(first + i))
+            post.post.created_at = datetime.fromtimestamp(born, UTC)
+            posts.append(post)
+            self.db.execute(
+                """INSERT INTO submissions(mode,post,stage,arm,generation,at,created,retry_at,note_id,draft_digest)
+                   VALUES('public',?,?,?,5,?,?,?,?,?)""",
+                (post.post.post_id, stage, arm, born + 700, born, retry_at, nid, "prior-text"),
+            )
+        self.args.workers = 2
+        accepted, abstained = [p.post.post_id for p in posts[:2]]
+        def assess(post, *args, **kwargs):
+            note = ProposedMisleadingNote(post_id=post.post.post_id, note_text="New context. https://example.org/report",
+                                          misleading_tags=["outdated_information"])
+            return compete.Draft("positive", note, 0.2, generated=True)
+        with (patch("public_quota.time.time", return_value=self.now),
+              patch("public_quota.refresh", return_value=2),
+              patch("public_quota.classify", side_effect=lambda batch, model: [3] * len(batch)),
+              patch("public_quota.verify_positive", side_effect=lambda p, *a, **kw: "review" if p.post.post_id == accepted else None),
+              patch("compete.flush") as send):
+            self.assertEqual(public_quota.step(self.db,self.args,posts,assess,compete.remember,send,compete.END,2),2)
+            self.assertEqual(public_quota.step(self.db,self.args,posts,assess,compete.remember,send,compete.END,2),0)
+            send.assert_called_once()
+        saved = self.db.execute("SELECT stage,arm,draft_digest,body FROM submissions WHERE post=?", (accepted,)).fetchone()
+        self.assertEqual(tuple(saved[:2]), ("ready", public_quota.ARM))
+        self.assertNotEqual(saved[2], "prior-text")
+        self.assertIn("New context.", saved[3])
+        self.assertEqual(tuple(self.db.execute("SELECT stage,arm,draft_digest FROM submissions WHERE post=?",
+                                              (abstained,)).fetchone()), ("expired", "incumbent", "prior-text"))
+        audit = self.db.execute("SELECT prior_arm,prior_generation,prior_digest,attempts FROM public_expired_draft_research WHERE post=?",
+                                (accepted,)).fetchone()
+        self.assertEqual(tuple(audit), ("challenger", 5, "prior-text", 1))
+        self.assertEqual(self.db.execute("SELECT count(*) FROM submissions").fetchone()[0], len(rows))
+        group, = public_quota.feedback(self.db, compete.START, compete.END, self.now)["expired_draft_research"]
+        self.assertEqual((group["selected_posts"], group["researched_posts"], group["drafted_posts"], group["confirmed_notes"]),
+                         (2, 2, 2, 0))
+        nid = str((int(self.now * 1000) - 1288834974657) << 22)
+        self.db.execute("UPDATE submissions SET stage='confirmed',note_id=? WHERE post=?", (nid, accepted))
+        self.db.executemany("INSERT INTO public_rating_receipts VALUES(?,?,?,?,?,?)",
+                            [(nid, accepted, saved[2], 72, "CRH", 73 * 3600),
+                             (nid, accepted, "prior-text", 168, "CRNH", 169 * 3600)])
+        score, = public_quota.feedback(self.db, compete.START, compete.END, self.now + 181 * 3600)["expired_draft_research"]
+        self.assertEqual((score["confirmed_notes"], score["at_72h_CRH"], score["at_168h_missing"]), (1, 1, 1))
+
     def test_quota_research_recovers_service_errors_after_backoff(self):
         ids = ["fresh", "recovered", "waiting", "unneeded", "unverified", "expired"]
         posts = [self.arrive(pid) for pid in ids]

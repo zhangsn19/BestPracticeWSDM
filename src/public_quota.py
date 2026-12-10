@@ -14,12 +14,18 @@ from iterate import record
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.source_records import citation_links
 from note_writer.write_note import URL_PATTERN, reader_suggestions
+from public_precheck_pilot import ARM as PILOT_ARM
 from public_source_review import verify_positive
 from quality import rating_label, snowflake_timestamp
 
 ARM = "public_quota_research"
 HORIZON = 24 * 3600
 LEVEL = {"skip": 0, "checkable": 1, "specific_record": 2, "apparent_discrepancy": 3}
+EXPIRED_DRAFT = """stage='expired' AND note_id IS NULL AND receipt_digest IS NULL
+    AND body IS NULL AND arm NOT IN (:quota_arm,:pilot_arm) AND retry_at<=:now
+    AND created<=:now-28800 AND created>:cutoff"""
+
+
 GUIDE = (
     "Prioritize a direct, checkable correction. For a reused image, identify its actual event, date or place. "
     "For a number, statement or roster, find the original document and supply the exact relevant value or words. "
@@ -29,10 +35,18 @@ GUIDE = (
 )
 
 
+def expiry_params(now):
+    return {"quota_arm": ARM, "pilot_arm": PILOT_ARM, "now": now, "cutoff": now - HORIZON}
+
+
 def initialize(db):
     db.execute("""CREATE TABLE IF NOT EXISTS public_quota_candidates(
         post TEXT PRIMARY KEY, level INTEGER NOT NULL, last_attempt REAL, outcome TEXT,
         attempts INTEGER NOT NULL DEFAULT 0, drafted INTEGER NOT NULL DEFAULT 0, score REAL, verified TEXT)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS public_expired_draft_research(
+        post TEXT PRIMARY KEY, prior_arm TEXT NOT NULL, prior_generation INTEGER, prior_digest TEXT,
+        prior_policy TEXT, prior_at REAL, selected_at REAL NOT NULL, attempts INTEGER DEFAULT 0,
+        drafted INTEGER DEFAULT 0, outcome TEXT)""")
 
 
 def quota():
@@ -86,6 +100,15 @@ def feedback(db, start, end, now):
     funnel = defaultdict(Counter)
     followup = defaultdict(Counter)
     submitted = defaultdict(Counter)
+    expired_research = {}
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='public_expired_draft_research'").fetchone():
+        expired_research = {
+            post: (selected, completed, generated)
+            for post, selected, completed, generated in db.execute(
+                "SELECT post,selected_at,attempts,drafted FROM public_expired_draft_research"
+            )
+        }
+    rechecks = defaultdict(Counter)
     rows = db.execute(
         """SELECT q.post,q.level,q.attempts,q.drafted,q.score,s.note_id,
                   early.rating,early.observed_age,late.rating,late.observed_age
@@ -108,6 +131,15 @@ def feedback(db, start, end, now):
         counts["drafted_posts"] += drafted
         published = snowflake_timestamp(note_id) if note_id else None
         counts["confirmed_notes"] += published is not None
+        recheck = None
+        if post in expired_research:
+            selected, completed, generated = expired_research[post]
+            recheck = rechecks[period(selected)]
+            recheck["selected_posts"] += 1
+            recheck["completed_attempts"] += completed
+            recheck["researched_posts"] += bool(completed)
+            recheck["drafted_posts"] += generated
+            recheck["confirmed_notes"] += published is not None
         for hours, raw, age in ((72, early, early_age), (168, late, late_age)):
             first = hours * 3600
             last = first + 12 * 3600
@@ -126,6 +158,8 @@ def feedback(db, start, end, now):
                     else:
                         status = "missing"
                 ratings[status] += 1
+                if recheck is not None:
+                    recheck[f"at_{hours}h_{status}"] += 1
             if not attempts:
                 continue
             cohort = followup[original_period, rank, hours]
@@ -137,6 +171,9 @@ def feedback(db, start, end, now):
             cohort["confirmed_notes"] += published is not None
             cohort[status or "no_confirmed_note"] += 1
     return {
+        "expired_draft_research": [
+            dict(selection_period=p, **group) for p, group in sorted(rechecks.items())
+        ],
         "by_original_period_and_rank": [
             dict(original_period=p, rank=r, **counts) for (p, r), counts in sorted(funnel.items())
         ],
@@ -216,17 +253,19 @@ def candidates(db, posts, model, now, log):
     }
     if not visible:
         return []
-    ids = tuple(visible)
-    marks = ",".join("?" for _ in ids)
-    for (pid,) in db.execute(
-        f"SELECT post FROM submissions WHERE mode='public' AND post IN ({marks})", ids
+    visible_params = {f"pid{i}": pid for i, pid in enumerate(visible)}
+    named_marks = ",".join(":" + name for name in visible_params)
+    for pid, eligible in db.execute(
+        f"SELECT post,({EXPIRED_DRAFT}) FROM submissions WHERE mode='public' AND post IN ({named_marks})",
+        {**expiry_params(now), **visible_params},
     ):
-        visible.pop(pid, None)
+        if not eligible:
+            visible.pop(pid, None)
     rows = {
         row[0]: row[1:]
         for row in db.execute(
-            f"SELECT post,level,outcome,last_attempt,attempts FROM public_quota_candidates WHERE post IN ({marks})",
-            ids,
+            f"SELECT post,level,outcome,last_attempt,attempts FROM public_quota_candidates WHERE post IN ({named_marks})",
+            visible_params,
         )
     }
     unrated = [p for pid, p in visible.items() if pid not in rows]
@@ -308,6 +347,14 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     selected = pool[: min(available_jobs, args.workers, remaining)]
     if not selected:
         return 0
+    with db:
+        db.executemany(
+            f"""INSERT OR IGNORE INTO public_expired_draft_research
+                (post,prior_arm,prior_generation,prior_digest,prior_policy,prior_at,selected_at)
+                SELECT post,arm,generation,draft_digest,policy_id,at,:now
+                FROM submissions WHERE mode='public' AND post=:post AND {EXPIRED_DRAFT}""",
+            [dict(expiry_params(now), post=p.post.post_id) for p in selected],
+        )
     strategy = rsi.ResearchStrategy.decode(serving.serving_policy)
     policy = replace(
         strategy,
@@ -364,6 +411,9 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 )
             )
             with db:
+                db.execute("""UPDATE public_expired_draft_research SET attempts=attempts+1,
+                              drafted=max(drafted,?),outcome=? WHERE post=?""",
+                           (bool(draft.generated or draft.note), draft.outcome, p.post.post_id))
                 db.execute(
                     """UPDATE public_quota_candidates SET last_attempt=?,attempts=attempts+1,outcome=?,
                            drafted=max(drafted,?),score=?,verified=? WHERE post=?""",
@@ -376,6 +426,16 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                         p.post.post_id,
                     ),
                 )
+                if route:
+                    # Only replace the archived, never-confirmed queue entry inside the transaction
+                    # which stores the independently researched draft. A send in flight stays intact.
+                    db.execute(
+                        f"""DELETE FROM submissions WHERE mode='public' AND post=:post AND {EXPIRED_DRAFT}
+                            AND EXISTS (SELECT 1 FROM public_expired_draft_research r WHERE r.post=submissions.post
+                                AND r.prior_arm=submissions.arm AND r.prior_digest IS submissions.draft_digest
+                                AND r.prior_at IS submissions.at)""",
+                        dict(expiry_params(done), post=p.post.post_id),
+                    )
                 remember(
                     db,
                     "public",
