@@ -7,6 +7,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import compete
+import public_quota
 import rsi
 from cnapi import legacy_auth, submit_note
 from cnapi.submission_error import POST_INELIGIBLE, SubmissionError, retry_time
@@ -59,6 +60,55 @@ class SubmissionBackoffTests(TestCase):
             compete.flush(self.db, self.log, "public")
             self.assertEqual(submit.call_args.args[0].post_id,"7")
             self.assertEqual(self.db.execute("SELECT note_id FROM submissions WHERE post='7'").fetchone()[0],"123")
+
+    def test_last_public_slot_uses_both_forecasts_and_tracks_confirmed_text(self):
+        fit = [public_quota.VOTE_TYPE_FIT, "writer"]
+        tags = [
+            ("1", 60, "event", .13),
+            ("2", 90, "media", .14),
+            ("3", 100, "quantity", .19),  # fewer expected votes
+            ("4", 110, "rule", .20),      # retry pending
+            ("5", 120, "rule", .21),      # earlier refusal
+            ("6", 130, "rule", .22),      # classification still unavailable at decision
+        ]
+        for post, age, tag, score in tags:
+            self.ready(post, age)
+            self.db.execute("""INSERT INTO public_type_shadow(post,fit,model,weights,status,tag,score,judged)
+                VALUES(?,?,?,'{}','scored',?,?,?)""", (post, *fit, tag, score, self.now + (post=="6")))
+        self.db.execute("UPDATE submissions SET retry_at=? WHERE post='4'", (self.now + 60,))
+        self.db.execute("UPDATE submissions SET retry_at=? WHERE post='5'", (self.now - 60,))
+        compete.save(self.db, "quota_driven_public", True)
+        compete.save(self.db, "public_ready_vote_fit", fit)
+        with (patch.object(compete.time, "time", return_value=self.now),
+              patch.object(public_quota, "quota", return_value={"can_write_notes":True, "remaining_quota":1}),
+              patch.object(compete, "submit_note", return_value={"data":{"id":"77"}}) as send):
+            compete.flush(self.db, self.log, "public")
+        self.assertEqual(send.call_args.args[0].post_id, "2")
+        read = public_quota.ready_vote_feedback
+        self.assertEqual(read(self.db, compete.START, compete.END, {})[0]["matched_confirmed"], 0)
+        digest = self.db.execute("SELECT draft_digest FROM submissions WHERE post='2'").fetchone()[0]
+        self.db.execute("UPDATE submissions SET receipt_digest=? WHERE post='2'", (digest,))
+        self.db.execute("INSERT INTO public_rating_receipts VALUES('77','2',?,72,'CRH',?)", (digest, 73*3600))
+        before, = read(self.db, compete.START, compete.END, {})
+        self.assertEqual((before["known_24h_votes"], before["at_72h_CRH"], before["both_endpoints_known"]), (0,1,0))
+        after, = read(self.db, compete.START, compete.END, {"77":10})
+        self.assertEqual((after["changed_order"], after["ten_raters_and_crh"]), (True,1))
+
+    def test_publish_order_is_preserved_with_capacity_or_without_comparable_forecasts(self):
+        fit = [public_quota.VOTE_TYPE_FIT, "writer"]
+        self.ready("1", 60)
+        self.ready("2", 90)
+        for post, tag, score in [("1", "event", .13), ("2", "media", .14)]:
+            self.db.execute("""INSERT INTO public_type_shadow(post,fit,model,weights,status,tag,score,judged)
+                VALUES(?,?,?,'{}','scored',?,?,?)""", (post, *fit, tag, score, self.now))
+        usual = self.db.execute("SELECT * FROM submissions WHERE post='1'").fetchone()
+        def choice(remaining):
+            return public_quota.prioritize_ready(self.db, usual, remaining, fit, self.now, self.log)["post"]
+        self.assertEqual(choice(2), "1")
+        self.db.execute("UPDATE public_type_shadow SET tag='no_claim' WHERE post='1'")
+        self.assertEqual(choice(1), "1")
+        self.assertEqual(choice(1), "1")
+        self.assertEqual(self.db.execute("SELECT count(*) FROM public_ready_vote_choices").fetchone()[0], 1)
 
     def test_one_post_refused_then_other_draft_published_with_same_writer(self):
         self.ready("1", 60)

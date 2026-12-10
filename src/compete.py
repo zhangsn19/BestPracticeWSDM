@@ -942,7 +942,14 @@ def flush(db, log, mode):
         snapshot = setting(db, "public_quota_snapshot", {})
         if snapshot.get("available") == 0 and now < snapshot.get("next_check", 0):
             return
-        if public_quota.refresh(db, log, now, reason="before_send") <= 0:
+        remaining = public_quota.refresh(db, log, now, reason="before_send")
+        if remaining <= 0:
+            return
+        row = public_quota.prioritize_ready(
+            db, row, remaining, setting(db, "public_ready_vote_fit"), now, log
+        )
+        deadline = row["created"] + (public_quota.HORIZON if row["arm"] == public_quota.ARM else 8 * 3600)
+        if time.time() >= min(deadline, END):
             return
     key = (mode, row["post"])
     note = ProposedMisleadingNote.model_validate_json(row["body"])
@@ -2070,6 +2077,8 @@ def run(args):
         db = rsi.connect(args.db)
         initialize(db)
         save(db, "quota_driven_public", getattr(args, "public_quota_fill", False))
+        save(db, "public_ready_vote_fit", args.public_type_fit[:2]
+             if args.public_type_fit and getattr(args, "public_reader_priority", False) else None)
         if getattr(args, "public_near_zero_pilot", False) and args.publish_when_admitted and not args.public_corpus:
             with db:
                 db.execute("INSERT OR IGNORE INTO state VALUES(?,?)", (public_precheck_pilot.ARM, str(time.time())))

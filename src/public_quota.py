@@ -6,10 +6,12 @@ import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
+from hashlib import sha256
 
 import rsi
 from cnapi.get_api_eligible_posts import get_public_page
 from cnapi.xurl_util import run_xurl
+from data_models import ProposedMisleadingNote
 from draft import Draft
 from iterate import record
 from note_writer.llm_util import get_grok_search_json_response
@@ -67,6 +69,9 @@ def initialize(db):
         baseline_crh REAL NOT NULL, baseline_activity REAL NOT NULL,
         challenger_crh REAL NOT NULL, challenger_activity REAL NOT NULL,
         UNIQUE(baseline,challenger), UNIQUE(chosen))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS public_ready_vote_choices(
+        post TEXT NOT NULL, digest TEXT NOT NULL, first_choice_at REAL NOT NULL, fit TEXT NOT NULL,
+        baseline TEXT NOT NULL, PRIMARY KEY(post,digest))""")
 
 
 def reserve_vote_slot(db, pool, budget, fit, now):
@@ -110,6 +115,76 @@ def reserve_vote_slot(db, pool, budget, fit, now):
              *base[1], *features[challenger.post.post_id][1]))
     selected[-1] = chosen
     return selected
+
+
+def prioritize_ready(db, usual, remaining, fit, now, log):
+    """Choose among immediately publishable drafts when the confirmed quota cannot fit them all."""
+    if not fit or fit[0] != VOTE_TYPE_FIT or usual["arm"] == PILOT_ARM:
+        return usual
+    rows = db.execute(
+        """SELECT s.*, t.tag AS vote_tag, t.score AS reader_score
+           FROM submissions s LEFT JOIN public_type_shadow t ON t.post=s.post
+             AND t.fit=? AND t.model=? AND t.status='scored' AND t.judged<=?
+             AND t.score BETWEEN 0 AND 1
+           WHERE s.mode='public' AND s.stage='ready' AND s.retry_at<=? AND s.arm IS NOT ?
+           ORDER BY s.created DESC, s.post""", (*fit, now, now, PILOT_ARM),
+    ).fetchall()
+    if len(rows) <= remaining:
+        return usual
+    forecasts = {
+        row["post"]: (row["reader_score"], VOTE_FORECAST[row["vote_tag"]])
+        for row in rows if row["vote_tag"] in VOTE_FORECAST
+    }
+    base = forecasts.get(usual["post"])
+    alternatives = [
+        row for row in rows
+        if (not row["retry_at"] or usual["retry_at"])
+        and prefer_challenger(base, forecasts.get(row["post"]))
+    ]
+    chosen = max(alternatives, key=lambda row: forecasts[row["post"]]) if alternatives else usual
+    # Count a distinct proposed text once even when X asks us to retry the send.
+    digest = chosen["draft_digest"]
+    if not digest:
+        note = ProposedMisleadingNote.model_validate_json(chosen["body"])
+        digest = sha256(note.note_text.encode()).hexdigest()
+    with db:
+        db.execute("""INSERT OR IGNORE INTO public_ready_vote_choices
+                      (post,digest,first_choice_at,fit,baseline) VALUES(?,?,?,?,?)""",
+                   (chosen["post"], digest, now, fit[0], usual["post"]))
+    record(log, event="public_ready_vote_choice", fit=fit[0], remaining=remaining,
+           ready=len(rows), with_forecasts=len(forecasts), baseline=usual["post"], chosen=chosen["post"],
+           baseline_crh_and_activity=base, chosen_crh_and_activity=forecasts.get(chosen["post"]),
+           draft_digest=digest)
+    return chosen
+
+
+def ready_vote_feedback(db, start, end, first_day_raters):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='public_ready_vote_choices'").fetchone():
+        return []
+    rows = db.execute("""SELECT v.first_choice_at,v.post!=v.baseline,s.note_id,r.rating
+        FROM public_ready_vote_choices v
+        LEFT JOIN submissions s ON s.mode='public' AND s.post=v.post AND s.stage='confirmed'
+          AND s.draft_digest=v.digest AND s.receipt_digest=v.digest
+        LEFT JOIN public_rating_receipts r ON r.post=v.post AND r.note_id=s.note_id
+          AND r.digest=v.digest AND r.age_hours=72 AND r.observed_age>=72*3600 AND r.observed_age<84*3600""")
+    groups = defaultdict(Counter)
+    for at, switched, nid, rating in rows:
+        period = "before_scoring" if at < start else "scoring_window" if at < end else "after_scoring"
+        counts = groups[period, bool(switched)]
+        counts["distinct_drafts"] += 1
+        counts["matched_confirmed"] += nid is not None
+        if nid is None:
+            continue
+        votes = first_day_raters.get(nid)
+        state = rating_label(rating)
+        counts["known_24h_votes"] += votes is not None
+        counts["published_raters_24h_total"] += votes or 0
+        counts["ten_raters_24h"] += votes is not None and votes >= MIN_RATERS
+        counts["at_72h_" + (state or "pending_or_missing")] += 1
+        known = votes is not None and state is not None
+        counts["both_endpoints_known"] += known
+        counts["ten_raters_and_crh"] += known and votes >= MIN_RATERS and state == "CRH"
+    return [dict(selection_period=p, changed_order=c, **n) for (p, c), n in sorted(groups.items())]
 
 
 def vote_trial_feedback(db, start, end, now, first_day_raters):
@@ -274,6 +349,7 @@ def feedback(db, start, end, now, *, first_day_raters=None):
             cohort[status or "no_confirmed_note"] += 1
     return {
         "vote_priority_trials": vote_trial_feedback(db, start, end, now, first_day_raters or {}),
+        "ready_vote_choices": ready_vote_feedback(db, start, end, first_day_raters or {}),
         "expired_draft_research": [
             dict(selection_period=p, **group) for p, group in sorted(rechecks.items())
         ],
