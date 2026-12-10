@@ -50,6 +50,7 @@ def fit(rows, tags, labels):
             continue
         for result in outcomes_by_writer:
             counts[tag].update({key: int(result[key]) for key in ENDPOINTS})
+            counts[tag]["raters_24h_total"] += result["raters_24h"]
             counts[tag]["notes"] += 1
     total = sum(counts.values(), Counter())
     if not total["notes"]:
@@ -57,10 +58,17 @@ def fit(rows, tags, labels):
     # Each training post contributes two writers, with a prior equivalent to 20 posts.
     pooled = total["both"] / total["notes"]
     activity_prior = total["ten_raters_24h"] / total["notes"]
+    volume_prior = total["raters_24h_total"] / total["notes"]
     scores = {}
     activity_scores = {}
+    mean_raters = {}
     for tag in TYPES:
         cell = counts[tag]
+        mean_raters[tag] = (
+            (cell["raters_24h_total"] + 40 * volume_prior) / (cell["notes"] + 40)
+            if cell["notes"] >= 60
+            else volume_prior
+        )
         activity_scores[tag] = (
             (cell["ten_raters_24h"] + 40 * activity_prior) / (cell["notes"] + 40)
             if cell["notes"] >= 60
@@ -74,6 +82,7 @@ def fit(rows, tags, labels):
     return {
         "scores": scores,
         "activity_scores": activity_scores,
+        "mean_raters_24h": mean_raters,
         "pooled": pooled,
         "by_type": counts,
         "notes": total["notes"],
@@ -92,9 +101,12 @@ def prefer_challenger(control, challenger):
 
 def compare(rows, tags, labels, learned, reader_scores):
     total = complete = switches = 0
-    sums = {key: Counter() for key in ("arrival", "reader", "joint", "both_forecasts")}
+    arms = ("arrival", "reader", "joint", "both_forecasts", "volume_only", "volume_and_helpful")
+    sums = {arm: Counter() for arm in arms}
     bounds = [0, 0]
     volumes = defaultdict(list)
+    volume_comparisons = Counter()
+    volume_scores = {tag: mean for tag, mean in learned["mean_raters_24h"].items() if tag != "no_claim"}
     trial_bounds = [0, 0]
     trial_switches = 0
     forecasts = {
@@ -111,6 +123,10 @@ def compare(rows, tags, labels, learned, reader_scores):
             forecasts.get(tags.get(a["post"])), forecasts.get(tags.get(b["post"]))
         )
         picks["both_forecasts"] = b if prefer else a
+        left, right = tags.get(a["post"]), tags.get(b["post"])
+        more_votes = ranked_second(a, b, tags, volume_scores)
+        picks["volume_only"] = b if more_votes else a
+        picks["volume_and_helpful"] = b if more_votes and prefer else a
         if prefer:
             trial_switches += 1
             for old, new in zip(a["notes"], b["notes"], strict=True):
@@ -131,6 +147,11 @@ def compare(rows, tags, labels, learned, reader_scores):
         ):
             continue
         complete += 1
+        if left in volume_scores and right in volume_scores and volume_scores[left] != volume_scores[right]:
+            higher, lower = (b, a) if more_votes else (a, b)
+            for high, low in zip(higher["notes"], lower["notes"], strict=True):
+                difference = labels[high["note"]]["raters_24h"] - labels[low["note"]]["raters_24h"]
+                volume_comparisons["higher" if difference > 0 else "lower" if difference < 0 else "tied"] += 1
         for arm, row in picks.items():
             for n in row["notes"]:
                 result = labels[n["note"]]
@@ -143,6 +164,7 @@ def compare(rows, tags, labels, learned, reader_scores):
         "matched_slots": total,
         "complete_slots": complete,
         "notes_per_arm": 2 * complete,
+        "actual_rater_count_for_higher_forecast_same_writer": volume_comparisons,
         "joint_changes_vs_reader": switches,
         "joint_gain_bounds_vs_reader": bounds,
         "both_forecasts_changes_vs_arrival": trial_switches,
