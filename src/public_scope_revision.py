@@ -20,6 +20,7 @@ from note_writer.source_records import (
     relevant_passages,
 )
 from note_writer.write_note import (
+    SOURCE_SCOPE_GUIDANCE,
     _get_post_with_context_description_for_prompt,
     attached_images,
 )
@@ -212,6 +213,7 @@ def verify(description, text, records, images, model):
         "actions established independently of what a person says. Check that the remaining wording is complete, "
         "neutral and preserves necessary caveats. Return supported, applicable X misleading tags and a brief "
         "reason. Reject if the evidence or need for a Note is unresolved.\n"
+        + SOURCE_SCOPE_GUIDANCE + "\n"
         + json.dumps({"original_post": description, "draft": text}, ensure_ascii=False)
         + record_prompt(records)
     )

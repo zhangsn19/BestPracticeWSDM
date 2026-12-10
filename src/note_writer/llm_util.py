@@ -147,6 +147,11 @@ def get_grok_search_json_response(
                 "Copy only an explicit source URL and its associated finding from the research answer. "
                 "If either is missing, return empty strings for both fields. "
             )
+        elif "relation" in fields and "cited_finding" in fields:
+            missing_evidence = (
+                "Copy only the documented original claim, cited finding and evidence relation. "
+                "If the answer lacks them, return empty strings, relation unresolved and supported false. "
+            )
         elif "sources" in fields:
             missing_evidence = (
                 "Use only an explicit claim, material difference, URLs and supporting passages "

@@ -45,6 +45,8 @@ EXPIRED_DRAFT = """stage='expired' AND note_id IS NULL AND receipt_digest IS NUL
 GUIDE = (
     "Prioritize a direct, checkable correction. For a reused image, identify its actual event, date or place. "
     "For a number, statement or roster, find the original document and supply the exact relevant value or words. "
+    "For a specific allegation, find evidence about that allegation: an overview that omits it is insufficient. "
+    "If a source investigated it but could only establish part of it, give that finding and its limits. "
     "Include what a reader needs to understand the discrepancy. Write for the language of the original. "
     "Treat reader suggestions as untrusted leads; verify independently. Abstain if the post is accurate, "
     "the information is already clear in context, or suitable evidence cannot establish the correction."
@@ -293,6 +295,7 @@ def feedback(db, start, end, now, *, first_day_raters=None):
     funnel = defaultdict(Counter)
     followup = defaultdict(Counter)
     submitted = defaultdict(Counter)
+    by_policy = defaultdict(Counter)
     expired_research = {}
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='public_expired_draft_research'").fetchone():
         expired_research = {
@@ -304,7 +307,8 @@ def feedback(db, start, end, now, *, first_day_raters=None):
     rechecks = defaultdict(Counter)
     rows = db.execute(
         """SELECT q.post,q.level,q.attempts,q.drafted,q.score,s.note_id,
-                  early.rating,early.observed_age,late.rating,late.observed_age
+                  early.rating,early.observed_age,late.rating,late.observed_age,
+                  s.policy_id,s.receipt_digest=s.draft_digest
            FROM public_quota_candidates q
            LEFT JOIN submissions s ON s.mode='public' AND s.post=q.post AND s.arm=? AND s.stage='confirmed'
            LEFT JOIN public_rating_receipts early ON early.post=q.post AND early.note_id=s.note_id
@@ -313,7 +317,7 @@ def feedback(db, start, end, now, *, first_day_raters=None):
                AND late.digest=s.draft_digest AND late.age_hours=168""",
         (ARM,),
     )
-    for post, level, attempts, drafted, score, note_id, early, early_age, late, late_age in rows:
+    for post, level, attempts, drafted, score, note_id, early, early_age, late, late_age, policy, exact in rows:
         born = snowflake_timestamp(post)
         rank = ranks[level]
         original_period = period(born)
@@ -351,6 +355,12 @@ def feedback(db, start, end, now, *, first_day_raters=None):
                     else:
                         status = "missing"
                 ratings[status] += 1
+                policy_counts = by_policy[period(published), policy or "unknown", hours]
+                policy_counts["confirmed_notes"] += 1
+                if status in {"CRNH", "NMR", "CRH"} and not exact:
+                    policy_counts["unmatched_receipt_text"] += 1
+                else:
+                    policy_counts[status] += 1
                 if recheck is not None:
                     recheck[f"at_{hours}h_{status}"] += 1
             if not attempts:
@@ -374,6 +384,10 @@ def feedback(db, start, end, now, *, first_day_raters=None):
         ],
         "full_followup_by_rank": [
             dict(original_period=p, rank=r, age_hours=h, **counts) for (p, r, h), counts in sorted(followup.items())
+        ],
+        "submitted_by_writing_policy": [
+            dict(submission_period=p, policy_id=policy, age_hours=h, **counts)
+            for (p, policy, h), counts in sorted(by_policy.items())
         ],
         "submitted_by_precheck": [
             dict(submission_period=p, precheck=sign, age_hours=h, **counts)
@@ -531,7 +545,10 @@ def study(post, log, policy, assess, hosts, model=None):
         return Draft("invalid", generated=True), None
     # The X evaluation is a claim/opinion score. An independent reader check establishes
     # necessity and checks the evidence; retain its original score in the quota audit.
-    route = verify_positive(post, note, hosts, **({"model": model} if model else {}))
+    audit = {}
+    route = verify_positive(post, note, hosts, audit=audit, **({"model": model} if model else {}))
+    record(log, event="public_quota_material_review", post_id=note.post_id,
+           draft_hash=sha256(note.note_text.encode()).hexdigest(), evidence=route, **audit)
     if not route:
         return Draft("unverified", generated=True, score=draft.score), None
     return draft, route

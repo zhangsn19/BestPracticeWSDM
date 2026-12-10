@@ -86,7 +86,8 @@ class PriorityTests(TestCase):
             note = ProposedMisleadingNote(post_id=post.post.post_id, note_text="Correct year. https://example.org/record",
                                            misleading_tags=["outdated_information"])
             return compete.Draft("nonpositive", note, -0.2, generated=True)
-        def review(post, note, hosts, *, model):
+        def review(post, note, hosts, *, model, audit):
+            audit["relation"] = "direct_evidence" if post.post.post_id == "a" else "silence_only"
             self.assertEqual(model, "other-model")
             return "gateway_pages" if post.post.post_id == "a" else None
         with (patch("public_quota.time.time", return_value=self.now),
@@ -139,6 +140,12 @@ class PriorityTests(TestCase):
         self.assertEqual((early["submission_period"], early["precheck"], early["CRH"]),
                          ("scoring_window", "nonpositive", 1))
         self.assertEqual(week["missing"], 1)
+        policy_early, policy_week = mature["submitted_by_writing_policy"]
+        self.assertEqual((policy_early["confirmed_notes"], policy_early["unmatched_receipt_text"]), (1, 1))
+        self.assertEqual(policy_week["missing"], 1)
+        self.db.execute("UPDATE submissions SET policy_id='reviewed',receipt_digest=draft_digest WHERE post=?", (original,))
+        by_policy = snapshot(181)["submitted_by_writing_policy"][0]
+        self.assertEqual((by_policy["policy_id"], by_policy["CRH"], by_policy["confirmed_notes"]), ("reviewed", 1, 1))
         full = mature["full_followup_by_rank"][0]
         self.assertEqual((full["researched_posts"], full["no_confirmed_note"], full["CRH"]), (2, 1, 1))
 

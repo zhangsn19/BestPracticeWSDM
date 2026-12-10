@@ -143,7 +143,7 @@ def assign(db, model, parent, now, start):
         return arm
 
 
-def verify_positive(post, note, hosts, *, model=None):
+def verify_positive(post, note, hosts, *, model=None, audit=None):
     links = set(citation_links(note.note_text))
     x_links = {url for url in links if status_id(url)}
     # Local network retrieval is restricted to official X lookups and operator-specified publisher hosts.
@@ -169,16 +169,16 @@ def verify_positive(post, note, hosts, *, model=None):
         (*attached_images(post), *images),
         page_actions=opened,
         open_citations=True,
+        material_review=audit if audit is not None else {},
         source_records=records,
         **({"model": model} if model else {}),
     )
     direct = {r["url"] for r in records}
     checked = {urldefrag(u).url for u in opened}
-    if (
-        not supported
-        or not links
-        or any(urldefrag(u).url not in checked for u in links - direct)
-    ):
+    all_checked = bool(links) and all(urldefrag(u).url in checked for u in links - direct)
+    if audit is not None:
+        audit.update(supported=supported, all_citations_checked=all_checked)
+    if not supported or not all_checked:
         return None
     return (
         "direct_records" if links <= direct else "mixed" if direct else "gateway_pages"

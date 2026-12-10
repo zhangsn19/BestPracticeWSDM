@@ -210,6 +210,32 @@ class SourceReviewTests(TestCase):
             self.assertIsNone(review.verify_positive(post, note, set()))
             second.assert_not_called()
 
+    def test_material_review_requires_evidence_addressing_the_same_claim(self):
+        post = self.insert("10")
+        url = "https://example.org/meeting"
+        note = ProposedMisleadingNote(post_id="10", note_text="Details. " + url,
+                                      misleading_tags=["factual_error"])
+        for relation, finding, supported, expected in (
+            ("silence_only", "The overview does not name the guest.", True, False),
+            ("background_only", "The meeting took place on Monday.", True, False),
+            ("unresolved", "", False, False),
+            ("complete_record", "The complete signed attendance roll lists three other guests.", True, True),
+            ("direct_evidence", "", True, False),
+            ("documented_limitation", "Investigators checked the footage and could not identify the guest.", True, True),
+            ("direct_evidence", "The witness identified the guest.", False, False),
+        ):
+            with self.subTest(relation=relation, finding=finding, supported=supported):
+                def respond(prompt, schema, *, page_actions, **kwargs):
+                    page_actions.append(url)
+                    self.assertIn("cited_finding", schema["required"])
+                    return dict(target_claim="Who attended the meeting", cited_finding=finding,
+                                relation=relation, supported=supported)
+
+                with patch("note_writer.write_note.get_grok_search_json_response", side_effect=respond):
+                    audit = {}
+                    self.assertEqual(bool(review.verify_positive(post, note, set(), audit=audit)), expected)
+                    self.assertEqual(audit, dict(relation=relation, all_citations_checked=True, supported=expected))
+
     def test_publish_once_then_attribute_landmarks_to_exact_identity(self):
         post = self.insert("10", seen=self.now - 10)
         nid = str((int(self.now * 1000) - 1288834974657) << 22)
