@@ -16,6 +16,10 @@ For each material clause, retain its exact wording, its printed citation URL, th
 
 If one clause lacks support, remove it or obtain the missing evidence. Read the entire revised Note against the original again. Send the revised bytes through the full review. An inaccessible page or original context may become available on a later attempt. A completed review that finds a material clause unsupported or unresolved requires revised wording or additional evidence. Preserve the failed review so that repeated judgments on identical evidence cannot select a favorable verdict.
 
+## Use reader objections to review whether a Note is needed
+
+When a Note passes citation review but collects substantial disagreement, replay the original and exact draft without showing the ratings. Identify the concrete assertion a reader would take away and the material difference the Note establishes. For a question, rumor or allegation, check whether the post already conveys uncertainty and whether the draft adds a verified result beyond that qualification. Preserve the distinction between an investigation closing, a claim being unproved, and evidence disproving it. Unblind afterward and count reader reasons separately from the evidence verdict. “Note not needed” and “opinion or speculation” are prompts to inspect the draft, not proof that it was unnecessary.
+
 ## Reproduce the publication decision
 
 For a live competition draft, inspect the matching `public_final_review` row. The original Post ID and exact draft digest bind the findings to the attempted submission. The reviewer checks the target claim and the whole Note, then `note_writer.citation_support.review_claims` checks the draft against its captured records without further search. Each approved span must refer to a printed URL and a matching passage or a supplied image. Record the capture method. A direct publisher record is independently downloaded. A gateway excerpt is text returned by a separate, source-only request with a recorded open of the exact URL. That trace still depends on the provider's extraction. Verify a disputed quotation on the publisher's copy before declaring a citation wrong.
