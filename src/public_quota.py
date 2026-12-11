@@ -457,7 +457,7 @@ def next_page_candidates(db, args, cursor, now):
     return posts
 
 
-def candidates(db, posts, model, now, log, *, prepare_for=None):
+def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallback=False):
     visible = {
         p.post.post_id: p
         for p in posts
@@ -521,12 +521,12 @@ def candidates(db, posts, model, now, log, *, prepare_for=None):
                 pid,
             )
         )
-    if not best and leads and (prepare_for is not None or db.execute(
+    if not best and leads and (open_quota_fallback or prepare_for is not None or db.execute(
         """SELECT 1 FROM submissions WHERE mode='public' AND stage='ready' AND retry_at>0
            AND created > ? - CASE WHEN arm=? THEN ? ELSE ? END LIMIT 1""",
         (now, ARM, HORIZON, 8*3600),
     ).fetchone()):
-        # Use an otherwise idle research slot while waiting for a send or quota release.
+        # Use spare research capacity once stronger candidates have been exhausted.
         # Reader suggestions are leads. The usual citation and necessity checks apply.
         best = leads
         record(log, event="public_quota_alternative_leads", candidates=len(leads), prepare_for=prepare_for)
@@ -583,7 +583,11 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     extra_posts = next_page_candidates(db, args, next_page, now)
     head_ids = {p.post.post_id for p in posts}
     listed = [*posts, *(p for p in extra_posts if p.post.post_id not in head_ids)]
-    pool = candidates(db, listed, research_model or args.model, now, args.log, prepare_for=prepare_for)
+    pool = candidates(
+        db, listed, research_model or args.model, now, args.log,
+        prepare_for=prepare_for,
+        open_quota_fallback=remaining > 0 and getattr(args, "public_research_on_quota", False),
+    )
     fit = getattr(args, "public_type_fit", None) if getattr(args, "public_reader_priority", False) else None
     selected = pool[:1] if prepare_for else reserve_vote_slot(db, pool, budget, fit, now)
     if not selected:
