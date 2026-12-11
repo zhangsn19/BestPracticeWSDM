@@ -1,0 +1,4 @@
+interface:
+  display_name: "虚假信息实时核查与有效性评估"
+  short_description: "核查实时传播主张，并系统评估事实核查工具与干预措施的有效性"
+  default_prompt: "使用 $misinformation-realtime-verification 核查这条主张，并评估核查结论或干预措施的有效性。"

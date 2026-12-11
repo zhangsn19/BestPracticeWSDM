@@ -1,0 +1,25 @@
+{
+  "title": "Example claim",
+  "verdict": "未证实",
+  "confidence": "中",
+  "claim": "A precise atomic claim with time and jurisdiction",
+  "claim_type": "rumor",
+  "route": "source-chain and independent confirmation",
+  "verification_cutoff": "2026-09-29T12:00:00Z",
+  "recommended_action": "monitor",
+  "components": {
+    "claim_clarity": {"points": 12, "max": 15, "reason": "Time and entity are clear; quantity is missing."},
+    "route_fit": {"points": 15, "max": 15, "reason": "Rumor route used instead of direct retrieval."},
+    "evidence_quality": {"points": 16, "max": 25, "reason": "One attributable report, no primary confirmation."},
+    "source_independence": {"points": 8, "max": 15, "reason": "Several reports trace to one origin."},
+    "temporal_validity": {"points": 9, "max": 10, "reason": "Sources predate the cutoff."},
+    "reasoning_entailment": {"points": 11, "max": 15, "reason": "Evidence supports occurrence but not the stated scale."},
+    "uncertainty_handling": {"points": 5, "max": 5, "reason": "Unresolved state and next check are explicit."}
+  },
+  "evidence": {
+    "supports": ["https://example.org/report"],
+    "contradicts": []
+  },
+  "flags": ["No independent confirmation; do not label false."],
+  "what_would_change_verdict": "A primary record or two independent firsthand confirmations."
+}

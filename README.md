@@ -1,5 +1,7 @@
 # Writing Agents for Community Notes: participant setup guide
 
+[团队交接：API、线上参数、算法与离线测试](handoff/README.md)
+
 ## Team writer
 
 Qualification is the first milestone. As soon as X opens the account's public contest feed, the running writer switches to publishing eligible, verified notes and continues through the scoring period. An official public Note ID confirms the first submission. The team tracks scoring-period CRH volume and the share of attempted posts, drafted posts and submitted notes that reach CRH. The organizers' leaderboard determines the final result.

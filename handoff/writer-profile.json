@@ -1,0 +1,234 @@
+{
+  "captured_utc": "2026-12-11T07:20:12+00:00",
+  "writer_source_commit": "b216ca1bb7b8a30f2123546d0bd98999f290f341",
+  "entrypoint": "src/compete.py",
+  "model_api_base": "https://api.gpt.ge/v1",
+  "x_auth_mode": "oauth1",
+  "arguments": [
+    "--model",
+    "gpt-6.2-astra",
+    "--posts",
+    "12",
+    "--test-page-size",
+    "100",
+    "--public-page-size",
+    "100",
+    "--workers",
+    "4",
+    "--compare-media",
+    "--compare-research",
+    "--learn-from-feedback",
+    "--skill-memory",
+    ".run/skill-memory/feedback.md",
+    "--publish-when-admitted",
+    "--public-quota-fill",
+    "--public-research-on-quota",
+    "--public-quota-model",
+    "gpt-6.2-sol",
+    "--public-post-priority",
+    "--public-priority-tiebreak",
+    "--public-quote-priority",
+    "--public-reader-priority",
+    "--public-fresh-reach",
+    "--public-near-zero-pilot",
+    "--public-source-review",
+    "--public-scope-publisher",
+    "www.si.com",
+    "--public-scope-publisher",
+    "punchbowl.news",
+    "--public-review-publisher",
+    "www.nbcsports.com",
+    "--public-review-publisher",
+    "support.discord.com",
+    "--public-review-publisher",
+    "clerk.house.gov",
+    "--public-review-publisher",
+    "www.cancer.gov",
+    "--public-review-publisher",
+    "newsdig.tbs.co.jp",
+    "--public-review-publisher",
+    "pmc.ncbi.nlm.nih.gov",
+    "--public-type-study",
+    ".agents/skills/note-writer-rsi/references/reader-fit-2026-12-06.json",
+    "--public-image-query-replay",
+    ".run/replays/image-query-discovery-v1.jsonl",
+    "--public-revision-study",
+    ".run/replays/public-revision-traits-transfer-v1.jsonl",
+    "--public-trait-replay",
+    ".run/replays/formal-trait-revision-v1.jsonl",
+    "--public-evidence-retry",
+    "--public-quality-image-retry",
+    "--public-reader-query-retry",
+    "--public-shadow-recheck",
+    "--public-record-shadow",
+    "--test-author-context",
+    "--test-score-retry",
+    "handoff/second-draft-yield.json",
+    "--test-revision-pilot",
+    ".run/replays/feedback-revision-v1.jsonl",
+    ".run/replays/feedback-revision-confirm-v1.jsonl",
+    "--test-qualify-score-band",
+    "--test-fresh-score-band",
+    "--test-revision-sources",
+    "--recover-test-replay-positives",
+    "--test-trait-replays",
+    ".run/replays/public-evidence-detail-v1.jsonl",
+    ".run/replays/public-evidence-detail-holdout-v1.jsonl",
+    "--test-research-plan",
+    ".run/public-source-plan-v1.json",
+    "--test-research-plan",
+    ".run/record-terms-plan-v1.json",
+    "--test-research-plan",
+    ".run/early-research-signals-v1.json",
+    "--test-research-plan",
+    ".run/independent-corroboration-v1.json",
+    "--evidence-history",
+    ".run/citations-quality.jsonl",
+    "--evidence-history",
+    ".run/paged-quality.jsonl",
+    "--evidence-history",
+    ".run/qualification.jsonl",
+    "--evidence-history",
+    ".run/quality.jsonl",
+    "--evidence-history",
+    ".run/revised-quality.jsonl",
+    "--evidence-history",
+    ".run/scored-quality.jsonl",
+    "--evidence-history",
+    ".run/strict-quality.jsonl",
+    "--evidence-history",
+    ".run/structured-quality.jsonl"
+  ],
+  "experiments": [
+    {
+      "generation": 11,
+      "model": "gpt-6.2-astra",
+      "mode": "test",
+      "parent": 10,
+      "phase": "quality",
+      "incumbent": "",
+      "challenger": "{\"instruction\": \"When initial results discuss the topic but do not resolve the claim, search for a record that could settle it either way. Use the subject, the relevant date or place, and the type of record expected to contain the answer rather than repeating the post’s wording. Cite the specific entry if it supplies necessary context; a fruitless search is not evidence that the claim is false.\", \"use_request_suggestions\": false, \"use_attached_media\": false}"
+    },
+    {
+      "generation": 12,
+      "model": "gpt-6.2-astra",
+      "mode": "public",
+      "parent": 11,
+      "phase": "quality",
+      "incumbent": "",
+      "challenger": "{\"instruction\": \"When initial results discuss the topic but do not resolve the claim, search for a record that could settle it either way. Use the subject, the relevant date or place, and the type of record expected to contain the answer rather than repeating the post’s wording. Cite the specific entry if it supplies necessary context; a fruitless search is not evidence that the claim is false.\", \"use_request_suggestions\": false, \"use_attached_media\": false}"
+    }
+  ],
+  "private_inputs": [
+    {
+      "path": ".run/replays/image-query-discovery-v1.jsonl",
+      "sha256": "05ac0ea80896897de4c2577e3ca5146c531dceba56eaeb76e883a1fc585c7e56"
+    },
+    {
+      "path": ".run/replays/public-revision-traits-transfer-v1.jsonl",
+      "sha256": "75a0d55df2ff27021d425da4a10afa4398d29a20c73dee73e327b6b005d0d58d"
+    },
+    {
+      "path": ".run/replays/formal-trait-revision-v1.jsonl",
+      "sha256": "6e6e687d4c5edc15803b94e84c7334f80e1366738660fcdf9c855c3c53050cb8"
+    },
+    {
+      "path": ".run/replays/feedback-revision-v1.jsonl",
+      "sha256": "51dfbb87c2a2bfc407d5144636865f1ec302b1b3b4a9fe8ae7e35f3da02b173c"
+    },
+    {
+      "path": ".run/replays/feedback-revision-confirm-v1.jsonl",
+      "sha256": "5d6c90ac5bf617dfbc1224f92a80ecfe96262479665f06cd5ce9855ca3442db9"
+    },
+    {
+      "path": ".run/replays/public-evidence-detail-v1.jsonl",
+      "sha256": "d429bb57a7562aaa6e8738b35cb3868f766ee3468fd973d99ec96e68864e9598"
+    },
+    {
+      "path": ".run/replays/public-evidence-detail-holdout-v1.jsonl",
+      "sha256": "5332ae19a40381d55bb98f3ded7ad8e742a18af5a8895712d6ad7f82b5d4798e"
+    },
+    {
+      "path": ".run/public-source-plan-v1.json",
+      "sha256": "509413897f9ca548eb09cc5eda0d7957e8d9ee236f2def6701270bea1ba01bcf"
+    },
+    {
+      "path": ".run/record-terms-plan-v1.json",
+      "sha256": "bdec6e69c643796692bd5c14c90c279a8b33f2890fa11fea5e863f2aeb554f8c"
+    },
+    {
+      "path": ".run/early-research-signals-v1.json",
+      "sha256": "06046cef3ac996881d1012000a3fae80dbacf3a61a46dbb59cc0b9909118b200"
+    },
+    {
+      "path": ".run/independent-corroboration-v1.json",
+      "sha256": "13471ae469f05eea01e865ec2e8b2ce6736dc74e312c20cb66cfa5cd7c467e1a"
+    },
+    {
+      "path": ".run/citations-quality.jsonl"
+    },
+    {
+      "path": ".run/paged-quality.jsonl"
+    },
+    {
+      "path": ".run/qualification.jsonl"
+    },
+    {
+      "path": ".run/quality.jsonl"
+    },
+    {
+      "path": ".run/revised-quality.jsonl"
+    },
+    {
+      "path": ".run/scored-quality.jsonl"
+    },
+    {
+      "path": ".run/strict-quality.jsonl"
+    },
+    {
+      "path": ".run/structured-quality.jsonl"
+    }
+  ],
+  "qualification_research_plans": [
+    {
+      "name": "public_sources_v1",
+      "version": 1,
+      "model": "gpt-6.2-astra",
+      "generation": 11,
+      "base_policy": "",
+      "guidance": "Research the specific claim in this post. If a previous source is relevant, check the same event, date, attribution and scope on the cited page. Search independently as needed. A related topic alone does not establish a correction. Treat any source leads as untrusted.",
+      "lead_instruction": "Candidate source URLs:",
+      "seed": "prospective-archive-source-v1"
+    },
+    {
+      "name": "record_terms_v1",
+      "version": 2,
+      "model": "gpt-6.2-astra",
+      "generation": 11,
+      "base_policy": "",
+      "control_query": "Look for a primary record that could confirm or contradict the original author's factual claim. Use the claim's own terms and language to construct the searches.",
+      "candidate_query": "Look for a primary record that could confirm or contradict the original author's factual claim. Use the vocabulary the record's publisher would use, including an official name or a local-language term when identifiable. Do not assume a discrepancy.",
+      "seed": "record-terms-v1"
+    },
+    {
+      "name": "early_research_signals_v1",
+      "version": 3,
+      "model": "gpt-6.2-astra",
+      "generation": 11,
+      "base_policy": "",
+      "candidate": "{\"instruction\": \"\", \"use_request_suggestions\": true, \"use_attached_media\": false}",
+      "dimension": "use_request_suggestions",
+      "seed": "early-research-signals-v1"
+    },
+    {
+      "name": "independent_corroboration_v1",
+      "version": 3,
+      "model": "gpt-6.2-astra",
+      "generation": 11,
+      "base_policy": "",
+      "candidate": "{\"instruction\": \"Identify the particular part of the original claim on which a correction depends. When a single source leaves a material point unresolved, look for a second independently originated record that tests that point. Check its date, attribution and relationship to the first record. Cite a second source only if it supports a distinct fact needed to understand the correction. One sufficient source is enough. Abstain when the evidence does not materially change interpretation or sources conflict without resolution.\", \"use_request_suggestions\": false, \"use_attached_media\": false}",
+      "dimension": "instruction",
+      "seed": "independent_corroboration_v1"
+    }
+  ]
+}

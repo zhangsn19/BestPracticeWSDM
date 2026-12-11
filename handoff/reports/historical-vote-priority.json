@@ -1,0 +1,183 @@
+{
+  "release": "2026-12-07",
+  "ratings_shard": "ratings-00008.zip",
+  "model": "gpt-6.2-astra",
+  "type_fit": "39c0925cfc458620a888f849dbc7e7bebc4749cd978bc2c1bd9c0aaddcdb06da",
+  "sampled_training_posts": 1200,
+  "sampled_holdout_posts": 2400,
+  "training": {
+    "scores": {
+      "media": 0.15689459152184504,
+      "attribution": 0.09843792081874495,
+      "quantity": 0.12042553191489361,
+      "rule": 0.13307908470493776,
+      "event": 0.12683773171399873,
+      "other_claim": 0.1256044487427466,
+      "no_claim": 0.14474222585924712
+    },
+    "activity_scores": {
+      "media": 0.5017865843755075,
+      "attribution": 0.4888230541341233,
+      "quantity": 0.4738723404255319,
+      "rule": 0.52328382175833,
+      "event": 0.4967126289836544,
+      "other_claim": 0.48561411992263054,
+      "no_claim": 0.4397504091653027
+    },
+    "pooled": 0.1276595744680851,
+    "by_type": {
+      "quantity": {
+        "ten_raters_24h": 99,
+        "first_crh_72h": 25,
+        "both": 25,
+        "first_crnh_72h": 0,
+        "notes": 210
+      },
+      "attribution": {
+        "ten_raters_24h": 135,
+        "first_crh_72h": 26,
+        "both": 26,
+        "first_crnh_72h": 0,
+        "notes": 276
+      },
+      "no_claim": {
+        "ten_raters_24h": 72,
+        "first_crh_72h": 25,
+        "both": 25,
+        "first_crnh_72h": 0,
+        "notes": 168
+      },
+      "event": {
+        "ten_raters_24h": 212,
+        "first_crh_72h": 54,
+        "both": 54,
+        "first_crnh_72h": 0,
+        "notes": 426
+      },
+      "other_claim": {
+        "ten_raters_24h": 66,
+        "first_crh_72h": 17,
+        "both": 17,
+        "first_crnh_72h": 2,
+        "notes": 136
+      },
+      "media": {
+        "ten_raters_24h": 112,
+        "first_crh_72h": 36,
+        "both": 36,
+        "first_crnh_72h": 0,
+        "notes": 222
+      },
+      "rule": {
+        "ten_raters_24h": 36,
+        "first_crh_72h": 9,
+        "both": 9,
+        "first_crnh_72h": 0,
+        "notes": 66
+      }
+    },
+    "notes": 1504
+  },
+  "validation": {
+    "reader-replication-sample-v1": {
+      "matched_slots": 532,
+      "complete_slots": 365,
+      "notes_per_arm": 730,
+      "joint_changes_vs_reader": 33,
+      "joint_gain_bounds_vs_reader": [
+        -15,
+        1
+      ],
+      "both_forecasts_changes_vs_arrival": 78,
+      "both_forecasts_gain_bounds_vs_arrival": [
+        -14,
+        21
+      ],
+      "arms": {
+        "arrival": {
+          "ten_raters_24h": 288,
+          "first_crh_72h": 81,
+          "both": 81,
+          "first_crnh_72h": 0,
+          "raters_24h_total": 10517,
+          "raters_24h_median": 6.5
+        },
+        "reader": {
+          "ten_raters_24h": 302,
+          "first_crh_72h": 84,
+          "both": 84,
+          "first_crnh_72h": 0,
+          "raters_24h_total": 10773,
+          "raters_24h_median": 7.0
+        },
+        "joint": {
+          "ten_raters_24h": 299,
+          "first_crh_72h": 80,
+          "both": 79,
+          "first_crnh_72h": 0,
+          "raters_24h_total": 10611,
+          "raters_24h_median": 7.0
+        },
+        "both_forecasts": {
+          "ten_raters_24h": 302,
+          "first_crh_72h": 84,
+          "both": 84,
+          "first_crnh_72h": 0,
+          "raters_24h_total": 10684,
+          "raters_24h_median": 7.0
+        }
+      }
+    },
+    "reader-activity-fresh-sample-v1": {
+      "matched_slots": 530,
+      "complete_slots": 340,
+      "notes_per_arm": 680,
+      "joint_changes_vs_reader": 25,
+      "joint_gain_bounds_vs_reader": [
+        -12,
+        -2
+      ],
+      "both_forecasts_changes_vs_arrival": 73,
+      "both_forecasts_gain_bounds_vs_arrival": [
+        -12,
+        22
+      ],
+      "arms": {
+        "arrival": {
+          "ten_raters_24h": 269,
+          "first_crh_72h": 73,
+          "both": 72,
+          "first_crnh_72h": 0,
+          "raters_24h_total": 9765,
+          "raters_24h_median": 7.0
+        },
+        "reader": {
+          "ten_raters_24h": 287,
+          "first_crh_72h": 84,
+          "both": 83,
+          "first_crnh_72h": 0,
+          "raters_24h_total": 10948,
+          "raters_24h_median": 7.0
+        },
+        "joint": {
+          "ten_raters_24h": 277,
+          "first_crh_72h": 78,
+          "both": 77,
+          "first_crnh_72h": 0,
+          "raters_24h_total": 10051,
+          "raters_24h_median": 7.0
+        },
+        "both_forecasts": {
+          "ten_raters_24h": 277,
+          "first_crh_72h": 76,
+          "both": 75,
+          "first_crnh_72h": 0,
+          "raters_24h_total": 10136,
+          "raters_24h_median": 7.0
+        }
+      }
+    }
+  },
+  "target": "At least ten distinct archived raters in 24h and first decisive status CRH by 72h.",
+  "scope": "Two writers per historical post. One ratings shard. Absent vote groups and missing status records are unknown. Votes may also arrive after a Note becomes visible as Helpful."
+}
