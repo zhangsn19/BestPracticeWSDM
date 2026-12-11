@@ -449,7 +449,7 @@ def next_page_candidates(db, args, cursor, now):
         delay = 900
         record(args.log, event="public_quota_page_error", error=type(exc).__name__)
     else:
-        delay = 300
+        delay = 30 if getattr(args, "public_research_on_quota", False) else 300
         posts = [p for p in posts if 0 <= now - p.post.created_at.timestamp() < HORIZON]
         record(args.log, event="public_quota_next_page", within_horizon=len(posts))
     with db:

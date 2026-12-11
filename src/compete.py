@@ -2193,7 +2193,8 @@ def batch(db, args):
                selected=len(candidates), deferred=available-len(candidates),
                **({"reader_allocation": reader_allocation} if reader_allocation is not None else {}))
         reconcile_last_test_receipts(db, args.log)
-        delay = 5 if available > len(candidates) else 30
+        more_research = dynamic and (searched or candidates)
+        delay = 5 if more_research or available > len(candidates) else 30
         if getattr(args, "public_quota_fill", False):
             release = setting(db, "public_quota_snapshot", {}).get("estimated_release")
             if release is not None:
