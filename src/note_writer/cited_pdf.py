@@ -1,6 +1,7 @@
 """Retrieve cited PDFs from configured publishers and read short, text-based documents."""
 
 import os
+import re
 import tempfile
 from hashlib import sha256
 from pathlib import Path
@@ -49,18 +50,30 @@ def fetch_pdf(url, hosts, directory):
 
 
 def short_pdf_record(url, hosts):
+    document_url, fragment = urldefrag(url)
+    page_reference = re.fullmatch(r"page=([1-9][0-9]{0,5})", fragment)
     with tempfile.TemporaryDirectory() as directory:
-        _, path = fetch_pdf(urldefrag(url).url, hosts, Path(directory))
+        _, path = fetch_pdf(document_url, hosts, Path(directory))
         if path is None:
             return None
         with path.open("rb") as source:
             reader = PdfReader(source)
-            if reader.is_encrypted or not 0 < len(reader.pages) <= 12:
+            if reader.is_encrypted:
                 return None
+            page_count = len(reader.pages)
+            if page_reference:
+                index = int(page_reference[1])
+                if index > page_count:
+                    return None
+                selected = ((index, reader.pages[index - 1]),)
+            else:
+                if not 0 < page_count <= 12:
+                    return None
+                selected = enumerate(reader.pages, start=1)
             pages = []
             length = 0
-            for index, page in enumerate(reader.pages, start=1):
-                text = (page.extract_text() or "").strip()
+            for index, page in selected:
+                text = (page.extract_text(extraction_mode="layout" if page_reference else "plain") or "").strip()
                 length += len(text)
                 if not text or length > 24000:
                     return None
