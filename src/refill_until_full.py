@@ -146,6 +146,8 @@ while time.time() < compete.END:
                 screened[pid] = evidence_digest(top[pid])
                 continue
             draft,route=quota.study(post,log,policy,compete.assess,(),'gpt-6.2-astra')
+            if draft.outcome == "research_in_progress":
+                continue
             digest = sha256(draft.note.note_text.encode()).hexdigest() if draft.note else None
             parent = prior_posts.get(pid)
             record_attempt(pid, top[pid], draft.outcome, digest)

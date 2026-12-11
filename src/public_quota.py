@@ -1,5 +1,6 @@
 """Use available X writing quota for additional, independently verified corrections."""
 
+import fcntl
 import json
 import secrets
 import time
@@ -7,6 +8,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 
 import rsi
 from cnapi.get_api_eligible_posts import get_public_page
@@ -540,6 +542,19 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
 
 
 def study(post, log, policy, assess, hosts, model=None):
+    claims = Path(log).parent / "quota-research-claims"
+    claims.mkdir(parents=True, exist_ok=True)
+    key = sha256(str(post.post.post_id).encode()).hexdigest()
+    with (claims / key).open("a") as claim:
+        try:
+            fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            record(log, event="public_quota_research_in_progress", post_id=post.post.post_id)
+            return Draft("research_in_progress"), None
+        return _study_claimed(post, log, policy, assess, hosts, model)
+
+
+def _study_claimed(post, log, policy, assess, hosts, model):
     model_args = {"research_model": model, "verification_model": model} if model else {}
     draft = assess(post, log, policy, mode="public", trace_stage=ARM, **model_args)
     if draft.outcome not in ("positive", "nonpositive") or not draft.note:
@@ -650,6 +665,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                     error=type(exc).__name__,
                 )
                 draft, route = Draft("error"), None
+            if draft.outcome == "research_in_progress":
+                continue
             done = time.time()
             if done >= min(end, p.post.created_at.timestamp() + HORIZON):
                 route = None
