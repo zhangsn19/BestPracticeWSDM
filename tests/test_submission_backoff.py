@@ -112,6 +112,69 @@ class SubmissionBackoffTests(TestCase):
             self.db.execute("DELETE FROM submissions WHERE post=?", (pid,))
             self.db.execute("DELETE FROM state WHERE key='public_quota_snapshot'")
 
+    def test_full_quota_screens_once_and_release_requires_a_new_exact_review(self):
+        compete.save(self.db, "quota_driven_public", True)
+        self.ready("1", 20)
+        self.ready("2", 30)
+        self.review.side_effect = ["withhold", "approved", "withhold"]
+        closed = {"can_write_notes": False, "daily_writing_limit": 10,
+                  "notes_written_in_past_24_hours": 10, "remaining_quota": 0}
+        with (patch("compete.time.time", return_value=self.now) as clock,
+              patch("public_quota.quota", return_value=closed) as read,
+              patch("compete.submit_note") as send):
+            for _ in range(3):
+                compete.flush(self.db, self.log, "public")
+            self.assertEqual(self.review.call_count, 2)
+            send.assert_not_called()
+            row = self.db.execute("SELECT stage,screened_digest,draft_digest FROM submissions WHERE post='2'").fetchone()
+            self.assertEqual(row[0], "ready")
+            self.assertTrue(row[1] and row[1] == row[2])
+            clock.return_value += 181
+            read.return_value = {"can_write_notes": True, "remaining_quota": 1}
+            compete.flush(self.db, self.log, "public")
+            send.assert_not_called()
+        self.assertEqual(self.review.call_count, 3)
+        self.assertEqual([r["verdict"] for r in self.events("public_queue_review")], ["withhold", "approved"])
+        self.assertEqual(self.events("public_final_review")[0]["verdict"], "withhold")
+
+    def test_screen_at_full_quota_skips_expiring_draft_and_retries_source_outages(self):
+        snapshot = {"available": 0, "next_check": self.now + 180, "remaining_quota": 0,
+                    "daily_writing_limit": 10, "notes_written_in_past_24_hours": 10,
+                    "estimated_release": self.now + 3600}
+        compete.save(self.db, "quota_driven_public", True)
+        compete.save(self.db, "public_quota_snapshot", snapshot)
+        self.ready("short", 7.5 * 3600)
+        self.ready("long", 6 * 3600)
+        self.review.side_effect = TimeoutError
+        with patch("compete.time.time", return_value=self.now), patch("compete.submit_note") as send:
+            compete.flush(self.db, self.log, "public")
+            compete.flush(self.db, self.log, "public")
+            send.assert_not_called()
+        self.assertEqual(self.review.call_count, 1)
+        self.assertEqual(self.review.call_args.args[0].post_id, "long")
+        self.assertEqual(dict(self.db.execute("SELECT post,retry_at FROM submissions")),
+                         {"long": self.now + 300, "short": 0})
+
+    def test_forecast_cannot_jump_past_a_blind_approved_waiting_draft(self):
+        compete.save(self.db, "quota_driven_public", True)
+        fit = [public_quota.VOTE_TYPE_FIT, "model"]
+        compete.save(self.db, "public_ready_vote_fit", fit)
+        for pid, age, tag, score in (("old", 100, "event", .12), ("new", 50, "media", .25)):
+            self.ready(pid, age)
+            self.db.execute("""INSERT INTO public_type_shadow(post,fit,model,weights,status,tag,score,judged)
+                               VALUES(?,?,?,'{}','scored',?,?,?)""", (pid,*fit,tag,score,self.now))
+        from hashlib import sha256
+        note = ProposedMisleadingNote.model_validate_json(self.db.execute(
+            "SELECT body FROM submissions WHERE post='old'").fetchone()[0])
+        digest = sha256(note.note_text.encode()).hexdigest()
+        self.db.execute("UPDATE submissions SET draft_digest=?,screened_digest=? WHERE post='old'", (digest,digest))
+        with (patch("compete.time.time", return_value=self.now),
+              patch("public_quota.quota", return_value={"can_write_notes": True, "remaining_quota": 1}),
+              patch("compete.submit_note", return_value={"data": {"id": "71"}}) as send):
+            compete.flush(self.db, self.log, "public")
+        self.assertEqual(send.call_args.args[0].post_id, "old")
+        self.review.assert_called_once()
+
     def test_checked_writing_quota_preserves_ready_drafts_and_rolling_deadlines(self):
         from public_quota import ARM
 

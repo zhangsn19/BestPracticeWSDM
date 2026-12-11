@@ -129,7 +129,10 @@ def prioritize_ready(db, usual, remaining, fit, now, log):
              AND t.fit=? AND t.model=? AND t.status='scored' AND t.judged<=?
              AND t.score BETWEEN 0 AND 1
            WHERE s.mode='public' AND s.stage='ready' AND s.retry_at<=? AND s.arm IS NOT ?
-           ORDER BY s.created DESC, s.post""", (*fit, now, now, PILOT_ARM),
+           AND (? IS NULL OR (s.screened_digest IS NOT NULL AND s.screened_digest=s.draft_digest))
+           ORDER BY s.created DESC, s.post""",
+        (*fit, now, now, PILOT_ARM,
+         usual["screened_digest"] if usual["screened_digest"] == usual["draft_digest"] else None),
     ).fetchall()
     if len(rows) <= remaining:
         return usual

@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import urldefrag
 
 import dotenv
+from pydantic import ValidationError
 
 import author_context
 import evidence_retry
@@ -122,7 +123,7 @@ def initialize(db):
     """)
     existing = {row[1] for row in db.execute("PRAGMA table_info(submissions)")}
     with db:
-        for column in ("policy_id", "draft_digest", "receipt_digest"):
+        for column in ("policy_id", "draft_digest", "receipt_digest", "screened_digest"):
             if column not in existing:
                 db.execute(f"ALTER TABLE submissions ADD COLUMN {column} TEXT")
 
@@ -916,6 +917,20 @@ def flush(db, log, mode):
         budget = send_next_ready(db, log, mode, budget)
 
 
+def next_ready_draft(db, mode, now, *, screening=False, release=0):
+    return db.execute(
+        """SELECT * FROM submissions WHERE mode=:mode AND stage='ready' AND retry_at<=:now
+           AND (NOT :screening OR (
+               (screened_digest IS NULL OR screened_digest IS NOT draft_digest)
+               AND created + CASE WHEN arm=:quota_arm THEN :horizon ELSE 28800 END > :release))
+           ORDER BY CASE WHEN arm=:pilot THEN 1 ELSE 0 END, (mode='public' AND retry_at>0),
+                    (mode='public' AND screened_digest IS NOT NULL AND screened_digest=draft_digest) DESC,
+                    created DESC, post LIMIT 1""",
+        {"mode": mode, "now": now, "screening": screening, "release": release,
+         "quota_arm": public_quota.ARM, "horizon": public_quota.HORIZON, "pilot": public_precheck_pilot.ARM},
+    ).fetchone()
+
+
 def send_next_ready(db, log, mode, budget=None):
     """Return the remaining send budget when the public queue can continue."""
     now = time.time()
@@ -939,36 +954,52 @@ def send_next_ready(db, log, mode, budget=None):
         ).fetchone()[0]
         if used >= 65:
             return
-    row = db.execute(
-        """SELECT * FROM submissions WHERE mode=? AND stage='ready' AND retry_at<=?
-                        ORDER BY CASE WHEN arm=? THEN 1 ELSE 0 END,
-                                 (mode='public' AND retry_at>0),created DESC LIMIT 1""",
-        (mode, now, public_precheck_pilot.ARM),
-    ).fetchone()
+    row = next_ready_draft(db, mode, now)
     if not row:
         return
     quota_driven = mode == "public" and setting(db, "quota_driven_public", False)
+    screening = False
     if quota_driven:
         snapshot = setting(db, "public_quota_snapshot", {})
         if snapshot.get("available") == 0 and now < snapshot.get("next_check", 0):
-            return
-        remaining = public_quota.refresh(db, log, now, reason="before_send")
+            remaining = 0
+        else:
+            remaining = public_quota.refresh(db, log, now, reason="before_send")
+            snapshot = setting(db, "public_quota_snapshot", {})
         if budget is not None:
             remaining = min(budget, remaining)
         if remaining <= 0:
-            return
-        row = public_quota.prioritize_ready(
-            db, row, remaining, setting(db, "public_ready_vote_fit"), now, log
-        )
+            limit = snapshot.get("daily_writing_limit")
+            used_24h = snapshot.get("notes_written_in_past_24_hours")
+            if (snapshot.get("remaining_quota") != 0 or type(limit) is not int
+                    or type(used_24h) is not int or not 0 < limit <= used_24h):
+                return
+            screening = True
+            row = next_ready_draft(db, mode, now, screening=True,
+                                   release=snapshot.get("estimated_release", now))
+            if not row:
+                return
+        else:
+            row = public_quota.prioritize_ready(
+                db, row, remaining, setting(db, "public_ready_vote_fit"), now, log
+            )
         deadline = row["created"] + (public_quota.HORIZON if row["arm"] == public_quota.ARM else 8 * 3600)
         if time.time() >= min(deadline, END):
             return
     key = (mode, row["post"])
-    note = ProposedMisleadingNote.model_validate_json(row["body"])
+    try:
+        note = ProposedMisleadingNote.model_validate_json(row["body"])
+    except ValidationError:
+        with db:
+            db.execute("""UPDATE submissions SET stage='rejected',body=NULL
+                          WHERE mode=? AND post=? AND stage='ready' AND body IS ?""", (*key, row["body"]))
+        record(log, event="submission_body_invalid", mode=mode, post_id=row["post"])
+        return remaining if quota_driven else None
     if readable_draft(note.note_text) != note.note_text:
         # Prior checks are tied to these exact bytes. Regeneration must precede any send.
         with db:
-            db.execute("UPDATE submissions SET stage='rejected',body=NULL WHERE mode=? AND post=? AND stage='ready'", key)
+            db.execute("""UPDATE submissions SET stage='rejected',body=NULL
+                          WHERE mode=? AND post=? AND stage='ready' AND body=?""", (*key, row["body"]))
         record(log, event="submission_text_encoding_rejected", mode=mode, post_id=row["post"])
         return remaining if quota_driven else None
     digest = sha256(note.note_text.encode()).hexdigest()
@@ -985,10 +1016,11 @@ def send_next_ready(db, log, mode, budget=None):
             except Exception as exc:  # noqa: BLE001 -- the review failed before any POST
                 verdict = "retry"
                 audit["error"] = type(exc).__name__
-        record(log, event="public_final_review", post_id=row["post"], arm=row["arm"],
+        record(log, event="public_queue_review" if screening else "public_final_review",
+               post_id=row["post"], arm=row["arm"],
                draft_hash=digest, verdict=verdict, **audit)
         now = time.time()
-        if verdict == "approved" and quota_driven:
+        if verdict == "approved" and quota_driven and not screening:
             snapshot = setting(db, "public_quota_snapshot", {})
             if now >= snapshot.get("next_check", 0):
                 remaining = min(remaining, public_quota.refresh(db, log, now, reason="after_review"))
@@ -1006,6 +1038,11 @@ def send_next_ready(db, log, mode, budget=None):
                     db.execute("UPDATE submissions SET stage=?,body=NULL " + same_draft,
                                (stage, *key, row["body"]))
             return remaining if quota_driven else None
+        if screening:
+            with db:
+                db.execute("UPDATE submissions SET screened_digest=?,draft_digest=? " + same_draft,
+                           (digest, digest, *key, row["body"]))
+            return
         if quota_driven and remaining <= 0:
             return
     with db:
