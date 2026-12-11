@@ -11,6 +11,8 @@ For a technically correct Note on a challenge, joke, or trivia post, audit neces
 
 When a draft is withheld, match the original ID and rejected text digest to the final review. Check whether the cited page was captured for claim review and identify any unsupported wording. Remove unnecessary attributions or details and replay the revised text against the publisher's original passages. Before requeueing, verify that X still lists the original, quota is open, and the original has no send attempt or receipt. Require a fresh final review on the revised text and match the returned Note ID and text digest before attributing reader outcomes.
 
+For supplemental revisions, match the handoff event's parent digest to the earlier withheld draft and its new digest to the next independent final review. Count queued revisions, confirmed same-text submissions, and pending reader outcomes. A changed feed evidence fingerprint permits another research attempt. The reviewer still needs passages supporting the revised correction. Leave historical send attempts unknown when the database has no durable marker.
+
 Group `incomplete_citation_check` events by `post_id` and `draft_hash` before comparing strategies. Use `citation_retry_count` to spot repeat capture failures. Check which links were opened and which publisher passages were captured. Try a different route to the exact passage, or revise when the available record only supports a narrower claim. Compare time from the first retry to verified recovery, expiry or rejection. In open-quota windows, also check whether another independently approved draft reached X while the first waited. Attribute reader outcomes only after matching the official Note ID and exact submitted text.
 
 ### Establish the current state
