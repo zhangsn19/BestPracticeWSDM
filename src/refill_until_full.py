@@ -156,7 +156,10 @@ while time.time() < compete.END:
                 continue
             audit={}
             verdict=compete.public_source_review.review_for_public_send(draft.note,(),audit)
-            print('review',pid,verdict,audit.get('reason'),flush=True)
+            compete.record(
+                log, event="public_refill_review", post_id=pid, draft_hash=digest,
+                parent_digest=parent, verdict=verdict, reason=audit.get("reason"),
+            )
             now=time.time()
             created=post.post.created_at.timestamp()
             if verdict=='approved' and 0<=now-created<quota.HORIZON:
