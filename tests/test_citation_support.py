@@ -78,6 +78,9 @@ class CitationSupportTests(TestCase):
         self.assertIsNone(support.page_capture(self.b, "Match result?", "review-model"))
         opened = self.b + "#table"
         self.assertEqual(support.page_capture(self.b, "Match result?", "review-model")["type"], "gateway excerpt")
+        opened = self.b + "/%E0%B8%81"
+        self.assertIsNotNone(support.page_capture(self.b + "/ก", "Match result?", "review-model"))
+        self.assertIsNone(support.page_capture(self.b + "/ก?edition=2", "Match result?", "review-model"))
 
     def test_semantic_or_incomplete_claim_review_blocks_the_formal_send(self):
         from datetime import UTC, datetime

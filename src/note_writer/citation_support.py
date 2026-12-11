@@ -4,7 +4,7 @@ import json
 import re
 import unicodedata
 from hashlib import sha256
-from urllib.parse import urldefrag
+from urllib.parse import quote, urlsplit
 
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.source_records import citation_links
@@ -27,6 +27,12 @@ REVIEW_SCHEMA = object_schema({
 })
 
 
+def citation_page_key(url):
+    """Treat a Unicode URL path and its UTF-8 request spelling as the same page."""
+    parts = urlsplit(url)
+    return parts._replace(path=quote(parts.path, safe="/%:@!$&'()*+,;=-._~"), fragment="").geturl()
+
+
 def page_capture(url, subject, model):
     """Extract source wording in a fresh request that does not receive the proposed Note."""
     actions = []
@@ -41,7 +47,7 @@ def page_capture(url, subject, model):
     )
     result = get_grok_search_json_response(prompt, EXTRACT_SCHEMA, page_actions=actions,
                                            model_override=model)
-    if urldefrag(url).url not in {urldefrag(u).url for u in actions}:
+    if citation_page_key(url) not in {citation_page_key(u) for u in actions}:
         return None
     passages = result.get("passages")
     if not isinstance(passages, list):

@@ -4,11 +4,11 @@ import math
 from collections import Counter, defaultdict
 from hashlib import sha256
 from typing import NamedTuple
-from urllib.parse import urldefrag, urlsplit
+from urllib.parse import urlsplit
 
 from cnapi.get_api_eligible_posts import get_original_for_review
 from draft import Draft
-from note_writer.citation_support import review_claims
+from note_writer.citation_support import citation_page_key, review_claims
 from note_writer.cited_pdf import short_pdf_record
 from note_writer.reader_sources import status_id
 from note_writer.source_records import citation_links, pdf_urls
@@ -182,11 +182,11 @@ def verify_positive(post, note, hosts, *, model=None, audit=None, final=False):
         **({"model": model} if model else {}),
     )
     direct = {r["url"] for r in records}
-    checked = {urldefrag(u).url for u in opened}
-    all_checked = bool(links) and all(urldefrag(u).url in checked for u in links - direct)
+    checked = {citation_page_key(u) for u in opened}
+    all_checked = bool(links) and all(citation_page_key(u) in checked for u in links - direct)
     if final and audit is not None:
         audit.update(citations=sorted(links), direct_records=sorted(direct),
-                     opened_citations=sorted(url for url in links if urldefrag(url).url in checked))
+                     opened_citations=sorted(url for url in links if citation_page_key(url) in checked))
     if audit is not None:
         audit.update(supported=supported, all_citations_checked=all_checked)
     if not supported or not all_checked:
