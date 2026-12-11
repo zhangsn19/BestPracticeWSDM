@@ -2158,7 +2158,9 @@ def run(args):
         db = rsi.connect(args.db)
         initialize(db)
         save(db, "quota_driven_public", getattr(args, "public_quota_fill", False))
-        save(db, "public_review_publisher_hosts", getattr(args, "public_scope_publisher", ()) or ())
+        configured_hosts = list(getattr(args, "public_scope_publisher", None) or []) + list(
+            getattr(args, "public_review_publisher", None) or [])
+        save(db, "public_review_publisher_hosts", list(dict.fromkeys(configured_hosts)))
         save(db, "public_ready_vote_fit", args.public_type_fit[:2]
              if args.public_type_fit and getattr(args, "public_reader_priority", False) else None)
         if getattr(args, "public_near_zero_pilot", False) and args.publish_when_admitted and not args.public_corpus:
@@ -2343,6 +2345,8 @@ if __name__ == "__main__":
         action="store_true",
         help="Trial a verified source record before composition",
     )
+    parser.add_argument("--public-review-publisher", action="append", metavar="HOST",
+                        help="Read this publisher directly for the final public citation review.")
     parser.add_argument("--public-scope-publisher", action="append", metavar="HOST",
                         help="Test deleting an unsupported opening on withheld retries using directly retrieved cited X posts and these HTTPS publisher hosts.")
     parser.add_argument("--public-type-study", type=Path, help="Record frozen claim-type forecasts on new public posts in shadow.")

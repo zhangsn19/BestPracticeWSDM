@@ -1,0 +1,29 @@
+# Verifying citations in a public Community Note
+
+## Draft from the record
+
+Read the original post, its quoted or replied-to post, and the relevant attachment. Write down the factual premise that a reader could reasonably take away. For an interim statistic, genuine question or invitation to speculate, identify which part of the original would actually mislead the reader. Copy the shortest passage, labeled table entry or identifiable frame that resolves that premise. Build the Note around the correction this evidence supports.
+
+For each material clause, retain its exact wording, its printed citation URL, the source-language passage and its location. Include dates, attribution, comparison groups, units, product editions, proposed versus enacted changes, and uncertainty when they change the conclusion. Use multiple entries for a calculation that depends on multiple cells. For indirect reporting, say who reported the finding and what they checked. Trace repeated articles to their common origin before counting independent sources.
+
+| Evidence | What to check in the exact source |
+|---|---|
+| Table or scoreboard | Read the heading, date, definition and row or column labels with the cells. Reproduce the arithmetic. Check the numbers the post actually used before claiming they were wrong. |
+| Study | Identify the participants, intervention, endpoint and interval. A measurement of short-term blood glucose cannot establish a long-term body-fat outcome. |
+| Quotation or narrative | Read the full relevant passage and the lines on both sides. “Says,” “ends by saying” and “was independently confirmed” are separate checkable claims. Verify the speaker and preserve tense and attribution. |
+| Image, video or diagram | Match the edition, scene or document to the source. Record a timestamp, figure label, frame detail or an explicit caption. A trailer landing page can establish a release title. Blade colors require the actual scene or an explicit description. |
+| Claim based on omission | Identify the precise record and why it covers that question. An artist's overview describing a theme leaves the identity of individual models open. A report reproducing a complete statement can establish what was said in that statement. |
+
+If one clause lacks support, remove it or obtain the missing evidence. Read the entire revised Note against the original again. Send the revised bytes through the full review. An inaccessible page or original context may become available on a later attempt. A completed review that finds a material clause unsupported or unresolved requires revised wording or additional evidence. Preserve the failed review so that repeated judgments on identical evidence cannot select a favorable verdict.
+
+## Reproduce the publication decision
+
+For a live competition draft, inspect the matching `public_final_review` row. The original Post ID and exact draft digest bind the findings to the attempted submission. The reviewer checks the target claim and the whole Note, then `note_writer.citation_support.review_claims` checks the draft against its captured records without further search. Each approved span must refer to a printed URL and a matching passage or a supplied image. Record the capture method. A direct publisher record is independently downloaded. A gateway excerpt is text returned by a separate, source-only request with a recorded open of the exact URL. That trace still depends on the provider's extraction. Verify a disputed quotation on the publisher's copy before declaring a citation wrong.
+
+A parser can omit the line that settles a question. Open the full document when an excerpt is inconclusive. Look above the first table for procedural headings, in figure captions for units, in visible date metadata for dates, and in the actual attachment for edition labels. A missing field in an extraction gives an unresolved result until the source has been inspected. Keep historical and current versions distinct when a page has changed.
+
+## Learn from receipts
+
+Use all confirmed Note IDs in the selected interval and their submitted text. Freeze that cohort before opening reader ratings. Compare the previous and proposed reviewers on identical inputs. Include a supported multi-clause control, a well-sourced but irrelevant correction, a missing qualifier, a same-host source swap and an invented quotation or wrong PDF page. Confirm the occurrence of each reproduced error against the original and publisher material. Growth in abstentions alone gives no estimate of improvement in accuracy.
+
+Count supported, unsupported, unresolved sources, unavailable original context and corrupted submitted text separately. Keep a manual adjudication alongside the blind replay result when a newly retrieved heading, frame or version changes the decision. Only after adjudication join the official reader ratings on Note ID and submitted text. Use matched-age CRH, CRNH, NMR and reader-coverage denominators to evaluate future policy changes. A rating can nominate a case for inspection, but cannot identify its citation error.

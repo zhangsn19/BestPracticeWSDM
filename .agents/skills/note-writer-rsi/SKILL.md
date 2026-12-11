@@ -3,6 +3,10 @@ name: note-writer-rsi
 description: Improve a WSDM Cup Community Notes writer from experiment traces, test-mode receipts and public ratings. Use for RSI iterations, strategy promotion, or resuming the competition writer.
 ---
 
+### Review disputed citations
+
+When a submission may cite the wrong evidence, follow the [claim-by-claim citation audit](references/citation-audit.md). Start from the official submitted wording and the original post. Capture the passage, labeled row or identifiable frame supporting each factual clause. Recheck whether those supported facts correct the original premise. Inspect the full source whenever the extraction loses a date, heading or qualifier. Record unresolved evidence separately from reproduced errors before using the cases for RSI.
+
 ### Establish the current state
 
 For a standings check, run `src/check_scores.py --public --leaderboard-team TEAM --enrollment-snapshot YYYY-MM-DD` with a recent X release containing a confirmed Note ID. Use `--fetch-enrollment` to cache missing shard 00000 for the selected release and the organizer's `release_date`, or supply cached `noteStatusHistory` and `userEnrollment` shards under the dated archive root. The receipt joins the account to a writer in X's archive. Compare `enrollment` and `organizer_release_enrollment`, the matched Note IDs and the scanned shard inventory. Report the organizer's `data_through_utc` and the scope of any team-name or alias match. An enrollment row's last state change, a scoring output timestamp and the leaderboard's publication date describe different events.

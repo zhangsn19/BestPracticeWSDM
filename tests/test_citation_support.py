@@ -1,0 +1,100 @@
+from copy import deepcopy
+from unittest import TestCase
+from unittest.mock import patch
+
+from note_writer import citation_support as support
+
+
+class CitationSupportTests(TestCase):
+    def setUp(self):
+        self.a, self.b = "https://league.example/roster", "https://league.example/scores"
+        self.note = f"Ana was listed in Master. The final score was 3–2. {self.a} {self.b}"
+        self.records = [
+            {"url": self.a, "type": "official table", "passages": ["Player Ana | rank Master"]},
+            {"url": self.b, "type": "PDF", "pages": [{"page": 3, "text": "Final: Azul 3–2 Verde"}]},
+        ]
+        self.valid = {
+            "verdict": "supported", "material_correction": "The roster gives Ana's actual listed rank.",
+            "explanation": "Both the roster and final score refer to the same event.",
+            "claims": [
+                {"wording": "Ana was listed in Master.", "evidence": [
+                    {"source": self.a, "location": "passage 1", "excerpt": "Player Ana | rank Master"}]},
+                {"wording": "The final score was 3–2.", "evidence": [
+                    {"source": self.b, "location": "page 3", "excerpt": "Azul 3–2 Verde"}]},
+            ],
+        }
+        self.model = self.enterContext(patch.object(support, "get_grok_search_json_response"))
+
+    def check(self, result, records=None, *, images=()):
+        self.model.return_value = result
+        audit = {}
+        verdict = support.review_claims("The original post", self.note, self.records if records is None else records,
+                                        images, audit)
+        return verdict, audit
+
+    def test_all_exact_spans_and_mapped_sources_are_required(self):
+        self.assertEqual(self.check(self.valid)[0], "supported")
+        self.assertFalse(self.model.call_args.kwargs["search"])
+        cases = [
+            ("quote from another source", {"source": self.a, "location": "passage 1"}, "excerpt_mismatch"),
+            ("fabricated quotation", {"excerpt": "Azul 3–1 Verde"}, "excerpt_mismatch"),
+            ("wrong page", {"location": "page 2"}, "source_or_location_mismatch"),
+            ("homepage substitution", {"source": "https://league.example"}, "source_or_location_mismatch"),
+        ]
+        for name, edits, reason in cases:
+            with self.subTest(name=name):
+                result = deepcopy(self.valid)
+                result["claims"][1]["evidence"][0].update(edits)
+                verdict, audit = self.check(result)
+                self.assertEqual((verdict, audit["citation_mismatch"]), ("insufficient", reason))
+        result = deepcopy(self.valid)
+        result["claims"][1]["wording"] = "score was 3–2."
+        verdict, audit = self.check(result)
+        self.assertEqual((verdict, audit["citation_mismatch"]), ("insufficient", "unmapped_wording"))
+
+    def test_uninspected_media_and_irrelevant_open_page_do_not_pass(self):
+        result = deepcopy(self.valid)
+        result["claims"][1]["evidence"][0]["location"] = "image 2"
+        self.assertEqual(self.check(result, images=(("Original post attachment (photo).", "https://pbs.twimg.com/x"),))[0],
+                         "insufficient")
+        self.assertEqual(self.check(dict(self.valid, verdict="unsupported"))[0], "unsupported")
+        with patch.object(support, "page_capture", return_value=None):
+            self.assertEqual(self.check(self.valid, self.records[:1])[0], "insufficient")
+
+    def test_gateway_collection_requires_the_exact_url_and_omits_the_proposed_note(self):
+        def lookup(prompt, schema, page_actions, **kwargs):
+            self.assertNotIn("The final score was 3–2.", prompt)
+            page_actions.append(opened)
+            return {"passages": ["Final: Azul 3–2 Verde"]}
+        self.model.side_effect = lookup
+        opened = self.a
+        self.assertIsNone(support.page_capture(self.b, "Match result?", "review-model"))
+        opened = self.b + "#table"
+        self.assertEqual(support.page_capture(self.b, "Match result?", "review-model")["type"], "gateway excerpt")
+
+    def test_semantic_or_incomplete_claim_review_blocks_the_formal_send(self):
+        from datetime import UTC, datetime
+
+        import public_source_review as final
+        from data_models import Post, PostWithContext, ProposedMisleadingNote
+
+        post = PostWithContext(post=Post(post_id="17", author_id="9", text="Ana won 2–1.",
+                                         media=[], created_at=datetime.now(UTC)))
+        note = ProposedMisleadingNote(post_id="17", note_text=self.note, misleading_tags=["factual_error"])
+        def opened(*args, page_actions, **kwargs):
+            page_actions.extend([self.a, self.b])
+            return True
+        with (patch.object(final, "get_original_for_review", return_value=post),
+              patch.object(final, "_verify_note", side_effect=opened),
+              patch.object(final, "review_claims") as check):
+            for outcome, expected in (("unsupported", "withhold"), ("insufficient", "retry"), ("supported", "approved")):
+                check.return_value = outcome
+                audit = {}
+                self.assertEqual(final.review_for_public_send(note, [], audit), expected)
+                self.assertEqual(audit["claim_verdict"], outcome)
+
+            def missing_qualifier(original, note, records, images, audit, **kwargs):
+                audit["claim_review"] = {"verdict": "insufficient", "explanation": "The source omits the claimed title."}
+                return "insufficient"
+            check.side_effect = missing_qualifier
+            self.assertEqual(final.review_for_public_send(note, [], {}), "withhold")

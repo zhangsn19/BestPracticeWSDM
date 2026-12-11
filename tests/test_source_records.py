@@ -55,6 +55,19 @@ class SourceRecordTests(TestCase):
         self.assertLessEqual(len(expanded), len(baseline) + 2)
         self.assertEqual(expanded, sorted(expanded, key=paragraphs.index))
 
+    def test_plain_roll_call_heading_table_caption_and_publication_time_survive_extraction(self):
+        from note_writer.source_records import PageText
+
+        page = PageText()
+        page.feed('<html><body><b>Bill 11</b> 2/3 YEA-AND-NAY<br>'
+                  '<b>QUESTION:</b> On Motion to Suspend the Rules and Pass<br>'
+                  '<time datetime="2026-12-07">December 7</time>'
+                  '<table><caption>Votes by party</caption><tr><td>155</td><td>54</td></tr></table>'
+                  '<script>misleading figure</script></body></html>')
+        page.flush()
+        self.assertEqual(page.blocks, ["Bill 11 2/3 YEA-AND-NAY", "QUESTION: On Motion to Suspend the Rules and Pass",
+                                       "2026-12-07 December 7", "Votes by party", "155 54"])
+
     @patch("note_writer.source_records.requests.get")
     def test_cross_host_redirect_does_not_fetch_new_destination(self, get):
         response = MagicMock(

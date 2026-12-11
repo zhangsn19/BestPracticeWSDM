@@ -210,6 +210,7 @@ class SourceReviewTests(TestCase):
             self.assertIsNone(review.verify_positive(post, note, set()))
             second.assert_not_called()
 
+    @patch("public_source_review.review_claims", new=Mock(return_value="supported"))
     def test_final_review_distinguishes_unavailable_sources_from_unsupported_text(self):
         post = self.insert("11")
         note = ProposedMisleadingNote(post_id="11", note_text="A claim. https://example.org/doc",
@@ -255,6 +256,7 @@ class SourceReviewTests(TestCase):
             main._worker(post, dry_run=True, test_mode=False)
             self.assertEqual(gate.call_count, 2)
 
+    @patch("public_source_review.review_claims", new=Mock(return_value="supported"))
     def test_final_reviewer_uses_only_readable_pdf_from_configured_domain(self):
         post = self.insert("12")
         url = "https://known.org/report.pdf"

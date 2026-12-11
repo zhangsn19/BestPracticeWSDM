@@ -108,7 +108,7 @@ def split_draft(text):
     return prose, links
 
 
-def direct_sources(pid, links, prose, hosts):
+def direct_sources(pid, links, prose, hosts, *, whole_short_pages=False):
     # Every printed citation must be bound to a record, including the status author's handle.
     records = official_x_records(pid, links)
     ids = set()
@@ -141,7 +141,8 @@ def direct_sources(pid, links, prose, hosts):
                 {
                     "url": url,
                     "type": "publisher page",
-                    "passages": relevant_passages(paragraphs, prose),
+                    "passages": (paragraphs if whole_short_pages and sum(map(len, paragraphs)) <= 24000
+                                 else relevant_passages(paragraphs, prose)),
                 }
             )
     if {r["url"] for r in records} != set(links):

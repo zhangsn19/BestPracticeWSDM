@@ -8,6 +8,7 @@ from urllib.parse import urldefrag, urlsplit
 
 from cnapi.get_api_eligible_posts import get_original_for_review
 from draft import Draft
+from note_writer.citation_support import review_claims
 from note_writer.cited_pdf import short_pdf_record
 from note_writer.reader_sources import status_id
 from note_writer.source_records import citation_links, pdf_urls
@@ -165,7 +166,7 @@ def verify_positive(post, note, hosts, *, model=None, audit=None, final=False):
             records.append(record)
     for url in sorted(local - x_links - local_pdfs):
         material = direct_sources(
-            post.post.post_id, [url], URL_PATTERN.sub("", note.note_text), hosts
+            post.post.post_id, [url], URL_PATTERN.sub("", note.note_text), hosts, whole_short_pages=final
         )
         if material:
             records.extend(material[0])
@@ -190,6 +191,14 @@ def verify_positive(post, note, hosts, *, model=None, audit=None, final=False):
         audit.update(supported=supported, all_citations_checked=all_checked)
     if not supported or not all_checked:
         return None
+    if final:
+        claim_verdict = review_claims(
+            _get_post_with_context_description_for_prompt(post), note.note_text, records,
+            (*attached_images(post), *images), audit, model=model,
+        )
+        audit["claim_verdict"] = claim_verdict
+        if claim_verdict != "supported":
+            return None
     return (
         "direct_records" if links <= direct else "mixed" if direct else "gateway_pages"
     )
@@ -216,6 +225,13 @@ def review_for_public_send(note, hosts, audit, *, expected_post=None):
     if route:
         audit["evidence"] = route
         return "approved"
+    if audit.get("claim_verdict") == "insufficient":
+        audit["reason"] = audit.get("citation_mismatch", "incomplete_claim_evidence")
+        # A completed substantive audit requires revised wording or better evidence.
+        # Reserve automatic retries for a source/response that could not be obtained.
+        if (audit.get("claim_review") or {}).get("verdict") in {"supported", "insufficient"}:
+            return "withhold"
+        return "retry"
     if audit.get("all_citations_checked") is not True:
         audit["reason"] = "incomplete_citation_check"
         return "retry"

@@ -16,7 +16,8 @@ from note_writer.reader_sources import cited_statuses, status_id
 from public_source_index import tokens
 from source_history import URL
 
-BLOCKS = {"p", "h1", "h2", "h3", "blockquote", "figcaption", "tr"}
+BLOCKS = {"p", "h1", "h2", "h3", "blockquote", "caption", "figcaption", "time", "tr"}
+BODY_INLINE = {"html", "body", "b", "i", "u", "strong", "em", "font", "span"}
 EXCLUDE = {
     "header",
     "footer",
@@ -86,6 +87,8 @@ class PageText(HTMLParser):
         self.parts.clear()
 
     def handle_starttag(self, tag, attrs):
+        if tag == "br" and "body" in self.stack and set(self.stack) <= BODY_INLINE:
+            self.flush()
         if tag in {"br", "td", "th"}:
             self.parts.append(" ")
         if tag in VOID:
@@ -93,6 +96,10 @@ class PageText(HTMLParser):
         if tag in BLOCKS:
             self.flush()
         self.stack.append(tag)
+        if tag == "time" and "body" in self.stack and not EXCLUDE.intersection(self.stack):
+            stamp = dict(attrs).get("datetime")
+            if stamp:
+                self.parts.append(stamp + " ")
 
     def handle_endtag(self, tag):
         if tag in self.stack:
@@ -105,7 +112,7 @@ class PageText(HTMLParser):
             self.title.append(text)
         if (
             "body" in self.stack
-            and BLOCKS.intersection(self.stack)
+            and (BLOCKS.intersection(self.stack) or set(self.stack) <= BODY_INLINE)
             and not EXCLUDE.intersection(self.stack)
         ):
             self.parts.append(text)
