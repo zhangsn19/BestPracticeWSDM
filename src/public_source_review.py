@@ -235,6 +235,7 @@ def review_for_public_send(note, hosts, audit, *, expected_post=None):
     if audit.get("all_citations_checked") is not True:
         audit["reason"] = "incomplete_citation_check"
         return "retry"
+    audit.setdefault("reason", "material_review_not_supported")
     return "withhold"
 
 
