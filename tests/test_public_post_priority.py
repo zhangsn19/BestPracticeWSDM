@@ -228,8 +228,8 @@ class PriorityTests(TestCase):
         posts[2].suggested_source_links_with_counts = [{"url":"https://example.org"}]
         self.db.executemany("INSERT INTO public_quota_candidates(post,level) VALUES(?,?)",
                             [("source",1),("empty",1),("skip",0),("record",2)])
-        def selected():
-            return [p.post.post_id for p in public_quota.candidates(self.db,posts,"test",self.now,self.args.log)]
+        def selected(**kwargs):
+            return [p.post.post_id for p in public_quota.candidates(self.db,posts,"test",self.now,self.args.log,**kwargs)]
         self.assertEqual(selected(), ["record"])
         self.db.execute("UPDATE public_quota_candidates SET attempts=1,outcome='unverified' WHERE post='record'")
         self.assertEqual(selected(), [])
@@ -238,6 +238,7 @@ class PriorityTests(TestCase):
         self.assertEqual(selected(), ["source"])
         self.db.execute("UPDATE public_quota_candidates SET attempts=1,outcome='NO NOTE NEEDED' WHERE post='source'")
         self.assertEqual(selected(), [])
+        self.assertEqual(selected(open_quota_fallback=True), ["empty"])
 
     @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_prepare_one_verified_draft_before_a_matched_quota_release(self):

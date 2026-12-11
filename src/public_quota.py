@@ -500,16 +500,19 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
                 )
     best = []
     leads = []
+    independent = []
     for pid, c in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
         has_lead = bool(c.suggested_source_links_with_counts or reader_suggestions(c))
-        if level < LEVEL["checkable"] or (level == LEVEL["checkable"] and not has_lead):
+        if level < LEVEL["checkable"]:
             continue
         if attempts:
             delay = min(2700, 300 * 2 ** min(attempts - 1, 4))
             if outcome != "error" or now - last < delay:
                 continue
-        bucket = leads if level == LEVEL["checkable"] else best
+        bucket = best
+        if level == LEVEL["checkable"]:
+            bucket = leads if has_lead else independent
         bucket.append(
             (
                 level,
@@ -530,6 +533,9 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
         # Reader suggestions are leads. The usual citation and necessity checks apply.
         best = leads
         record(log, event="public_quota_alternative_leads", candidates=len(leads), prepare_for=prepare_for)
+    if open_quota_fallback and not best and independent:
+        record(log, event="public_quota_independent_leads", candidates=len(independent))
+        best = independent
     return [visible[item[-1]] for item in sorted(best, reverse=True)]
 
 
