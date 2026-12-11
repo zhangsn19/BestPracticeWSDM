@@ -1473,6 +1473,8 @@ class PriorityTests(TestCase):
         events = [
             page(5),
             enabled,
+            {"event": "public_page", "at": "2026-12-11T07:19:25+00:00",
+             "returned": 96, "selected": 0, "research_deferred": True},
             page(1),
             page(0, reader_allocation=audit),
             page(2, reader_allocation={"route": "no_spare_capacity"}),
@@ -1482,10 +1484,10 @@ class PriorityTests(TestCase):
         ]
         (row,) = priority.allocation_checks(events, compete.START)
         self.assertEqual(
-            (row["polls"], row["unaudited_polls"], row["pool_checks"]), (4, 1, 1)
+            (row["polls"], row["unaudited_polls"], row["pool_checks"]), (5, 2, 1)
         )
         self.assertEqual(row["assigned_reader_preference"], {"later": 1})
-        self.assertEqual(row["fresh_candidates_per_poll"], {"0": 2, "1": 1, "2": 1})
+        self.assertEqual(row["fresh_candidates_per_poll"], {"0": 2, "1": 1, "2": 1, "unknown": 1})
         self.assertEqual(row["polls_with_off_page_candidates"], 1)
 
     def test_fetch_resumes_reserved_search_and_finds_eligible_gap_partner(self):

@@ -559,7 +559,9 @@ def allocation_checks(events, start):
         )
         counts["last_page"] = event["at"]
         counts["polls"] += 1
-        counts["fresh_candidates_per_poll"][str(event["eligible"])] += 1
+        # Polls that stop at the quota gate do not measure eligibility.
+        fresh = event.get("eligible")
+        counts["fresh_candidates_per_poll"]["unknown" if fresh is None else str(fresh)] += 1
         check = event.get("reader_allocation")
         if check is None:
             counts["unaudited_polls"] += 1

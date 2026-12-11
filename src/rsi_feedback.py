@@ -1209,7 +1209,7 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
             if row["model"] == model:
                 lines.append(
                     f"Reader selection ({row['period']}, fit {row['fit'][:12]}) saw "
-                    f"{row['polls']} completed polls, including {row['unaudited_polls']} before slot auditing. "
+                    f"{row['polls']} completed polls, including {row['unaudited_polls']} without a slot audit. "
                     f"Audited slot decisions: {dict(row['route'])}. "
                     f"Frozen reader preference on new assignments: {dict(row['assigned_reader_preference'])}."
                 )
