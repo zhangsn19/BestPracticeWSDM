@@ -124,11 +124,15 @@ def initialize(db):
     """)
     existing = {row[1] for row in db.execute("PRAGMA table_info(submissions)")}
     with db:
-        for column in ("policy_id", "draft_digest", "receipt_digest", "screened_digest", "review_retry_digest"):
+        for column in ("policy_id", "draft_digest", "receipt_digest", "screened_digest", "review_retry_digest", "withheld_digest"):
             if column not in existing:
                 db.execute(f"ALTER TABLE submissions ADD COLUMN {column} TEXT")
         if "review_retry_count" not in existing:
             db.execute("ALTER TABLE submissions ADD COLUMN review_retry_count INTEGER NOT NULL DEFAULT 0")
+        if "send_attempted" not in existing:
+            db.execute("ALTER TABLE submissions ADD COLUMN send_attempted INTEGER DEFAULT 0")
+            # Legacy rows do not have a durable record of every send attempt.
+            db.execute("UPDATE submissions SET send_attempted=NULL")
 
 
 def setting(db, key, default=None):
@@ -1047,8 +1051,9 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
                                (now + delay, digest, retry_count, *key, row["body"]))
                 else:
                     stage = "expired" if now >= deadline else "rejected"
-                    db.execute("UPDATE submissions SET stage=?,body=NULL " + same_draft,
-                               (stage, *key, row["body"]))
+                    withheld_digest = digest if stage == "rejected" and audit.get("reason") != "queued_identity_mismatch" else None
+                    db.execute("UPDATE submissions SET stage=?,body=NULL,withheld_digest=? " + same_draft,
+                               (stage, withheld_digest, *key, row["body"]))
             return remaining if quota_driven else None
         if screening:
             with db:
@@ -1059,7 +1064,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
             return
     with db:
         claimed = db.execute(
-            "UPDATE submissions SET stage='sending',at=?,draft_digest=? WHERE mode=? AND post=? AND stage='ready' AND body=?",
+            "UPDATE submissions SET stage='sending',at=?,draft_digest=?,send_attempted=1 WHERE mode=? AND post=? AND stage='ready' AND body=?",
             (now, digest, *key, row["body"]),
         )
         if claimed.rowcount != 1:

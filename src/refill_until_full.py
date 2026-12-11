@@ -47,8 +47,17 @@ def can_research(pid, fields):
         and evidence_digest(fields) != attempts[-1]['evidence']
     )
 
-def record_attempt(pid, fields, outcome):
-    event = {'post': pid, 'evidence': evidence_digest(fields), 'outcome': outcome}
+def can_revise(pid, fields, parent):
+    attempts = evidence_attempts.get(pid, [])
+    return (
+        len(attempts) == 1
+        and attempts[0].get('draft_hash') == parent
+        and evidence_digest(fields) != attempts[0]['evidence']
+    )
+
+
+def record_attempt(pid, fields, outcome, draft_hash):
+    event = {'post': pid, 'evidence': evidence_digest(fields), 'outcome': outcome, 'draft_hash': draft_hash}
     if pid in seen and pid not in evidence_attempts:
         event['legacy_retry'] = True
     with retry_log.open('a') as stream:
@@ -81,7 +90,12 @@ while time.time() < compete.END:
                 "(stage='sending' or (stage='ready' and coalesce(retry_at,0)<=?)) limit 1",
                 (time.time(),),
             ).fetchone()
-            unavailable = {p for p, in db.execute("select post from submissions where mode='public'")}
+            prior_posts = dict(db.execute(
+                """SELECT post, CASE WHEN stage='rejected' AND send_attempted=0
+                           AND note_id IS NULL AND receipt_digest IS NULL
+                           AND withheld_digest=draft_digest THEN withheld_digest END
+                   FROM submissions WHERE mode='public'"""
+            ))
         if queued:
             time.sleep(35)
             continue
@@ -91,13 +105,16 @@ while time.time() < compete.END:
             posts,cursor = get_public_page(100,cursor)
             for ctx in posts:
                 p = ctx.post
-                if 0 <= time.time()-p.created_at.timestamp() < quota.HORIZON and p.post_id not in unavailable:
+                if 0 <= time.time()-p.created_at.timestamp() < quota.HORIZON:
                     fields = (
                         p.impression_count or 0, p.text[:550],
                         ctx.quoted_post.text[:350] if ctx.quoted_post else '',
                         ctx.note_request_suggestions, ctx.suggested_source_links_with_counts,
                     )
-                    if can_research(p.post_id, fields):
+                    parent = prior_posts.get(p.post_id)
+                    if (parent and can_revise(p.post_id, fields, parent)) or (
+                        p.post_id not in prior_posts and can_research(p.post_id, fields)
+                    ):
                         pool[p.post_id] = fields
             if not cursor:
                 break
@@ -129,9 +146,11 @@ while time.time() < compete.END:
                 screened[pid] = evidence_digest(top[pid])
                 continue
             draft,route=quota.study(post,log,policy,compete.assess,(),'gpt-6.2-astra')
-            record_attempt(pid, top[pid], draft.outcome)
+            digest = sha256(draft.note.note_text.encode()).hexdigest() if draft.note else None
+            parent = prior_posts.get(pid)
+            record_attempt(pid, top[pid], draft.outcome, digest)
             seen[pid] = draft.outcome
-            if not route:
+            if not route or digest == parent:
                 continue
             audit={}
             verdict=compete.public_source_review.review_for_public_send(draft.note,(),audit)
@@ -140,16 +159,22 @@ while time.time() < compete.END:
             created=post.post.created_at.timestamp()
             if verdict=='approved' and 0<=now-created<quota.HORIZON:
                 note=draft.note
-                digest = sha256(note.note_text.encode()).hexdigest()
                 with sqlite3.connect('.run/competition.sqlite3',timeout=5) as db:
                     queued = db.execute(
                         """INSERT INTO submissions (mode,post,arm,body,stage,at,created,draft_digest)
                            VALUES ('public',?,?,?,'ready',?,?,?)
-                           ON CONFLICT(mode,post) DO NOTHING""",
-                        (pid, quota.ARM, note.model_dump_json(), now, created, digest),
+                           ON CONFLICT(mode,post) DO UPDATE SET
+                               arm=excluded.arm, body=excluded.body, stage='ready',
+                               at=excluded.at, created=excluded.created, draft_digest=excluded.draft_digest,
+                               screened_digest=NULL, withheld_digest=NULL, retry_at=0,
+                               review_retry_digest=NULL, review_retry_count=0
+                           WHERE submissions.stage='rejected' AND submissions.send_attempted=0
+                             AND submissions.note_id IS NULL AND submissions.receipt_digest IS NULL
+                             AND submissions.draft_digest=? AND submissions.withheld_digest=?""",
+                        (pid, quota.ARM, note.model_dump_json(), now, created, digest, parent, parent),
                     ).rowcount == 1
                 compete.record(log, event="public_refill_handoff", post_id=pid,
-                               draft_hash=digest, queued=queued)
+                               draft_hash=digest, parent_digest=parent, queued=queued)
                 if queued:
                     break
     except Exception as exc:
