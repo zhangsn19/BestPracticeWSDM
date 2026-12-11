@@ -140,10 +140,18 @@ while time.time() < compete.END:
             created=post.post.created_at.timestamp()
             if verdict=='approved' and 0<=now-created<quota.HORIZON:
                 note=draft.note
+                digest = sha256(note.note_text.encode()).hexdigest()
                 with sqlite3.connect('.run/competition.sqlite3',timeout=5) as db:
-                    db.execute("insert into submissions(mode,post,arm,body,stage,at,created,draft_digest) values('public',?,? ,?,'ready',?,?,?) on conflict(mode,post) do nothing",
-                               (pid,quota.ARM,note.model_dump_json(),now,created,sha256(note.note_text.encode()).hexdigest()))
-                break
+                    queued = db.execute(
+                        """INSERT INTO submissions (mode,post,arm,body,stage,at,created,draft_digest)
+                           VALUES ('public',?,?,?,'ready',?,?,?)
+                           ON CONFLICT(mode,post) DO NOTHING""",
+                        (pid, quota.ARM, note.model_dump_json(), now, created, digest),
+                    ).rowcount == 1
+                compete.record(log, event="public_refill_handoff", post_id=pid,
+                               draft_hash=digest, queued=queued)
+                if queued:
+                    break
     except Exception as exc:
         print('retry',type(exc).__name__,flush=True)
     time.sleep(30)
