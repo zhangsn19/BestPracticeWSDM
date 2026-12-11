@@ -124,9 +124,11 @@ def initialize(db):
     """)
     existing = {row[1] for row in db.execute("PRAGMA table_info(submissions)")}
     with db:
-        for column in ("policy_id", "draft_digest", "receipt_digest", "screened_digest"):
+        for column in ("policy_id", "draft_digest", "receipt_digest", "screened_digest", "review_retry_digest"):
             if column not in existing:
                 db.execute(f"ALTER TABLE submissions ADD COLUMN {column} TEXT")
+        if "review_retry_count" not in existing:
+            db.execute("ALTER TABLE submissions ADD COLUMN review_retry_count INTEGER NOT NULL DEFAULT 0")
 
 
 def setting(db, key, default=None):
@@ -1020,6 +1022,11 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
             except Exception as exc:  # noqa: BLE001 -- the review failed before any POST
                 verdict = "retry"
                 audit["error"] = type(exc).__name__
+        retry_count = 0
+        if verdict == "retry" and audit.get("reason") == "incomplete_citation_check":
+            prior = row["review_retry_count"] if row["review_retry_digest"] == digest else 0
+            retry_count = prior + 1
+            audit["citation_retry_count"] = retry_count
         record(log, event="public_queue_review" if screening else "public_final_review",
                post_id=row["post"], arm=row["arm"],
                draft_hash=digest, verdict=verdict, **audit)
@@ -1035,8 +1042,9 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         if now >= deadline or verdict != "approved":
             with db:
                 if now < deadline and verdict == "retry":
-                    db.execute("UPDATE submissions SET retry_at=? " + same_draft,
-                               (now + 300, *key, row["body"]))
+                    delay = 300 * 2 ** max(0, min(retry_count - 1, 3))
+                    db.execute("UPDATE submissions SET retry_at=?,review_retry_digest=?,review_retry_count=? " + same_draft,
+                               (now + delay, digest, retry_count, *key, row["body"]))
                 else:
                     stage = "expired" if now >= deadline else "rejected"
                     db.execute("UPDATE submissions SET stage=?,body=NULL " + same_draft,
