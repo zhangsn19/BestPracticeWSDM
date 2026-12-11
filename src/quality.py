@@ -349,14 +349,18 @@ def weekly_prize_activity(db, start, end, now):
 
 
 def scoring_progress(db, start, end):
-    rows = db.execute(
+    rows = []
+    for note_id, rating, observed_age in db.execute(
         """
-        SELECT s.at,s.rating,f.observed_age FROM submissions s
+        SELECT s.note_id,s.rating,f.observed_age FROM submissions s
         LEFT JOIN first_public_crh f ON f.note_id=s.note_id
-        WHERE s.mode='public' AND s.stage='confirmed' AND s.at>=? AND s.at<?
-    """,
-        (start, end),
-    ).fetchall()
+        WHERE s.mode='public' AND s.stage='confirmed' AND s.note_id IS NOT NULL
+        """
+    ):
+        if str(note_id).isascii() and str(note_id).isdecimal():
+            created_at = snowflake_timestamp(note_id)
+            if start <= created_at < end:
+                rows.append((created_at, rating, observed_age))
     delays = [age / 3600 for _, _, age in rows if age is not None]
     weeks = Counter(int((at - start) // (7 * 86400)) + 1 for at, _, _ in rows)
     return {
