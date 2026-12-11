@@ -1755,9 +1755,10 @@ def batch(db, args):
                    reason="waiting_for_capacity_or_retry")
             due = setting(db, "public_quota_snapshot", {}).get("next_check", time.time() + 30)
             return max(1, min(30, due - time.time()))
-        # Bound concurrent primary research by the capacity still available.
+        # Research one alternate in parallel when a candidate may fail review.
+        # The send gate still rechecks X quota and the exact draft.
         args = copy(args)
-        args.posts = min(args.posts, remaining)
+        args.posts = min(args.posts, remaining + 1)
     else:
         flush(db, args.log, mode)
     corpus = None
