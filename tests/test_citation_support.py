@@ -14,7 +14,8 @@ class CitationSupportTests(TestCase):
             {"url": self.b, "type": "PDF", "pages": [{"page": 3, "text": "Final: Azul 3–2 Verde"}]},
         ]
         self.valid = {
-            "verdict": "supported", "material_correction": "The roster gives Ana's actual listed rank.",
+            "verdict": "supported", "subject_match": "established",
+            "material_correction": "The roster gives Ana's actual listed rank.",
             "explanation": "Both the roster and final score refer to the same event.",
             "claims": [
                 {"wording": "Ana was listed in Master.", "evidence": [
@@ -51,6 +52,12 @@ class CitationSupportTests(TestCase):
         result["claims"][1]["wording"] = "score was 3–2."
         verdict, audit = self.check(result)
         self.assertEqual((verdict, audit["citation_mismatch"]), ("insufficient", "unmapped_wording"))
+
+    def test_an_exact_roster_quote_needs_a_match_to_the_disputed_subject(self):
+        for match, expected in (("established", "supported"), ("unresolved", "insufficient"),
+                                ("different", "unsupported"), (None, "insufficient")):
+            with self.subTest(match=match):
+                self.assertEqual(self.check(dict(self.valid, subject_match=match))[0], expected)
 
     def test_uninspected_media_and_irrelevant_open_page_do_not_pass(self):
         result = deepcopy(self.valid)

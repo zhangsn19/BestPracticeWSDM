@@ -21,6 +21,7 @@ EVIDENCE = object_schema({"source": STRING, "location": STRING, "excerpt": STRIN
 CLAIM = object_schema({"wording": STRING, "evidence": {"type": "array", "items": EVIDENCE}})
 REVIEW_SCHEMA = object_schema({
     "verdict": {"type": "string", "enum": ["supported", "unsupported", "insufficient"]},
+    "subject_match": {"type": "string", "enum": ["established", "unresolved", "different"]},
     "material_correction": STRING, "explanation": STRING,
     "claims": {"type": "array", "items": CLAIM},
 })
@@ -143,7 +144,14 @@ def review_claims(original, note_text, records, images, audit, *, model=None):
         "which establishes the assertion in context. For a visual detail present in a supplied image give "
         "its source and image key plus precisely what you see. The original's own image establishes only "
         "what the post displays. A preview frame cannot prove a sequence. Never supply missing facts. "
-        "Check identity, time, edition, units, denominator, comparison and causal wording. Distinguish the "
+        "For subject_match, determine whether the evidence applies to the subject of the disputed claim. "
+        "Explain the identifying detail in the original and the corresponding detail in the record. "
+        "A roster gives ranks but may not identify the opponent in an unnamed match. A rule for one "
+        "product edition may not cover a discount shown for another. If that link is necessary and "
+        "missing, select unresolved; if the evidence identifies a different subject, select different. "
+        "For a general rule, its stated scope can establish applicability directly. A relevant, explicit "
+        "comparison can concern two different subjects when the Note shows how they relate. "
+        "Check time, units, denominator, comparison and causal wording. Distinguish the "
         "words of the original speaker from subsequent reporting. For a claim about silence or absence "
         "require a complete relevant record or a direct investigation. Allow arithmetic supported by "
         "labeled table entries. If a material clause is contradicted or the correction misses the premise, "
@@ -161,6 +169,10 @@ def review_claims(original, note_text, records, images, audit, *, model=None):
         return "insufficient"
     if verdict != "supported":
         return verdict
+    if result.get("subject_match") == "different":
+        return "unsupported"
+    if result.get("subject_match") != "established":
+        return "insufficient"
     if not (result.get("material_correction") or "").strip():
         return "insufficient"
     try:
