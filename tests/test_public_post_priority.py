@@ -273,6 +273,44 @@ class PriorityTests(TestCase):
             compete.flush(self.db,self.args.log,"public")
             self.assertEqual(submit.call_args.args[0].post_id,"fresh")
 
+    def test_release_research_waits_for_quota_then_compares_the_new_feed(self):
+        self.args.public_research_on_quota = self.args.public_quota_fill = True
+        self.args.public_corpus = False
+        self.args.workers = self.args.posts = 2
+        compete.save(self.db, "quota_driven_public", True)
+        compete.save(self.db, "public_research_on_quota", True)
+        compete.save(self.db, "sync_after_public", self.now + 3600)
+        old, fresh = self.arrive("old"), self.arrive("fresh")
+        def note(pid):
+            return ProposedMisleadingNote(post_id=pid, note_text="The register gives this date. https://example.org",
+                                         misleading_tags=["factual_error"])
+        self.db.execute("""INSERT INTO submissions(mode,post,arm,stage,created,at,body,screened_digest,draft_digest)
+                           VALUES('public','old','incumbent','ready',?,?,?,'old','old')""",
+                        (self.now, self.now, note("old").model_dump_json()))
+        closed = {"can_write_notes": False, "daily_writing_limit": 10, "notes_written_in_past_24_hours": 10,
+                  "remaining_quota": 0}
+        with (patch("compete.time.time", return_value=self.now) as clock,
+              patch("compete.fetch", side_effect=[("public",[old],None),("public",[old,fresh],None)]),
+              patch("public_quota.quota", return_value=closed) as quota,
+              patch("public_quota.classify", return_value=[3]) as rank,
+              patch("public_quota.study", return_value=(compete.Draft("positive",note("fresh"),.3),"gateway_pages")) as study,
+              patch("public_source_review.review_for_public_send", return_value="approved") as review,
+              patch("compete.submit_note", return_value={"data":{"id":"991"}}) as submit):
+            compete.batch(self.db, self.args)
+            rank.assert_not_called()
+            study.assert_not_called()
+            review.assert_not_called()
+            submit.assert_not_called()
+            clock.return_value += 181
+            opened = dict(closed, can_write_notes=True, remaining_quota=1, notes_written_in_past_24_hours=9)
+            quota.side_effect = [opened, opened, closed]
+            compete.batch(self.db, self.args)
+            self.assertEqual([p.post.post_id for p in rank.call_args.args[0]], ["fresh"])
+            self.assertEqual(study.call_args.args[0].post.post_id, "fresh")
+            self.assertEqual(review.call_args.args[0].post_id, "fresh")
+            self.assertEqual(submit.call_args.args[0].post_id, "fresh")
+            self.assertEqual(self.db.execute("SELECT stage FROM submissions WHERE post='old'").fetchone()[0], "ready")
+
     def test_quota_second_page_uses_official_cursor_only_with_capacity(self):
         self.args.posts = self.args.public_page_size = self.args.workers = 2
         head, extra, expired = [self.arrive(pid) for pid in ("head", "extra", "expired")]

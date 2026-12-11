@@ -565,6 +565,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     prepare_for = None
     budget = min(available_jobs, args.workers, remaining)
     if remaining <= 0:
+        if getattr(args, "public_research_on_quota", False):
+            return 0
         row = db.execute("SELECT value FROM state WHERE key='public_quota_snapshot'").fetchone()
         prepare_for = json.loads(row[0]).get("estimated_release") if row else None
         if prepare_for is None or not now < prepare_for < min(end, now + 3600):
@@ -693,5 +695,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 score=draft.score,
             )
             if route:
-                flush(db, args.log, "public")
+                if getattr(args, "public_research_on_quota", False):
+                    flush(db, args.log, "public", selected_post=p.post.post_id)
+                else:
+                    flush(db, args.log, "public")
     return len(selected)

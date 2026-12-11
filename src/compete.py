@@ -11,6 +11,7 @@ import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
+from copy import copy
 from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
@@ -911,27 +912,28 @@ def finish_public_shadow(db, trial, post, result, shadow, public_window, learn):
             )
 
 
-def flush(db, log, mode):
-    budget = send_next_ready(db, log, mode)
-    while budget:
+def flush(db, log, mode, *, selected_post=None):
+    budget = send_next_ready(db, log, mode, selected_post=selected_post)
+    while budget and selected_post is None:
         budget = send_next_ready(db, log, mode, budget)
 
 
-def next_ready_draft(db, mode, now, *, screening=False, release=0):
+def next_ready_draft(db, mode, now, *, screening=False, release=0, selected_post=None):
     return db.execute(
         """SELECT * FROM submissions WHERE mode=:mode AND stage='ready' AND retry_at<=:now
+           AND (:selected_post IS NULL OR post=:selected_post)
            AND (NOT :screening OR (
                (screened_digest IS NULL OR screened_digest IS NOT draft_digest)
                AND created + CASE WHEN arm=:quota_arm THEN :horizon ELSE 28800 END > :release))
            ORDER BY CASE WHEN arm=:pilot THEN 1 ELSE 0 END, (mode='public' AND retry_at>0),
                     (mode='public' AND screened_digest IS NOT NULL AND screened_digest=draft_digest) DESC,
                     created DESC, post LIMIT 1""",
-        {"mode": mode, "now": now, "screening": screening, "release": release,
+        {"mode": mode, "now": now, "screening": screening, "release": release, "selected_post": selected_post,
          "quota_arm": public_quota.ARM, "horizon": public_quota.HORIZON, "pilot": public_precheck_pilot.ARM},
     ).fetchone()
 
 
-def send_next_ready(db, log, mode, budget=None):
+def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
     """Return the remaining send budget when the public queue can continue."""
     now = time.time()
     if mode == "public":
@@ -954,7 +956,7 @@ def send_next_ready(db, log, mode, budget=None):
         ).fetchone()[0]
         if used >= 65:
             return
-    row = next_ready_draft(db, mode, now)
+    row = next_ready_draft(db, mode, now, selected_post=selected_post)
     if not row:
         return
     quota_driven = mode == "public" and setting(db, "quota_driven_public", False)
@@ -969,6 +971,8 @@ def send_next_ready(db, log, mode, budget=None):
         if budget is not None:
             remaining = min(budget, remaining)
         if remaining <= 0:
+            if setting(db, "public_research_on_quota", False):
+                return
             limit = snapshot.get("daily_writing_limit")
             used_24h = snapshot.get("notes_written_in_past_24_hours")
             if (snapshot.get("remaining_quota") != 0 or type(limit) is not int
@@ -979,7 +983,7 @@ def send_next_ready(db, log, mode, budget=None):
                                    release=snapshot.get("estimated_release", now))
             if not row:
                 return
-        else:
+        elif selected_post is None:
             row = public_quota.prioritize_ready(
                 db, row, remaining, setting(db, "public_ready_vote_fit"), now, log
             )
@@ -1323,6 +1327,8 @@ def fetch(db, args):
             if fresh_reach:
                 public_fresh_reach.observe(db, posts, observed_at, requested=requested_at)
                 public_reach_pace.observe(db, posts, observed_at)
+            if getattr(args, "public_research_on_quota", False) and not public_quota.refresh(db, args.log, observed_at):
+                return "public", posts, public_cursor
             if fit:
                 job = args.type_shadow_job
                 if job is not None and job.done():
@@ -1730,7 +1736,30 @@ def batch(db, args):
         sync(db, args.log, mode)
         save(db, "sync_after_" + mode, time.time() + 180)
     advance_quality(db, args.model, mode, args.log)
-    flush(db, args.log, mode)
+    dynamic = mode == "public" and getattr(args, "public_research_on_quota", False)
+    if dynamic:
+        searched = 0
+        remaining = public_quota.refresh(db, args.log, time.time())
+        if remaining and time.time() >= setting(db, "submit_after_public", 0):
+            # Compare currently visible candidates before serving the previous queue.
+            # The quota pass uses current impressions, post ages and a fresh evidence review.
+            searched = public_quota.step(db, args, posts, assess_draft, remember, flush, END, remaining,
+                              next_page=cursor)
+            flush(db, args.log, mode)
+            remaining = public_quota.refresh(db, args.log, time.time())
+        else:
+            remaining = 0
+        if not remaining:
+            reconcile_last_test_receipts(db, args.log)
+            record(args.log, event="public_page", returned=len(posts), selected=searched, research_deferred=not bool(searched),
+                   reason="waiting_for_capacity_or_retry")
+            due = setting(db, "public_quota_snapshot", {}).get("next_check", time.time() + 30)
+            return max(1, min(30, due - time.time()))
+        # Bound concurrent primary research by the capacity still available.
+        args = copy(args)
+        args.posts = min(args.posts, remaining)
+    else:
+        flush(db, args.log, mode)
     corpus = None
     work_key = mode + "/" + args.model
     if args.public_corpus:
@@ -2094,7 +2123,8 @@ def batch(db, args):
     reader_allocation = None
     reader_query = getattr(args, "public_reader_query_retry", False)
     recheck_shadows = getattr(args, "public_shadow_recheck", False)
-    if mode == "public" and not args.public_corpus and time.time() < END:
+    if (mode == "public" and not args.public_corpus and time.time() < END
+            and (not dynamic or public_quota.refresh(db, args.log, time.time()) > 0)):
         spare = args.posts - len(candidates)
         quality_images = getattr(args, "public_quality_image_retry", False)
         if quality_images or recheck_shadows or reader_query or getattr(args, "public_evidence_retry", False):
@@ -2132,7 +2162,7 @@ def batch(db, args):
             if reviewed:
                 spare -= reviewed
                 flush(db, args.log, "public")
-        if getattr(args, "public_quota_fill", False) and spare > 0:
+        if getattr(args, "public_quota_fill", False) and not dynamic and spare > 0:
             spare -= public_quota.step(db, args, posts, assess_draft, remember, flush, END, spare,
                                        next_page=cursor)
         if shadow_enabled and spare > 0 and available == len(candidates):
@@ -2195,6 +2225,7 @@ def run(args):
         db = rsi.connect(args.db)
         initialize(db)
         save(db, "quota_driven_public", getattr(args, "public_quota_fill", False))
+        save(db, "public_research_on_quota", getattr(args, "public_research_on_quota", False))
         configured_hosts = list(getattr(args, "public_scope_publisher", None) or []) + list(
             getattr(args, "public_review_publisher", None) or [])
         save(db, "public_review_publisher_hosts", list(dict.fromkeys(configured_hosts)))
@@ -2367,6 +2398,8 @@ if __name__ == "__main__":
     )
     parser.add_argument("--public-quota-model",
                         help="Model for quota candidate ranking, source research and both evidence checks.")
+    parser.add_argument("--public-research-on-quota", action="store_true",
+                        help="Observe arrivals while full. Rank and research the current feed after X confirms capacity.")
     parser.add_argument("--public-quota-fill", action="store_true",
                         help="Use available writing quota for an additional ranked search on currently listed posts.")
     parser.add_argument(
@@ -2460,6 +2493,8 @@ if __name__ == "__main__":
     parser.add_argument("--once", action="store_true")
     os.umask(0o077)
     args = parser.parse_args()
+    if args.public_research_on_quota and not (args.publish_when_admitted and args.public_quota_fill):
+        parser.error("--public-research-on-quota requires --publish-when-admitted and --public-quota-fill")
     if args.public_reader_priority and not args.public_type_study:
         parser.error("--public-reader-priority requires --public-type-study")
     args.public_post_priority |= args.public_priority_tiebreak or args.public_quote_priority or args.public_reader_priority or args.public_fresh_reach
