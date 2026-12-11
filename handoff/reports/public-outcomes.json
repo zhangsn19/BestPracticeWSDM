@@ -1,17 +1,18 @@
 {
-  "checked_at": "2026-12-11T07:03:00+00:00",
+  "checked_at": "2026-12-11T10:08:08+00:00",
   "confirmed_notes": 39,
   "statuses": {
     "NMR": 37,
     "CRNH": 1,
     "CRH": 1
   },
-  "ratings_release_utc": "2026-12-10",
-  "archived_notes": 9,
-  "reader_votes": 71,
+  "ratings_release_utc": "2026-12-11",
+  "archived_notes": 18,
+  "reader_votes": 148,
   "levels": {
-    "HELPFUL": 60,
-    "NOT_HELPFUL": 11
+    "HELPFUL": 113,
+    "NOT_HELPFUL": 33,
+    "SOMEWHAT_HELPFUL": 2
   },
-  "uncovered_notes": 30
+  "uncovered_notes": 21
 }

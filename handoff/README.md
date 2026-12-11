@@ -40,5 +40,5 @@ uv run --locked python src/compete.py --help
 
 - [note-writer-rsi](../.agents/skills/note-writer-rsi/SKILL.md) 用于比赛 writer 的迭代、实验判定和恢复。[逐句核证](../.agents/skills/note-writer-rsi/references/citation-audit.md) · [反馈摘要](../.agents/skills/note-writer-rsi/references/feedback.md)
 - [misinformation-realtime-verification](../.agents/skills/misinformation-realtime-verification/SKILL.md) 供同学人工复核复杂事实，附按主张类型检索、评分表和渲染脚本。线上 writer 的自动终审由上表中的 Python 实现执行。
-- 12 月 11 日北京时间 15:03 的官方回执共 39 条赛前稿。公开票数取自 12 月 10 日 UTC 完整归档。电竞稿可以同时用来观察读者为什么投 Helpful，以及一份准确的名单如何仍然缺少比赛对应关系。[正式回执摘要](reports/public-outcomes.json) · [逐条票数](reports/逐条投稿与读者票数-2026-12-11.md) · [电竞稿与负票复核](reports/NMR与读者负票复核-2026-12-11.md) · [35 条稿的引用审计](reports/逐稿引用复核-2026-12-11.md)
+- 12 月 11 日北京时间 18:08 的官方回执共 39 条赛前稿。公开票数取自 12 月 11 日 UTC 完整归档。电竞稿可以同时用来观察读者为什么投 Helpful，以及一份准确的名单如何仍然缺少比赛对应关系。[正式回执摘要](reports/public-outcomes.json) · [逐条票数](reports/逐条投稿与读者票数-2026-12-11.md) · [电竞稿与负票复核](reports/NMR与读者负票复核-2026-12-11.md) · [35 条稿的引用审计](reports/逐稿引用复核-2026-12-11.md)
 - 两种预测分别估计读者参与和达到 Helpful 的机会。部分历史研究只读取了一个评分分片，适合比较候选排序。精确票数需核全当期分片。[历史对照](reports/historical-vote-priority.json) · [冻结的分类权重](../.agents/skills/note-writer-rsi/references/reader-fit-2026-12-06.json)
