@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import compete
 import public_fresh_reach as reach
@@ -239,6 +239,7 @@ class PriorityTests(TestCase):
         self.db.execute("UPDATE public_quota_candidates SET attempts=1,outcome='NO NOTE NEEDED' WHERE post='source'")
         self.assertEqual(selected(), [])
 
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_prepare_one_verified_draft_before_a_matched_quota_release(self):
         self.args.workers = 2
         compete.save(self.db,"quota_driven_public",True)

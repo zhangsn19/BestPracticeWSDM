@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import compete
 import public_revision_trial as trial
@@ -87,6 +87,7 @@ class PublicRevisionTrialTests(TestCase):
 
     @patch("compete.submit_note", return_value={"data": {"id": "765432"}})
     @patch("compete.assess")
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_prospective_and_backlog_outcomes_use_exact_text_and_equal_age(
         self, assess, submit
     ):

@@ -971,11 +971,50 @@ def send_next_ready(db, log, mode, budget=None):
             db.execute("UPDATE submissions SET stage='rejected',body=NULL WHERE mode=? AND post=? AND stage='ready'", key)
         record(log, event="submission_text_encoding_rejected", mode=mode, post_id=row["post"])
         return remaining if quota_driven else None
+    digest = sha256(note.note_text.encode()).hexdigest()
+    if mode == "public":
+        audit = {}
+        if note.post_id != row["post"] or (row["draft_digest"] and row["draft_digest"] != digest):
+            verdict = "withhold"
+            audit["reason"] = "queued_identity_mismatch"
+        else:
+            try:
+                verdict = public_source_review.review_for_public_send(
+                    note, setting(db, "public_review_publisher_hosts", []), audit
+                )
+            except Exception as exc:  # noqa: BLE001 -- the review failed before any POST
+                verdict = "retry"
+                audit["error"] = type(exc).__name__
+        record(log, event="public_final_review", post_id=row["post"], arm=row["arm"],
+               draft_hash=digest, verdict=verdict, **audit)
+        now = time.time()
+        if verdict == "approved" and quota_driven:
+            snapshot = setting(db, "public_quota_snapshot", {})
+            if now >= snapshot.get("next_check", 0):
+                remaining = min(remaining, public_quota.refresh(db, log, now, reason="after_review"))
+                now = time.time()
+        horizon = public_quota.HORIZON if row["arm"] == public_quota.ARM else 8 * 3600
+        deadline = min(row["created"] + horizon, START if row["arm"] == public_precheck_pilot.ARM else END)
+        same_draft = "WHERE mode=? AND post=? AND stage='ready' AND body=?"
+        if now >= deadline or verdict != "approved":
+            with db:
+                if now < deadline and verdict == "retry":
+                    db.execute("UPDATE submissions SET retry_at=? " + same_draft,
+                               (now + 300, *key, row["body"]))
+                else:
+                    stage = "expired" if now >= deadline else "rejected"
+                    db.execute("UPDATE submissions SET stage=?,body=NULL " + same_draft,
+                               (stage, *key, row["body"]))
+            return remaining if quota_driven else None
+        if quota_driven and remaining <= 0:
+            return
     with db:
-        db.execute(
-            "UPDATE submissions SET stage='sending',at=?,draft_digest=? WHERE mode=? AND post=?",
-            (now, sha256(note.note_text.encode()).hexdigest(), *key),
+        claimed = db.execute(
+            "UPDATE submissions SET stage='sending',at=?,draft_digest=? WHERE mode=? AND post=? AND stage='ready' AND body=?",
+            (now, digest, *key, row["body"]),
         )
+        if claimed.rowcount != 1:
+            return
     try:
         response = submit_note(note, test_mode=mode == "test")
         note_id = str(response["data"]["id"])
@@ -2119,6 +2158,7 @@ def run(args):
         db = rsi.connect(args.db)
         initialize(db)
         save(db, "quota_driven_public", getattr(args, "public_quota_fill", False))
+        save(db, "public_review_publisher_hosts", getattr(args, "public_scope_publisher", ()) or ())
         save(db, "public_ready_vote_fit", args.public_type_fit[:2]
              if args.public_type_fit and getattr(args, "public_reader_priority", False) else None)
         if getattr(args, "public_near_zero_pilot", False) and args.publish_when_admitted and not args.public_corpus:

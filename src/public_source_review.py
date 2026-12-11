@@ -6,9 +6,11 @@ from hashlib import sha256
 from typing import NamedTuple
 from urllib.parse import urldefrag, urlsplit
 
+from cnapi.get_api_eligible_posts import get_original_for_review
 from draft import Draft
+from note_writer.cited_pdf import short_pdf_record
 from note_writer.reader_sources import status_id
-from note_writer.source_records import citation_links
+from note_writer.source_records import citation_links, pdf_urls
 from note_writer.write_note import (
     URL_PATTERN,
     _get_post_with_context_description_for_prompt,
@@ -143,7 +145,7 @@ def assign(db, model, parent, now, start):
         return arm
 
 
-def verify_positive(post, note, hosts, *, model=None, audit=None):
+def verify_positive(post, note, hosts, *, model=None, audit=None, final=False):
     links = set(citation_links(note.note_text))
     x_links = {url for url in links if status_id(url)}
     # Local network retrieval is restricted to official X lookups and operator-specified publisher hosts.
@@ -156,7 +158,12 @@ def verify_positive(post, note, hosts, *, model=None, audit=None):
         if not material:
             return None
         records, images = material
-    for url in sorted(local - x_links):
+    local_pdfs = set(pdf_urls(note.note_text)) & local if final else set()
+    for url in sorted(local_pdfs):
+        record = short_pdf_record(url, hosts)
+        if record:
+            records.append(record)
+    for url in sorted(local - x_links - local_pdfs):
         material = direct_sources(
             post.post.post_id, [url], URL_PATTERN.sub("", note.note_text), hosts
         )
@@ -176,6 +183,9 @@ def verify_positive(post, note, hosts, *, model=None, audit=None):
     direct = {r["url"] for r in records}
     checked = {urldefrag(u).url for u in opened}
     all_checked = bool(links) and all(urldefrag(u).url in checked for u in links - direct)
+    if final and audit is not None:
+        audit.update(citations=sorted(links), direct_records=sorted(direct),
+                     opened_citations=sorted(url for url in links if urldefrag(url).url in checked))
     if audit is not None:
         audit.update(supported=supported, all_citations_checked=all_checked)
     if not supported or not all_checked:
@@ -183,6 +193,33 @@ def verify_positive(post, note, hosts, *, model=None, audit=None):
     return (
         "direct_records" if links <= direct else "mixed" if direct else "gateway_pages"
     )
+
+
+def review_for_public_send(note, hosts, audit, *, expected_post=None):
+    """Review the exact, already queued text without executing a write or using its precheck score."""
+    if expected_post is not None and expected_post != note.post_id:
+        audit["reason"] = "queued_identity_mismatch"
+        return "withhold"
+    prose = URL_PATTERN.sub("", note.note_text).strip()
+    if not (note.trustworthy_sources and note.misleading_tags and citation_links(note.note_text)
+            and 0 < len(prose) <= 280):
+        audit["reason"] = "invalid_note"
+        return "withhold"
+    post = get_original_for_review(note.post_id)
+    if not post or post.post.post_id != note.post_id or post.unavailable_references or any(
+        item and len(item.media) < (item.attachment_count or 0)
+        for item in (post.post, post.quoted_post, post.in_reply_to_post)
+    ):
+        audit["reason"] = "original_context_unavailable"
+        return "retry"
+    route = verify_positive(post, note, hosts, audit=audit, final=True)
+    if route:
+        audit["evidence"] = route
+        return "approved"
+    if audit.get("all_citations_checked") is not True:
+        audit["reason"] = "incomplete_citation_check"
+        return "retry"
+    return "withhold"
 
 
 def gate(post, parent, arm, draft, hosts, precheck):

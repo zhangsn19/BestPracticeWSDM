@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import compete
 import evidence_retry
@@ -57,6 +57,7 @@ class CompetitionTests(TestCase):
 
     @patch("compete.submit_note", return_value={"data": {"id": "12345"}})
     @patch("compete.assess")
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_public_revision_rechecks_only_free_visible_young_posts_once(
         self, assess, submit
     ):
@@ -812,6 +813,7 @@ class CompetitionTests(TestCase):
     @patch("compete.get_public_page")
     @patch("compete.assess")
     @patch("compete.submit_note", return_value={"data": {"id": "12345"}})
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_admission_automatically_publishes_before_scoring_and_survives_restart(
         self, submit, assess, public, test_page, notes
     ):
@@ -1028,6 +1030,7 @@ class CompetitionTests(TestCase):
     @patch("compete.get_public_page")
     @patch("compete.assess")
     @patch("compete.submit_note")
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_public_shadow_restarts_qualification_trial_and_can_publish_immediately(
         self, submit, assess, feed, notes
     ):

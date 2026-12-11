@@ -5,11 +5,13 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from typing import List
 
+import dotenv
+
+import public_source_review
 from cnapi.get_api_eligible_posts import get_posts_eligible_for_notes
 from cnapi.submit_note import submit_note
 from cnapi.xurl_util import check_xurl_ready
-from data_models import NoteResult, Post, PostWithContext
-import dotenv
+from data_models import NoteResult, PostWithContext
 from note_writer.llm_util import model_api_key
 from note_writer.write_note import research_post_and_write_note
 
@@ -55,6 +57,20 @@ def _worker(
         log_strings.append(
             f"\n*MISLEADING TAGS:*\n  {[tag.value for tag in note_result.note.misleading_tags]}\n"
         )
+
+    if note_result.note is not None and not dry_run and not test_mode:
+        audit = {}
+        try:
+            verdict = public_source_review.review_for_public_send(
+                note_result.note, (), audit, expected_post=post_with_context.post.post_id
+            )
+        except Exception as exc:  # noqa: BLE001 -- any review failure must withhold this draft
+            verdict = "retry"
+            audit["error"] = type(exc).__name__
+        if verdict != "approved":
+            log_strings.append(f"\nPublic review: {verdict} ({audit.get('reason') or audit.get('error') or audit.get('relation')})\n")
+            print("".join(log_strings))
+            return
 
     if note_result.note is not None and not dry_run:
         try:

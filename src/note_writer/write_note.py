@@ -416,7 +416,15 @@ def _verify_note(post_description: str, draft: str, images=(), page_actions=None
             "silence_only even if each sentence is literally true. Use unresolved for an inaccessible source "
             "or an unclear claim. Directly retrieved cited records supplied here can verify their visible "
             "entries even if web search cannot render the page. Check their scope. Assess necessity and "
-            "neutrality independently in supported."
+            "neutrality independently in supported. Read genuine questions in full. When the author already "
+            "acknowledges uncertainty, or two claims use different definitions, require a cited fact that "
+            "actually resolves a material premise. Sharing a related attribute does not establish every defining feature "
+            "of the category in dispute. For claims about what a recording shows, inspect the relevant frame or use "
+            "a cited transcript, caption or description that explicitly establishes the detail. Opening "
+            "a page that hosts a recording only establishes the contents that could actually be inspected. "
+            "Identify the passage, named record, table entry or frame that supports the correction in cited_finding. "
+            "A PDF text extraction can establish prose visible in that text. When a chart, image or table layout "
+            "is necessary, confirm it on the original page or mark the finding unresolved."
         )
     result = get_grok_search_json_response(prompt, schema, images=images, page_actions=page_actions,
                                           **({"model_override": model} if model else {}))
@@ -425,6 +433,9 @@ def _verify_note(post_description: str, draft: str, images=(), page_actions=None
         if relation not in MATERIAL_SCHEMA["properties"]["relation"]["enum"]:
             raise ValueError("Missing or invalid evidence relation")
         material_review["relation"] = relation
+        for key in ("target_claim", "cited_finding"):
+            if isinstance(result.get(key), str):
+                material_review[key] = result[key][:1200]
         if relation not in MATERIAL_RELATIONS or not all(
             isinstance(result.get(key), str) and result[key].strip() for key in ("target_claim", "cited_finding")
         ):

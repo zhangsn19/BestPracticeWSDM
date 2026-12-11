@@ -108,6 +108,8 @@ def qualification_status(log):
 
 
 def publish_when_admitted(log, posts_limit, submitted):
+    from public_source_review import review_for_public_send
+
     try:
         posts = get_posts_eligible_for_notes(posts_limit, test_mode=False)
     except Exception as exc:
@@ -123,6 +125,15 @@ def publish_when_admitted(log, posts_limit, submitted):
             continue
         score = evaluate(log, result.note)
         if score is None or score <= 0:
+            continue
+        audit = {}
+        try:
+            verdict = review_for_public_send(result.note, (), audit, expected_post=post.post.post_id)
+        except Exception as exc:  # noqa: BLE001 -- any review failure must withhold this draft
+            verdict = "retry"
+            audit["error"] = type(exc).__name__
+        record(log, event="public_final_review", post_id=post.post.post_id, verdict=verdict, **audit)
+        if verdict != "approved":
             continue
         record(log, event="public_submit_attempt", post_id=result.note.post_id)
         try:

@@ -4,21 +4,20 @@ import argparse
 import base64
 import json
 import math
-import os
 import re
 import sqlite3
-import tempfile
 import unicodedata
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
-from urllib.parse import urldefrag, urlsplit
+from urllib.parse import urldefrag
 
 import requests
 
 from iterate import record
+from note_writer.cited_pdf import fetch_pdf
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.source_records import citation_links, pdf_urls
 from note_writer.write_note import URL_PATTERN, VERIFICATION_SCHEMA, verification_prompt
@@ -26,43 +25,6 @@ from quality import rating_label
 
 ARMS = ("links", "page_text", "page_image")
 CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff]+")
-MAX_BYTES = 32 * 1024 * 1024
-
-
-def fetch_pdf(url, hosts, directory):
-    parts = urlsplit(url)
-    if (
-        parts.scheme != "https"
-        or parts.netloc not in hosts
-        or parts.hostname != parts.netloc
-    ):
-        return "outside_hosts", None
-    path = directory / (sha256(url.encode()).hexdigest() + ".pdf")
-    if path.is_file():
-        return "available", path
-    try:
-        with requests.get(
-            url, stream=True, timeout=(6, 24), allow_redirects=False
-        ) as response:
-            if response.status_code != 200:
-                return f"http_{response.status_code}", None
-            with tempfile.NamedTemporaryFile(
-                dir=directory, delete_on_close=False
-            ) as tmp:
-                for chunk in response.iter_content(65536):
-                    if tmp.tell() + len(chunk) > MAX_BYTES:
-                        return "over_size_limit", None
-                    tmp.write(chunk)
-                tmp.seek(0)
-                if b"%PDF-" not in tmp.read(32):
-                    return "not_pdf", None
-                tmp.flush()
-                os.link(tmp.name, path)
-        return "available", path
-    except FileExistsError:
-        return "available", path
-    except requests.RequestException:
-        return "request_error", None
 
 
 def terms(text):

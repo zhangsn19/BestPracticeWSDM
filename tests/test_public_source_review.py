@@ -210,6 +210,69 @@ class SourceReviewTests(TestCase):
             self.assertIsNone(review.verify_positive(post, note, set()))
             second.assert_not_called()
 
+    def test_final_review_distinguishes_unavailable_sources_from_unsupported_text(self):
+        post = self.insert("11")
+        note = ProposedMisleadingNote(post_id="11", note_text="A claim. https://example.org/doc",
+                                      misleading_tags=["factual_error"])
+        with patch.object(review, "get_original_for_review", return_value=post):
+            def verify(*args, page_actions, material_review, **kwargs):
+                if opened:
+                    page_actions.append("https://example.org/doc")
+                material_review["relation"] = "direct_evidence" if supported else "background_only"
+                return supported
+            for opened, supported, expected in ((False, True, "retry"), (True, False, "withhold"),
+                                                (True, True, "approved")):
+                with patch.object(review, "_verify_note", side_effect=verify):
+                    audit = {}
+                    self.assertEqual(review.review_for_public_send(note, [], audit), expected)
+                    self.assertEqual(audit["all_citations_checked"], opened)
+        post.post.attachment_count = 1
+        with (patch.object(review, "get_original_for_review", return_value=post),
+              patch.object(review, "verify_positive") as verifier):
+            self.assertEqual(review.review_for_public_send(note, [], {}), "retry")
+            verifier.assert_not_called()
+
+    def test_manually_invoked_public_writers_also_withhold_unverified_text(self):
+        import iterate
+        import main
+
+        post = self.insert("11")
+        post.post.created_at = datetime.now(UTC)
+        note = ProposedMisleadingNote(post_id="11", note_text="Proposed. https://example.org",
+                                      misleading_tags=["factual_error"])
+        result = SimpleNamespace(note=note, context_description=None, error=None, refusal=None)
+        with (patch.object(review, "review_for_public_send", return_value="withhold") as gate,
+              patch.object(iterate, "get_posts_eligible_for_notes", return_value=[post]),
+              patch.object(iterate, "research_post_and_write_note", return_value=result),
+              patch.object(iterate, "evaluate", return_value=1),
+              patch.object(iterate, "submit_note") as first,
+              patch.object(main, "research_post_and_write_note", return_value=result),
+              patch.object(main, "submit_note") as second):
+            self.assertFalse(iterate.publish_when_admitted(self.args.log, 1, set()))
+            main._worker(post, test_mode=False)
+            first.assert_not_called()
+            second.assert_not_called()
+            main._worker(post, dry_run=True, test_mode=False)
+            self.assertEqual(gate.call_count, 2)
+
+    def test_final_reviewer_uses_only_readable_pdf_from_configured_domain(self):
+        post = self.insert("12")
+        url = "https://known.org/report.pdf"
+        note = ProposedMisleadingNote(post_id="12", note_text="The statement specifies recipients. " + url,
+                                      misleading_tags=["factual_error"])
+        record = {"url": url, "pages": [{"page": 2, "text": "Regional providers."}]}
+        with (patch.object(review, "get_original_for_review", return_value=post),
+              patch.object(review, "short_pdf_record", return_value=record) as read,
+              patch.object(review, "_verify_note", return_value=True) as verify):
+            self.assertEqual(review.review_for_public_send(note, set(), {}), "retry")
+            read.assert_not_called()
+            audit = {}
+            self.assertEqual(review.review_for_public_send(note, {"known.org"}, audit), "approved")
+            self.assertEqual(verify.call_args.kwargs["source_records"], [record])
+            self.assertEqual(audit["direct_records"], [url])
+            read.return_value = None
+            self.assertEqual(review.review_for_public_send(note, {"known.org"}, {}), "retry")
+
     def test_material_review_requires_evidence_addressing_the_same_claim(self):
         post = self.insert("10")
         url = "https://example.org/meeting"
@@ -234,8 +297,10 @@ class SourceReviewTests(TestCase):
                 with patch("note_writer.write_note.get_grok_search_json_response", side_effect=respond):
                     audit = {}
                     self.assertEqual(bool(review.verify_positive(post, note, set(), audit=audit)), expected)
-                    self.assertEqual(audit, dict(relation=relation, all_citations_checked=True, supported=expected))
+                    self.assertEqual(audit, dict(relation=relation, all_citations_checked=True, supported=expected,
+                                                 target_claim="Who attended the meeting", cited_finding=finding))
 
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_publish_once_then_attribute_landmarks_to_exact_identity(self):
         post = self.insert("10", seen=self.now - 10)
         nid = str((int(self.now * 1000) - 1288834974657) << 22)

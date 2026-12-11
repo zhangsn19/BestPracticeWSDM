@@ -16,6 +16,9 @@ from data_models import ProposedMisleadingNote
 
 class SubmissionBackoffTests(TestCase):
     def setUp(self):
+        self.review = self.enterContext(
+            patch("public_source_review.review_for_public_send", return_value="approved")
+        )
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         folder = Path(tmp.name)
@@ -24,6 +27,10 @@ class SubmissionBackoffTests(TestCase):
         compete.initialize(self.db)
         self.log = folder / "trace"
         self.now = compete.START - 86400
+
+    def events(self, name):
+        return [event for line in self.log.read_text().splitlines()
+                if (event := json.loads(line))["event"] == name]
 
     def ready(self, post, age, stage="ready"):
         note = ProposedMisleadingNote(
@@ -37,6 +44,73 @@ class SubmissionBackoffTests(TestCase):
                 (post, note.model_dump_json(), stage, self.now, self.now - age),
             )
         return note
+
+    def test_public_withhold_and_retry_leave_slot_for_approved_exact_text(self):
+        compete.save(self.db, "quota_driven_public", True)
+        for i in range(1, 5):
+            self.ready(str(i), i * 10)
+        self.review.side_effect = ["withhold", "retry", TimeoutError(), "approved"]
+        with (patch("compete.time.time", return_value=self.now),
+              patch("public_quota.quota", return_value={"can_write_notes": True, "remaining_quota": 1}),
+              patch("compete.submit_note", return_value={"data": {"id": "77"}}) as send):
+            compete.flush(self.db, self.log, "public")
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0].post_id, "4")
+        self.assertEqual(dict(self.db.execute("SELECT post,stage FROM submissions")),
+                         {"1": "rejected", "2": "ready", "3": "ready", "4": "confirmed"})
+        retries = self.db.execute("SELECT retry_at FROM submissions WHERE stage='ready'").fetchall()
+        self.assertTrue(all(row[0] == self.now + 300 for row in retries))
+        self.assertEqual([e["verdict"] for e in self.events("public_final_review")],
+                         ["withhold", "retry", "retry", "approved"])
+
+    def test_mismatched_saved_text_and_target_cannot_be_submitted(self):
+        self.ready("1", 10)
+        self.ready("2", 20)
+        self.db.execute("UPDATE submissions SET draft_digest='different' WHERE post='1'")
+        self.db.execute("UPDATE submissions SET body=json_set(body,'$.post_id','1') WHERE post='2'")
+        with patch("compete.time.time", return_value=self.now), patch("compete.submit_note") as send:
+            compete.flush(self.db, self.log, "public")
+            compete.flush(self.db, self.log, "public")
+        self.review.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual([e["reason"] for e in self.events("public_final_review")],
+                         ["queued_identity_mismatch", "queued_identity_mismatch"])
+
+    def test_changed_queued_text_must_receive_its_own_review(self):
+        self.ready("3", 10)
+        def replace(note, hosts, audit):
+            changed = note.model_copy(update={"note_text": "Different https://example.org"})
+            self.db.execute("UPDATE submissions SET body=? WHERE post='3'", (changed.model_dump_json(),))
+            return "approved"
+        self.review.side_effect = replace
+        with patch("compete.time.time", return_value=self.now), patch("compete.submit_note") as send:
+            compete.flush(self.db, self.log, "public")
+        send.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT stage FROM submissions WHERE post='3'").fetchone()[0], "ready")
+
+    def test_quota_or_deadline_can_change_during_review_and_quota_refresh(self):
+        for expires in (False, True):
+            pid = str(70 + int(expires))
+            self.ready(pid, 8 * 3600 - 210)
+            compete.save(self.db, "quota_driven_public", True)
+            with patch("compete.time.time", return_value=self.now) as clock:
+                def review(*_):
+                    clock.return_value = self.now + 181
+                    return "approved"
+                def quota():
+                    if clock.return_value > self.now:
+                        clock.return_value = self.now + (220 if expires else 190)
+                        return {"can_write_notes": expires, "remaining_quota": int(expires)}
+                    return {"can_write_notes": True, "remaining_quota": 1}
+                self.review.side_effect = review
+                with patch("public_quota.quota", side_effect=quota) as read, patch("compete.submit_note") as send:
+                    compete.flush(self.db, self.log, "public")
+            self.assertEqual(read.call_count, 2)
+            send.assert_not_called()
+            self.assertEqual(self.db.execute("SELECT stage FROM submissions WHERE post=?", (pid,)).fetchone()[0],
+                             "expired" if expires else "ready")
+            self.db.execute("DELETE FROM submissions WHERE post=?", (pid,))
+            self.db.execute("DELETE FROM state WHERE key='public_quota_snapshot'")
 
     def test_checked_writing_quota_preserves_ready_drafts_and_rolling_deadlines(self):
         from public_quota import ARM
@@ -138,7 +212,7 @@ class SubmissionBackoffTests(TestCase):
             ],
             "confirmed",
         )
-        event = json.loads(self.log.read_text().splitlines()[0])
+        event, = self.events("submission_error")
         self.assertEqual(event["retry_scope"], "post")
         self.assertEqual(compete.setting(self.db, "submit_after_public", 0), 0)
 
@@ -184,7 +258,7 @@ class SubmissionBackoffTests(TestCase):
                 "4": ("expired", False),
             },
         )
-        event = json.loads(self.log.read_text())
+        event, = self.events("submission_error")
         self.assertEqual(
             (event["server_wait"], event["problem_type"], event["retry_scope"]),
             (True, "rate-limit-exceeded", "account"),

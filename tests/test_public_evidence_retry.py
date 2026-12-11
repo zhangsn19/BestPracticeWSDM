@@ -170,6 +170,7 @@ class PublicEvidenceRetryTests(TestCase):
     @patch("compete.get_public_page")
     @patch("compete.submit_note")
     @patch("compete.assess")
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_public_batch_uses_remaining_slot_and_joins_exact_mature_receipt(
         self, assess, send, feed, notes
     ):
@@ -336,6 +337,7 @@ class PublicEvidenceRetryTests(TestCase):
     @patch("compete.get_public_page")
     @patch("compete.submit_note")
     @patch("compete.assess")
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_unpaired_gap_can_be_recovered_off_head_and_published_once(
         self, assess, send, feed, notes
     ):
@@ -456,6 +458,7 @@ class PublicEvidenceRetryTests(TestCase):
     @patch("compete.get_public_page")
     @patch("compete.submit_note")
     @patch("compete.assess")
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_reproduce_positive_shadow_after_gap_retry_without_using_shadow_text(
         self, assess, send, feed, notes
     ):

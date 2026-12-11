@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import compete
 import public_precheck_pilot as pilot
@@ -159,13 +159,14 @@ class PublicPrecheckPilotTests(TestCase):
         self.assertEqual(self.update([late], "mixed"), 0)
         self.assertFalse(list(pilot.pending(self.db, "model", self.now, compete.START)))
 
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_dispatch_priority_expiry_and_stop(self):
         posts = [self.add(41), self.add(42), self.add(43), self.add(44)]
         for _ in posts:
             self.update(posts, "gateway_pages")
         with self.db:
             self.db.execute("""INSERT INTO submissions(mode,post,arm,stage,at,created,body) SELECT
-                mode,'99','incumbent','ready',at,created-30,body FROM submissions LIMIT 1""")
+                mode,'99','incumbent','ready',at,created-30,json_set(body,'$.post_id','99') FROM submissions LIMIT 1""")
         # Observe which row the ordinary queue selects, without publishing.
         with (
             patch.object(compete.time, "time", return_value=self.now),

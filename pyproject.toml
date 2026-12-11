@@ -9,6 +9,7 @@ dependencies = [
     "dotenv>=0.9.9",
     "pre-commit>=4.2.0",
     "pydantic>=2.11.7",
+    "pypdf>=6.1",
     "requests>=2.32.3",
     "ruff>=0.12.0",
 ]

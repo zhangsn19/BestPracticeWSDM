@@ -288,6 +288,7 @@ class ImageQueryTests(TestCase):
         self.assertEqual(groups["under_eight_hours"][0].post.post_id, "123")
 
     @patch("compete.submit_note", return_value={"data": {"id": "999"}})
+    @patch("public_source_review.review_for_public_send", new=Mock(return_value="approved"))
     def test_recheck_requires_two_verified_prechecks_and_keeps_assignment_attribution(
         self, submit
     ):

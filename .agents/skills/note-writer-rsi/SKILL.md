@@ -197,6 +197,8 @@ To measure the return on trying another version, run `src/retry_yield.py --cutof
 
 ### Operate through qualification and scoring
 
+For a public draft, match its exact text digest and original post ID to the final review and then to the X submission receipt. The running competition writer logs the actual target claim, the finding in the cited passage, the citation URLs it inspected and the verdict as `public_final_review`. A genuine question needs a documented answer to its material factual premise. A recording needs the relevant frame or an explicit caption for a visual claim. Retry when the original context or source is unavailable. Treat replay verdicts as verification evidence and measure reader outcomes separately at equal follow-up ages.
+
 The learning writer can test that retry hypothesis with `--test-score-retry .run/second-draft-yield.json`. It freezes the audit timestamp and first-score cutoff for the model on first use. On idle test pages it reserves up to 12 previously completed, unsubmitted posts per stratum and runs identical fresh research. Check `score_stratified_research` for attempts, duplicate drafts, positives and official grades. Both strata still use the same evidence check and positive X precheck. These selected posts can already have several historical versions.
 
 To test retrieval from earlier cases, run `src/replay_related_sources.py --model MODEL --log .run/replays/RUN.jsonl`. Both arms research the same post. The challenger receives only a related earlier receipt’s URLs. Read verified drafts that actually cite those URLs alongside paired X outcomes.
