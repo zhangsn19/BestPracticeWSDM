@@ -99,11 +99,12 @@ def latest_trial(db, model, mode="test"):
 def tally(rows):
     unobserved = sum(b == "shadow_pending" for _, b in rows)
     valid = [
-        (a == "positive", b == "positive")
-        for a, b in rows if b != "shadow_pending" and "error" not in (a, b)
+        (a, b) for a, b in rows if b != "shadow_pending" and "error" not in (a, b)
     ]
-    wins = sum(b and not a for a, b in valid)
-    losses = sum(a and not b for a, b in valid)
+    recovered = Counter(a for a, b in valid if a != "positive" and b == "positive")
+    regressed = Counter(b for a, b in valid if a == "positive" and b != "positive")
+    wins = recovered.total()
+    losses = regressed.total()
     discordant = wins + losses
     probability = (
         sum(comb(discordant, k) for k in range(wins, discordant + 1)) / 2**discordant
@@ -114,8 +115,10 @@ def tally(rows):
         "unobserved_shadows": unobserved,
         "wins": wins,
         "losses": losses,
-        "incumbent_positive": sum(a for a, _ in valid),
-        "challenger_positive": sum(b for _, b in valid),
+        "recovered_from": dict(recovered),
+        "regressed_to": dict(regressed),
+        "incumbent_positive": sum(a == "positive" for a, _ in valid),
+        "challenger_positive": sum(b == "positive" for _, b in valid),
         "one_sided_sign_p": round(probability, 6),
     }
 
@@ -208,7 +211,9 @@ def reflect(parent, history, feedback):
         "setting alone, or keep it and change the instruction. Change one factor at a time. "
         "Optimize the probability that each submitted note gets all three High grades in test mode "
         "or CRH when public, alongside total helpful coverage. Use resolved outcomes and their "
-        "denominators. Favor genuinely necessary context with direct citations and neutral phrasing. "
+        "denominators. "
+        + rsi_feedback.PAIRED_GUIDANCE
+        + "Favor genuinely necessary context with direct citations and neutral phrasing. "
         "Keep abstention, independent source verification and all scoring gates intact. "
         "Do not name particular posts, accounts, URLs or individuals. "
         + json.dumps(
@@ -261,6 +266,7 @@ def experiment_history(db, model, mode="test"):
         }
         history.append(
             {
+                "incumbent": row["incumbent"],
                 "challenger": row["challenger"],
                 "decision": row["phase"],
                 "screen": tally(observations(db, row["generation"], "screen")),

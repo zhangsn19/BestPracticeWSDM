@@ -221,7 +221,7 @@ def assess_pending(db, model, now, log, *, wanted=None):
         )
 
 
-def batch_order(db, candidates, budget, workers, model, now, log, *, fresh_reach=False):
+def batch_order(db, candidates, budget, workers, model, now, log, *, fresh_reach=False, pace=None):
     marks = ",".join("?" for _ in candidates)
     seen = dict(
         db.execute(
@@ -264,6 +264,8 @@ def batch_order(db, candidates, budget, workers, model, now, log, *, fresh_reach
         reach_changed_wave = by_reach[:workers] != order[:workers]
         reach_changed_set = set(by_reach[:budget]) != set(order[:budget])
         order = by_reach
+    if pace and arm == "ranked" and complete:
+        order.sort(key=lambda pid: (levels[pid], pace[pid].key), reverse=True)
     record(
         log,
         event="post_priority_queue",

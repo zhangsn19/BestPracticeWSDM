@@ -898,14 +898,32 @@ DIMENSIONS = (
 )
 
 
+PAIRED_GUIDANCE = (
+    "For matched posts, recovered_from counts incumbent outcomes that became positive; "
+    "regressed_to counts challenger outcomes that replaced a positive. These are prechecks, "
+    "not reader ratings. Compare both directions against comparable counts in screen and "
+    "confirmation separately. Target recurring regressions while preserving replicated gains. "
+)
+
+
 def design(
     base, tried, history, feedback, groups, previous_designs, *, compare_media=False
 ):
-    dimensions = (*DIMENSIONS, "use_attached_media", "image_query") if compare_media else DIMENSIONS
+    options = (*DIMENSIONS, "use_attached_media", "image_query") if compare_media else DIMENSIONS
+    # A switch has just one possible change relative to this incumbent.
+    dimensions = []
+    switch_changes = {}
+    for name in options:
+        if name not in ("instruction", "search_recipe"):
+            enabled = not getattr(base, name)
+            if replace(base, **{name: enabled}) in tried:
+                continue
+            switch_changes[name] = "on" if enabled else "off"
+        dimensions.append(name)
     schema = {
         "type": "object",
         "properties": {
-            "dimension": {"type": "string", "enum": list(dimensions)},
+            "dimension": {"type": "string", "enum": dimensions},
             "hypothesis": {"type": "string"},
             "change": {"type": "string"},
         },
@@ -914,6 +932,7 @@ def design(
     }
     brief = {
         "incumbent": base.encode(),
+        "available_switch_changes": switch_changes,
         "recent_experiments": history,
         "official_receipts": feedback,
         "prior_designs": previous_designs,
@@ -931,7 +950,8 @@ def design(
         "an explicit reusable method to construct 1-2 queries for an evidence-finding pass run "
         "before normal writing and independent verification. The quota search is observational. Compare its rank groups "
         "using equal follow-up and report missing ratings when interpreting CRH yield. For instruction, give one reusable "
-        "writing or research instruction. For boolean dimensions, use change 'on' or 'off'. "
+        "writing or research instruction. For a switch, choose only a key from available_switch_changes "
+        "and copy its exact value as change. If empty, choose instruction or search_recipe. "
         "reader_query adds untrusted reader clues to preliminary query planning on posts with suggestions. "
         "Use this option to test retrieval of primary records. Only the retrieved leads go to the writer "
         "unless the separate use_request_suggestions option is already enabled. "
@@ -944,7 +964,8 @@ def design(
         "the identical standard verifier changed its own verdict in the repeated control. "
         "open_citations explicitly asks verification to inspect each cited URL. Tool actions and "
         "re-review decisions describe verification behavior; evaluate its helpful yield in fresh trials. "
-        "Avoid rewording a previously unsuccessful idea. Prefer an untested mechanism when prior "
+        + PAIRED_GUIDANCE
+        + "Avoid rewording a previously unsuccessful idea. Prefer an untested mechanism when prior "
         "experiments repeatedly produced no gain. Describe the mechanism and predicted direction in "
         "the hypothesis. Numerical results are reported directly from the database. Each string "
         "must fit 500 characters.\n"

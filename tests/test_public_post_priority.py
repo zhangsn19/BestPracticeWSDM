@@ -13,10 +13,33 @@ import public_quota
 import public_type_shadow as type_shadow
 import quality
 import rsi
+import rising_posts
 from data_models import Post, PostWithContext, ProposedMisleadingNote
 
 
 class PriorityTests(TestCase):
+    def test_recent_growth_ranks_within_evidence_level_and_expired_queue_is_skipped(self):
+        posts = [self.arrive(pid) for pid in ("flat", "growing", "weaker")]
+        for item, count in zip(posts, [1000000, 5000, 2000]):
+            item.post.created_at = datetime.fromtimestamp(self.now - 1800, UTC)
+            item.post.impression_count = count
+        rising_posts.observe(self.db, posts, self.now - 300)
+        posts[1].post.impression_count += 3000
+        posts[2].post.impression_count += 50000
+        rising_posts.observe(self.db, posts, self.now)
+        pace = rising_posts.measure(self.db, posts, self.now, 14400)
+        with patch("public_quota.classify", return_value=[3, 3, 2]):
+            ranked = public_quota.candidates(self.db, posts, "test", self.now, self.args.log, pace=pace)
+        self.assertEqual([p.post.post_id for p in ranked], ["growing", "flat", "weaker"])
+        compete.save(self.db, "public_max_post_age_hours", 4)
+        self.db.execute("""INSERT INTO submissions(mode,post,stage,created,arm,at)
+                           VALUES('public','old','ready',?,?,?)""",
+                        (self.now - 14400, public_quota.ARM, self.now))
+        with patch("compete.time.time", return_value=self.now), patch("compete.submit_note") as send:
+            compete.flush(self.db, self.args.log, "public")
+            send.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT stage FROM submissions WHERE post='old'").fetchone()[0], "expired")
+
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)

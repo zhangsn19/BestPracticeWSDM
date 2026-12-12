@@ -36,6 +36,7 @@ import public_priority_ties
 import public_quota
 import public_reach_monitor
 import public_reach_pace
+import rising_posts
 import public_record_shadow
 import public_revision_trial
 import public_scope_revision
@@ -1755,9 +1756,13 @@ def batch(db, args):
     assess_draft = partial(assess, **options) if options else assess
     feed_at = time.time()
     returned = len(posts)
+    track_growth = False
     if mode == "public" and setting(db, "public_max_post_age_hours"):
         horizon = public_quota.post_age_limit(db)
         posts = [p for p in posts if 0 <= feed_at - p.post.created_at.timestamp() < horizon]
+        track_growth = horizon <= 4 * 3600
+        if track_growth:
+            rising_posts.observe(db, posts, feed_at)
     if mode == "test" and (pilot := getattr(args, "revision_pilot", None)):
         revision_pilot.freeze_inputs(db, pilot, args.model)
     if time.time() >= setting(db, "sync_after_" + mode, 0):
@@ -1886,7 +1891,8 @@ def batch(db, args):
     if post_priority and available > min(args.posts, args.workers):
         candidates = public_post_priority.batch_order(
             db, candidates, args.posts, min(args.posts, args.workers), args.model, time.time(), args.log,
-            fresh_reach=getattr(args, "public_fresh_reach", False))
+            fresh_reach=getattr(args, "public_fresh_reach", False),
+            pace=rising_posts.measure(db, candidates.values(), time.time(), horizon) if track_growth else None)
     elif mode == "public" and available > args.posts:
         # Serve older observations first while they remain in the contest feed and under eight hours.
         # Feed order breaks ties among posts first observed in the same poll.
@@ -2428,7 +2434,7 @@ if __name__ == "__main__":
         metavar="1..100",
         help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
-    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 25), metavar="1..24",
+    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 25), default=4, metavar="1..24",
                         help="Shorten the public research and submission window from original post creation.")
     parser.add_argument("--public-quota-model",
                         help="Model for quota candidate ranking, source research and both evidence checks.")
