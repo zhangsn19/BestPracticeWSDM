@@ -1762,7 +1762,7 @@ def batch(db, args):
     if mode == "public" and setting(db, "public_max_post_age_hours"):
         horizon = public_quota.post_age_limit(db)
         posts = [p for p in posts if 0 <= feed_at - p.post.created_at.timestamp() < horizon]
-        track_growth = horizon <= 12 * 3600
+        track_growth = horizon <= 24 * 3600
         if track_growth:
             rising_posts.observe(db, posts, feed_at)
     if mode == "test" and (pilot := getattr(args, "revision_pilot", None)):
@@ -2436,8 +2436,8 @@ if __name__ == "__main__":
         metavar="1..100",
         help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
-    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 25), default=12, metavar="1..24",
-                        help="Maximum post age in hours for public quota research and submission (default 12).")
+    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 25), default=24, metavar="1..24",
+                        help="Maximum post age in hours for public quota research and submission (default 24).")
     parser.add_argument("--public-quota-model",
                         help="Model for quota candidate ranking, source research and both evidence checks.")
     parser.add_argument("--public-research-on-quota", action="store_true",

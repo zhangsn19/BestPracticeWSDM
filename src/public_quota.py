@@ -13,6 +13,7 @@ from pathlib import Path
 import rsi
 import rising_posts
 import post_cohorts
+import quota_rank
 from cnapi.get_api_eligible_posts import get_public_page
 from cnapi.xurl_util import run_xurl
 from data_models import ProposedMisleadingNote
@@ -500,7 +501,7 @@ def next_page_candidates(db, args, cursor, now):
     return posts
 
 
-def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallback=False, pace=None):
+def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallback=False, pace=None, wide=False):
     horizon = post_age_limit(db)
     visible = {
         p.post.post_id: p
@@ -542,6 +543,8 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
                     "INSERT OR IGNORE INTO public_quota_candidates(post,level) VALUES(?,?)",
                     (c.post.post_id, level),
                 )
+    if wide and pace:
+        return quota_rank.shortlist(db, visible, rows, pace, now, horizon, model, log)
     impression_rates = {}
     if open_quota_fallback:
         impression_rates = measured_impression_rates(
@@ -746,19 +749,22 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     head_ids = {p.post.post_id for p in posts}
     listed = [*posts, *(p for p in extra_posts if p.post.post_id not in head_ids)]
     pace = None
-    if horizon <= 12 * 3600:
+    wide = bool(getattr(args, "public_research_on_quota", False) and remaining > 0)
+    if horizon <= 24 * 3600:
         now = time.time()
         rising_posts.observe(db, extra_posts, now)
         pace = rising_posts.measure(db, listed, now, horizon)
     pool = candidates(
         db, listed, research_model or args.model, now, args.log,
-        prepare_for=prepare_for, pace=pace,
+        prepare_for=prepare_for, pace=pace, wide=wide,
         open_quota_fallback=remaining > 0 and getattr(args, "public_research_on_quota", False),
     )
     fit = getattr(args, "public_type_fit", None) if getattr(args, "public_reader_priority", False) else None
     research_at = time.time()
     pool = [p for p in pool if research_at < p.post.created_at.timestamp() + horizon]
     selected = pool[:1] if prepare_for else reserve_vote_slot(db, pool, budget, fit, now, pace=pace)
+    if wide:
+        selected = pool[:10]
     if pace and selected:
         record(args.log, event="public_rising_selection", selected=[
             dict(post=p.post.post_id, age_minutes=round((research_at-p.post.created_at.timestamp())/60, 1),
@@ -794,7 +800,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
         remaining=remaining,
         prepare_for=prepare_for,
     )
-    with ThreadPoolExecutor(max_workers=len(selected)) as workers:
+    with ThreadPoolExecutor(max_workers=min(4, len(selected)) if wide else len(selected)) as workers:
         jobs = {
             workers.submit(
                 study,
@@ -807,7 +813,17 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
             ): p
             for p in selected
         }
-        for job in as_completed(jobs):
+        def preference(job):
+            if job.exception():
+                return (False, float("-inf"))
+            candidate, verified = job.result()
+            return (bool(verified and candidate.outcome == "positive"),
+                    candidate.score if candidate.score is not None else float("-inf"))
+
+        # Stable ties preserve the historical ranking. Only one verified draft at a time
+        # reaches the final gate, even if many completed while quota remained available.
+        completed = sorted(jobs, key=preference, reverse=True) if wide else as_completed(jobs)
+        for job in completed:
             p = jobs[job]
             try:
                 draft, route = job.result()
@@ -820,6 +836,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 draft, route = Draft("error"), None
             if draft.outcome == "research_in_progress":
                 continue
+            if wide and draft.outcome != "positive":
+                route = None
             done = time.time()
             if done >= min(end, p.post.created_at.timestamp() + post_age_limit(db)):
                 route = None
@@ -879,6 +897,10 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                     flush(db, args.log, "public", selected_post=p.post.post_id)
                     if draft.note:
                         repair_withheld(db, args, p, draft.note, policy, assess, flush, end, research_model)
+                    state = db.execute("SELECT stage,send_attempted FROM submissions WHERE mode='public' AND post=?",
+                                       (p.post.post_id,)).fetchone()
+                    if state and (state[1] or state[0] != "rejected"):
+                        break
                 else:
                     flush(db, args.log, "public")
     return len(selected)
