@@ -38,3 +38,21 @@ class QuotaPostAgeTests(TestCase):
         self.assertEqual([p.post.post_id for p in selected], ["growing", "flat"])
         compete.save(db, "public_max_post_age_hours", 0)
         self.assertEqual(public_quota.post_age_limit(db), public_quota.HORIZON)
+
+    def test_twelve_hour_window_prefers_younger_bands_at_equal_level(self):
+        from rising_posts import Pace
+        now = 1700000000
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        compete.save(db, "public_max_post_age_hours", 12)
+        posts = [PostWithContext(post=Post(
+            post_id=str(age), author_id="a", text="example", media=[],
+            created_at=datetime.fromtimestamp(now - age, UTC), impression_count=age,
+        )) for age in (43200, 28800, 14400, 14399)]
+        pace = {p.post.post_id: Pace("rising", i, i) for i, p in enumerate(reversed(posts))}
+        with patch.object(public_quota, "classify", return_value=[2] * 3):
+            selected = public_quota.candidates(
+                db, posts, "model", now, Path("unused"), pace=pace, open_quota_fallback=True,
+            )
+        self.assertEqual([p.post.post_id for p in selected], ["14399", "14400", "28800"])

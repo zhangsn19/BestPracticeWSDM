@@ -126,7 +126,8 @@ def reserve_vote_slot(db, pool, budget, fit, now, *, pace=None):
         return selected
 
     def tie_key(post, values):
-        return (values[0], now - post.post.created_at.timestamp() < 8 * 3600,
+        return (values[0], bool(pace) and now - post.post.created_at.timestamp() < 4 * 3600,
+                now - post.post.created_at.timestamp() < 8 * 3600,
                 bool(post.suggested_source_links_with_counts))
 
     alternatives = [post for post in eligible[1:] if (v := features.get(post.post.post_id))
@@ -603,7 +604,7 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
         ordered = proposed if fit["active"] else baseline
     if pace:
         # Stable sort preserves source and cohort order for equally fast candidates.
-        ordered.sort(key=lambda row: (row[:3], pace[row[-1]].key), reverse=True)
+        ordered.sort(key=lambda row: (row[0], now - row[-2] < 4 * 3600, row[1:3], pace[row[-1]].key), reverse=True)
     return [visible[item[-1]] for item in ordered]
 
 
@@ -691,7 +692,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     head_ids = {p.post.post_id for p in posts}
     listed = [*posts, *(p for p in extra_posts if p.post.post_id not in head_ids)]
     pace = None
-    if horizon <= 4 * 3600:
+    if horizon <= 12 * 3600:
         now = time.time()
         rising_posts.observe(db, extra_posts, now)
         pace = rising_posts.measure(db, listed, now, horizon)
