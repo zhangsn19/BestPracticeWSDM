@@ -149,6 +149,20 @@ class PriorityTests(TestCase):
         full = mature["full_followup_by_rank"][0]
         self.assertEqual((full["researched_posts"], full["no_confirmed_note"], full["CRH"]), (2, 1, 1))
 
+        # A different account-level receipt on the same original never published this draft.
+        self.db.execute("UPDATE submissions SET receipt_digest='different' WHERE post=?", (original,))
+        self.db.execute(
+            """INSERT INTO public_quota_vote_trials(
+                   assigned_at,fit,arm,baseline,challenger,chosen,baseline_crh,baseline_activity,
+                   challenger_crh,challenger_activity) VALUES(?,'fit','baseline',?,?,?,0,0,0,0)""",
+            (start, original, other, original),
+        )
+        mismatched = snapshot(220)
+        self.assertEqual(mismatched["by_original_period_and_rank"][0]["confirmed_notes"], 0)
+        self.assertEqual(mismatched["submitted_by_precheck"], [])
+        self.assertEqual(mismatched["submitted_by_writing_policy"], [])
+        self.assertEqual(mismatched["vote_priority_trials"][0]["confirmed_notes"], 0)
+
     def test_research_replaces_only_eligible_expired_drafts_after_fresh_verification(self):
         born = self.now - 9 * 3600
         first = (int(born * 1000) - 1288834974657) << 22

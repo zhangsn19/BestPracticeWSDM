@@ -224,6 +224,7 @@ def vote_trial_feedback(db, start, end, now, first_day_raters):
                                 early.rating,early.observed_age,s.draft_digest,s.receipt_digest
         FROM public_quota_vote_trials v JOIN public_quota_candidates q ON q.post=v.chosen
         LEFT JOIN submissions s ON s.post=v.chosen AND s.mode='public' AND s.arm=? AND s.stage='confirmed'
+          AND (s.draft_digest IS NULL OR s.receipt_digest IS NULL OR s.receipt_digest=s.draft_digest)
         LEFT JOIN public_rating_receipts early ON early.post=s.post AND early.note_id=s.note_id
           AND early.digest=s.draft_digest AND early.age_hours=72""", (ARM,))
     groups = defaultdict(Counter)
@@ -339,6 +340,7 @@ def feedback(db, start, end, now, *, first_day_raters=None):
                   s.policy_id,s.receipt_digest=s.draft_digest
            FROM public_quota_candidates q
            LEFT JOIN submissions s ON s.mode='public' AND s.post=q.post AND s.arm=? AND s.stage='confirmed'
+               AND (s.draft_digest IS NULL OR s.receipt_digest IS NULL OR s.receipt_digest=s.draft_digest)
            LEFT JOIN public_rating_receipts early ON early.post=q.post AND early.note_id=s.note_id
                AND early.digest=s.draft_digest AND early.age_hours=72
            LEFT JOIN public_rating_receipts late ON late.post=q.post AND late.note_id=s.note_id
