@@ -125,7 +125,8 @@ def initialize(db):
     """)
     existing = {row[1] for row in db.execute("PRAGMA table_info(submissions)")}
     with db:
-        for column in ("policy_id", "draft_digest", "receipt_digest", "screened_digest", "review_retry_digest", "withheld_digest"):
+        for column in ("policy_id", "draft_digest", "receipt_digest", "screened_digest", "review_retry_digest",
+                       "withheld_digest", "withheld_reason", "rewrite_parent"):
             if column not in existing:
                 db.execute(f"ALTER TABLE submissions ADD COLUMN {column} TEXT")
         if "review_retry_count" not in existing:
@@ -1057,8 +1058,9 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
                 else:
                     stage = "expired" if now >= deadline else "rejected"
                     withheld_digest = digest if stage == "rejected" and audit.get("reason") != "queued_identity_mismatch" else None
-                    db.execute("UPDATE submissions SET stage=?,body=NULL,withheld_digest=? " + same_draft,
-                               (stage, withheld_digest, *key, row["body"]))
+                    db.execute("UPDATE submissions SET stage=?,body=NULL,withheld_digest=?,withheld_reason=? " + same_draft,
+                               (stage, withheld_digest, audit.get("reason") if verdict == "withhold" else None,
+                                *key, row["body"]))
             return remaining if quota_driven else None
         if screening:
             with db:

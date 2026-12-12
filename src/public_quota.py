@@ -664,6 +664,60 @@ def _study_claimed(post, log, policy, assess, hosts, model):
     return draft, route
 
 
+REPAIR_GUIDE = {
+    "excerpt_mismatch": "The excerpt could not be found. Verify the exact wording in the cited passage.",
+    "source_or_location_mismatch": "The source or passage could not be located. Find a directly accessible primary source.",
+}
+
+
+def repair_withheld(db, args, post, parent, policy, assess, flush, end, model):
+    """One fresh study after a citation failure. Never retry a POST."""
+    pid = post.post.post_id
+    digest = sha256(parent.note_text.encode()).hexdigest()
+    guard = """WHERE mode='public' AND post=? AND arm=? AND stage='rejected'
+               AND send_attempted=0 AND note_id IS NULL AND receipt_digest IS NULL
+               AND draft_digest=? AND withheld_digest=?"""
+    key = (pid, ARM, digest, digest)
+    row = db.execute("SELECT withheld_reason FROM submissions " + guard, key).fetchone()
+    if not row or row[0] not in REPAIR_GUIDE:
+        return
+    reason = row[0]
+    deadline = min(end, post.post.created_at.timestamp() + post_age_limit(db))
+    now = time.time()
+    if now >= deadline or refresh(db, args.log, now) <= 0:
+        return
+    with db:
+        if not db.execute("UPDATE submissions SET rewrite_parent=draft_digest " + guard +
+                          " AND rewrite_parent IS NULL AND withheld_reason=?", (*key, reason)).rowcount:
+            return
+    audit = dict(event="public_quota_rewrite", post_id=pid, parent_digest=digest, reason=reason)
+    strategy = rsi.ResearchStrategy.decode(policy)
+    revised = replace(strategy, instruction=strategy.instruction + "\n" + REPAIR_GUIDE[reason] +
+                      " Search again, open the full source and write a fresh correction only if every "
+                      "claim is directly supported. Abstain if the evidence is insufficient.").encode()
+    try:
+        draft, route = study(post, args.log, revised, assess, getattr(args, "public_scope_publisher", ()) or (), model)
+    except Exception as exc:
+        record(args.log, **audit, outcome="error", error=type(exc).__name__)
+        return
+    if not route or not draft.note or draft.outcome != "positive":
+        record(args.log, **audit, outcome=draft.outcome)
+        return
+    new_digest = sha256(draft.note.note_text.encode()).hexdigest()
+    if new_digest == digest or time.time() >= deadline:
+        record(args.log, **audit, outcome="unchanged" if new_digest == digest else "expired")
+        return
+    with db:
+        queued = db.execute("""UPDATE submissions SET stage='ready',body=?,at=?,draft_digest=?,policy_id=?,
+                            screened_digest=NULL,withheld_digest=NULL,withheld_reason=NULL,retry_at=0,
+                            review_retry_digest=NULL,review_retry_count=0 """ + guard,
+                            (draft.note.model_dump_json(), time.time(), new_digest,
+                             sha256(revised.encode()).hexdigest()[:12], *key)).rowcount
+    record(args.log, **audit, draft_hash=new_digest, score=draft.score, outcome="queued" if queued else "superseded")
+    if queued:
+        flush(db, args.log, "public", selected_post=pid)
+
+
 def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_page=None):
     now = time.time()
     if now >= end or available_jobs <= 0:
@@ -823,6 +877,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
             if route:
                 if getattr(args, "public_research_on_quota", False):
                     flush(db, args.log, "public", selected_post=p.post.post_id)
+                    if draft.note:
+                        repair_withheld(db, args, p, draft.note, policy, assess, flush, end, research_model)
                 else:
                     flush(db, args.log, "public")
     return len(selected)
