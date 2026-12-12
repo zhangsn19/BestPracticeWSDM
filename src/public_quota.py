@@ -558,11 +558,18 @@ def study(post, log, policy, assess, hosts, model=None):
         for source in evidence["suggested_source_links_with_counts"]:
             source.pop("count", None)
         fingerprint = sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
-        draft, route = _study_claimed(post, log, policy, assess, hosts, model)
-        record(
-            log, event="public_quota_research_result", post_id=post.post.post_id,
-            evidence_digest=fingerprint, outcome=draft.outcome, research_model=model,
-        )
+        result = {
+            "event": "public_quota_research_result",
+            "post_id": post.post.post_id,
+            "evidence_digest": fingerprint,
+            "research_model": model,
+        }
+        try:
+            draft, route = _study_claimed(post, log, policy, assess, hosts, model)
+        except Exception as exc:
+            record(log, **result, outcome="error", error=type(exc).__name__)
+            raise
+        record(log, **result, outcome=draft.outcome)
         return draft, route
 
 
