@@ -282,6 +282,17 @@ def operational(directory, mode):
     feedback = {}
     if mode == "public" and (archived := latest_reader_feedback(directory)):
         feedback["team_published_reader_feedback"] = archived
+    if mode == "public":
+        peers = directory / "public-peer-writer-feedback.json"
+        if peers.is_file():
+            try:
+                study = json.loads(peers.read_text())
+                feedback["out_of_period_api_writer_comparison"] = {
+                    key: study[key] for key in ("snapshot", "metric", "columns", "minimum_discovery_notes",
+                                                "holdout", "matched_posts", "scope")
+                }
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
     funnel = summarize(directory)
     if actions := funnel.get("citation_page_actions_by_mode", {}).get(mode):
         feedback["reported_citation_page_actions"] = actions
@@ -940,6 +951,10 @@ def design(
         "Its online scope is X citations. A full publisher-passage replay can also supply external pages. "
         "In public_record_shadow compare records against the blind repeat on the same frozen inputs; "
         "inspect X prechecks and exact-text reader outcomes with their separate denominators. "
+        "Where out_of_period_api_writer_comparison is available, use matched originals and missing "
+        "statuses to interpret apparent differences. Test a retrieval route to a passage that decides "
+        "the original question. Topic, host frequencies and contributor grouping alone cannot "
+        "establish eligibility, reliability or a targeting rule. "
         "Compare the paired citation substitutions and reader-rated verification results. Check how often "
         "the identical standard verifier changed its own verdict in the repeated control. "
         "open_citations explicitly asks verification to inspect each cited URL. Tool actions and "

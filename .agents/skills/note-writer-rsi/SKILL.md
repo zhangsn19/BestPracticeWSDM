@@ -27,6 +27,8 @@ For the team's fresh-post run, use the configured `--public-max-post-age-hours` 
 
 ### Establish the current state
 
+For prolific-peer comparisons, reader matrix coverage and the formal source-search trial, use [peer writers and raters](references/peer-writers-and-raters.md).
+
 For a standings check, run `src/check_scores.py --public --leaderboard-team TEAM --enrollment-snapshot YYYY-MM-DD` with a recent X release containing a confirmed Note ID. Use `--fetch-enrollment` to cache missing shard 00000 for the selected release and the organizer's `release_date`, or supply cached `noteStatusHistory` and `userEnrollment` shards under the dated archive root. The receipt joins the account to a writer in X's archive. Compare `enrollment` and `organizer_release_enrollment`, the matched Note IDs and the scanned shard inventory. Report the organizer's `data_through_utc` and the scope of any team-name or alias match. An enrollment row's last state change, a scoring output timestamp and the leaderboard's publication date describe different events.
 
 When comparing which posts to research for reader Helpful, use the [two-writer selection study](references/reader-priority-replication.md) to test whether a ranking transfers across writers. The live reader-priority trial measures this team's return per assigned search and per submitted Note.

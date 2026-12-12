@@ -11,6 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import rsi
+import public_source_trial
 from cnapi.get_api_eligible_posts import get_public_page
 from cnapi.xurl_util import run_xurl
 from data_models import ProposedMisleadingNote
@@ -23,6 +24,7 @@ from public_precheck_pilot import ARM as PILOT_ARM
 from public_source_review import verify_positive
 from public_vote_priority import MIN_RATERS, prefer_challenger
 from quality import rating_label, snowflake_timestamp
+from public_reader_reach import calibration as reader_reach_calibration
 
 ARM = "public_quota_research"
 HORIZON = 24 * 3600
@@ -83,6 +85,10 @@ def expiry_params(now, horizon=HORIZON):
 
 
 def initialize(db):
+    public_source_trial.initialize(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS public_quota_reach_shadow(
+        post TEXT PRIMARY KEY, observed REAL NOT NULL, pool_size INTEGER NOT NULL,
+        position INTEGER NOT NULL, selected INTEGER NOT NULL, impressions INTEGER, growth_hour REAL)""")
     db.execute("""CREATE TABLE IF NOT EXISTS public_quota_candidates(
         post TEXT PRIMARY KEY, level INTEGER NOT NULL, last_attempt REAL, outcome TEXT,
         attempts INTEGER NOT NULL DEFAULT 0, drafted INTEGER NOT NULL DEFAULT 0, score REAL, verified TEXT)""")
@@ -404,6 +410,8 @@ def feedback(db, start, end, now, *, first_day_raters=None):
             cohort["confirmed_notes"] += published is not None
             cohort[status or "no_confirmed_note"] += 1
     return {
+        "disputed_passage_search_trials": public_source_trial.feedback(db, first_day_raters or {}, now),
+        "prepublication_reach_vs_first_day_raters": reader_reach_calibration(db, first_day_raters or {}),
         "vote_priority_trials": vote_trial_feedback(db, start, end, now, first_day_raters or {}),
         "ready_vote_choices": ready_vote_feedback(db, start, end, first_day_raters or {}),
         "expired_draft_research": [
@@ -672,6 +680,18 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     if not selected:
         return 0
     with db:
+        if remaining > 0 and getattr(args, "public_research_on_quota", False):
+            chosen_ids = {p.post.post_id for p in selected}
+            observed_counts = {p.post.post_id: p.post.impression_count for p in pool}
+            rates = measured_impression_rates(db, observed_counts, research_at)
+            db.executemany(
+                """INSERT OR IGNORE INTO public_quota_reach_shadow
+                   (post,observed,pool_size,position,selected,impressions,growth_hour)
+                   VALUES(?,?,?,?,?,?,?)""",
+                [(pid, research_at, len(pool), pos, pid in chosen_ids, count,
+                  rates[pid] * 3600 if pid in rates else None)
+                 for pos, (pid, count) in enumerate(observed_counts.items(), 1)],
+            )
         db.executemany(
             f"""INSERT OR IGNORE INTO public_expired_draft_research
                 (post,prior_arm,prior_generation,prior_digest,prior_policy,prior_at,selected_at)
@@ -680,7 +700,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
             [dict(expiry_params(now, horizon), post=p.post.post_id) for p in selected],
         )
     strategy = rsi.ResearchStrategy.decode(serving.serving_policy)
-    policy = replace(
+    base = replace(
         strategy,
         instruction=(strategy.instruction + "\n" + GUIDE).strip(),
         use_attached_media=True,
@@ -688,8 +708,16 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
         use_request_suggestions=True,
         open_citations=True,
         use_official_x_records=True,
-    ).encode()
-    trial = rsi.Trial(serving.generation, args.model, policy, "", ARM)
+    )
+    policies = {}
+    with db:
+        for post in selected:
+            pid = post.post.post_id
+            policies[pid] = (
+                public_source_trial.assign(db, pid, base, research_at, research_model or args.model)
+                if remaining > 0 and getattr(args, "public_research_on_quota", False)
+                else (base.encode(), None)
+            )
     record(
         args.log,
         event="public_quota_batch",
@@ -705,7 +733,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 study,
                 p,
                 args.log,
-                policy,
+                policies[p.post.post_id][0],
                 assess,
                 getattr(args, "public_scope_publisher", ()) or (),
                 research_model,
@@ -763,6 +791,10 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                                 AND r.prior_at IS submissions.at)""",
                         dict(expiry_params(done, horizon), post=p.post.post_id),
                     )
+                policy, search_trial = policies[p.post.post_id]
+                digest = sha256(draft.note.note_text.encode()).hexdigest() if route else None
+                public_source_trial.finish(db, search_trial, bool(draft.generated or draft.note), digest)
+                trial = rsi.Trial(serving.generation, args.model, policy, "", ARM)
                 remember(
                     db,
                     "public",
