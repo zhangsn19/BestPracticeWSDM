@@ -1,4 +1,6 @@
 import json
+import runpy
+from contextlib import chdir
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -274,6 +276,43 @@ class SourceReviewTests(TestCase):
             self.assertEqual(audit["direct_records"], [url])
             read.return_value = None
             self.assertEqual(review.review_for_public_send(note, {"known.org"}, {}), "retry")
+
+    def test_refill_uses_current_final_review_hosts_before_handoff(self):
+        runtime = self.folder / ".run"
+        runtime.mkdir()
+        (runtime / "competition.sqlite3").symlink_to(self.folder / "writer.db")
+        url = "https://known.org/report.pdf#page=2"
+        record = {"url": url, "type": "PDF", "pages": [{"page": 2, "text": "Regional providers."}]}
+        for pid, hosts in (("12", []), ("13", ["known.org"])):
+            with self.subTest(hosts=hosts):
+                post = self.insert(pid)
+                note = ProposedMisleadingNote(post_id=pid, note_text="Regional providers. " + url,
+                                              misleading_tags=["factual_error"])
+
+                def research(*args):
+                    compete.save(self.db, "public_review_publisher_hosts", hosts)
+                    return Draft("positive", note, 0.1), "gateway_pages"
+
+                with (chdir(self.folder),
+                      patch("time.time", return_value=self.now),
+                      patch("time.sleep", side_effect=SystemExit),
+                      patch("public_quota.quota", return_value={"remaining_quota": 1, "can_write_notes": True}),
+                      patch("cnapi.get_api_eligible_posts.get_public_page", return_value=([post], None)),
+                      patch("cnapi.get_api_eligible_posts.get_original_for_review", return_value=post),
+                      patch("note_writer.llm_util.get_grok_search_json_response", return_value={"ids": [pid]}),
+                      patch("public_quota.study", side_effect=research),
+                      patch.object(review, "get_original_for_review", return_value=post),
+                      patch.object(review, "short_pdf_record", return_value=record) as pdf,
+                      patch.object(review, "_verify_note", return_value=True),
+                      patch.object(review, "review_claims", return_value="supported"),
+                      self.assertRaises(SystemExit)):
+                    runpy.run_module("refill_until_full", run_name="__main__")
+                row = self.db.execute("SELECT stage FROM submissions WHERE post=?", (pid,)).fetchone()
+                self.assertEqual(row[0] if row else None, "ready" if hosts else None)
+                self.assertEqual(pdf.call_count, int(bool(hosts)))
+                events = map(json.loads, (runtime / "refill-until-full.jsonl").read_text().splitlines())
+                event, = (e for e in events if e["event"] == "public_refill_review" and e["post_id"] == pid)
+                self.assertEqual(event["verdict"], "approved" if hosts else "retry")
 
     def test_material_review_requires_evidence_addressing_the_same_claim(self):
         post = self.insert("10")

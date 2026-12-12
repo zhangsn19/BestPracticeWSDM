@@ -189,11 +189,17 @@ while time.time() < compete.END:
             seen[pid] = draft.outcome
             if not route or digest == parent or time.time() >= created + horizon:
                 continue
-            audit={}
-            verdict=compete.public_source_review.review_for_public_send(draft.note,(),audit)
+            with sqlite3.connect('file:.run/competition.sqlite3?mode=ro', uri=True) as db:
+                review_hosts = compete.setting(db, 'public_review_publisher_hosts', [])
+            audit = {}
+            verdict = compete.public_source_review.review_for_public_send(
+                draft.note, review_hosts, audit, expected_post=pid
+            )
             compete.record(
                 log, event="public_refill_review", post_id=pid, draft_hash=digest,
                 parent_digest=parent, verdict=verdict, reason=audit.get("reason"),
+                evidence=audit.get("evidence"), citation_capture=audit.get("citation_capture"),
+                citation_capture_hashes=audit.get("citation_capture_hashes"),
             )
             now=time.time()
             if verdict=='approved' and 0<=now-created<horizon:
