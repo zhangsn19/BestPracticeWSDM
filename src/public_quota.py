@@ -551,7 +551,19 @@ def study(post, log, policy, assess, hosts, model=None):
         except BlockingIOError:
             record(log, event="public_quota_research_in_progress", post_id=post.post.post_id)
             return Draft("research_in_progress"), None
-        return _study_claimed(post, log, policy, assess, hosts, model)
+        evidence = post.model_dump(mode="json", exclude={
+            field: {"impression_count"}
+            for field in ("post", "quoted_post", "in_reply_to_post")
+        })
+        for source in evidence["suggested_source_links_with_counts"]:
+            source.pop("count", None)
+        fingerprint = sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+        draft, route = _study_claimed(post, log, policy, assess, hosts, model)
+        record(
+            log, event="public_quota_research_result", post_id=post.post.post_id,
+            evidence_digest=fingerprint, outcome=draft.outcome, research_model=model,
+        )
+        return draft, route
 
 
 def _study_claimed(post, log, policy, assess, hosts, model):

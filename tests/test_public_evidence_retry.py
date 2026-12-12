@@ -401,6 +401,7 @@ class PublicEvidenceRetryTests(TestCase):
         )
 
     def test_coverage_keeps_unassigned_gaps_and_isolates_quality_trials(self):
+        self.now = compete.START - 3600
         for pid in ("ready", "off_page", "assigned", "old"):
             self.seed(pid, age=9 * 3600 if pid == "old" else 3600)
             self.db.execute("DELETE FROM pairs WHERE post=?", (pid,))
