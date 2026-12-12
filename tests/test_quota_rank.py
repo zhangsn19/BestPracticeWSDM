@@ -55,3 +55,8 @@ class RankingTests(TestCase):
             quota.step(self.db, args, self.posts, Mock(), Mock(), flush, self.now+100, 1)
             self.assertEqual(studies.call_count, 2)
             flush.assert_called_once_with(self.db, "unused", "public", selected_post="1")
+
+    def test_failed_batch_isolates_unavailable_attachment(self):
+        error = RuntimeError("Model API returned HTTP 400")
+        with patch.object(quota_rank, "probe", side_effect=[error, error, {"1": {"issue": 1}}]):
+            self.assertEqual(quota_rank.probe_batch(self.posts, "test", None), {"1": {"issue": 1}})

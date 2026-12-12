@@ -1,6 +1,8 @@
 """Research a wider pool than the number of available publication slots."""
 import json
 import math
+import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import post_cohorts
@@ -53,6 +55,27 @@ def probe(batch, model):
     return {p.post.post_id: {k: result[str(i)][k] / 2 for k in fields} for i, p in enumerate(batch)}
 
 
+def probe_batch(batch, model, log):
+    try:
+        return probe(batch, model)
+    except RuntimeError as exc:
+        match = re.fullmatch(r"Model API returned HTTP (\d{3})", str(exc))
+        status = int(match[1]) if match else None
+        record(log, event="quota_probe_http_error", status=status, size=len(batch))
+        if status in (400, 413, 422) and len(batch) > 1:
+            results = {}
+            for item in batch:
+                try:
+                    results.update(probe([item], model))
+                except Exception as error:
+                    record(log, event="quota_probe_error", post_id=item.post.post_id, error=type(error).__name__)
+            return results
+        if status in (429, 500, 502, 503, 504):
+            time.sleep(10)
+            return probe(batch, model)
+        raise
+
+
 def shortlist(db, visible, rows, pace, now, horizon, model, log):
     fit = post_cohorts.monthly_fit()
     db.execute("CREATE TABLE IF NOT EXISTS quota_probe (post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
@@ -71,7 +94,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log):
     top = sorted(pool, key=lambda r: r["score"], reverse=True)[:20]
     pending = [visible[r["post"]] for r in top if r["post"] not in cached]
     with ThreadPoolExecutor(max_workers=3) as workers:
-        jobs = [workers.submit(probe, pending[i:i+4], model) for i in range(0, len(pending), 4)]
+        jobs = [workers.submit(probe_batch, pending[i:i+4], model, log) for i in range(0, len(pending), 4)]
         for job in jobs:
             try:
                 ratings = job.result()
