@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 from note_writer.source_records import (
     PageText,
     official_x_records,
+    pdf_urls,
     publisher_text,
     records_for,
     relevant_passages,
@@ -19,6 +20,16 @@ C = "https://example.org/original"
 
 
 class SourceRecordTests(TestCase):
+    def test_canonical_arxiv_pdf_keeps_physical_page_reference(self):
+        modern = "https://arxiv.org/pdf/2607.13562#page=11"
+        versioned = "https://arxiv.org/pdf/2607.13562v2#page=6"
+        legacy = "https://arxiv.org/pdf/hep-th/9901001"
+        other = "https://example.org/report.pdf#page=3"
+        text = " ".join([modern, versioned, legacy, other, modern, "https://arxiv.org/abs/2607.13562",
+                         "https://example.org/pdf/2607.13562", "https://arxiv.org/pdf/invalid"])
+        self.assertEqual(pdf_urls(text), [modern, versioned, legacy, other])
+
+
     def test_selects_source_order_neighbors_and_excludes_navigation(self):
         page = PageText()
         page.feed(

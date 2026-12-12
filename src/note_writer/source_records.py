@@ -64,10 +64,13 @@ def pdf_urls(text):
     urls = []
     for url in dict.fromkeys(citation_links(text)):
         try:
-            path = urlsplit(url).path
+            parts = urlsplit(url)
         except ValueError:
             continue
-        if path.casefold().endswith(".pdf"):
+        arxiv_pdf = parts.netloc == "arxiv.org" and re.fullmatch(
+            r"/pdf/(?:[0-9]{4}\.[0-9]{4,5}|[a-z][a-z.-]*/[0-9]{7})(?:v[1-9][0-9]*)?", parts.path
+        )
+        if parts.path.casefold().endswith(".pdf") or arxiv_pdf:
             urls.append(url)
     return urls
 
