@@ -55,8 +55,31 @@ GUIDE = (
 )
 
 
-def expiry_params(now):
-    return {"quota_arm": ARM, "pilot_arm": PILOT_ARM, "now": now, "cutoff": now - HORIZON}
+def post_age_limit(db, default=HORIZON):
+    row = db.execute("SELECT value FROM state WHERE key='public_max_post_age_hours'").fetchone()
+    hours = json.loads(row[0]) if row else None
+    return min(default, hours * 3600) if hours and hours > 0 else default
+
+
+def measured_impression_rates(db, impressions, now):
+    """Compare the current counters with their first observed values on the same posts."""
+    if not impressions:
+        return {}
+    marks = ",".join("?" for _ in impressions)
+    rows = db.execute(
+        f"""SELECT post,seen_at,impressions FROM public_feed_impressions
+            WHERE post IN ({marks}) AND impressions IS NOT NULL AND seen_at<=?""",
+        (*impressions, now - 600),
+    )
+    return {
+        post: (impressions[post] - first_count) / (now - first_at)
+        for post, first_at, first_count in rows
+        if impressions[post] is not None and impressions[post] >= first_count
+    }
+
+
+def expiry_params(now, horizon=HORIZON):
+    return {"quota_arm": ARM, "pilot_arm": PILOT_ARM, "now": now, "cutoff": now - horizon}
 
 
 def initialize(db):
@@ -452,7 +475,8 @@ def next_page_candidates(db, args, cursor, now):
         record(args.log, event="public_quota_page_error", error=type(exc).__name__)
     else:
         delay = 30 if getattr(args, "public_research_on_quota", False) else 300
-        posts = [p for p in posts if 0 <= now - p.post.created_at.timestamp() < HORIZON]
+        horizon = post_age_limit(db)
+        posts = [p for p in posts if 0 <= now - p.post.created_at.timestamp() < horizon]
         record(args.log, event="public_quota_next_page", within_horizon=len(posts))
     with db:
         db.execute("INSERT OR REPLACE INTO state VALUES('next_public_quota_page',?)", (str(now + delay),))
@@ -460,11 +484,12 @@ def next_page_candidates(db, args, cursor, now):
 
 
 def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallback=False):
+    horizon = post_age_limit(db)
     visible = {
         p.post.post_id: p
         for p in posts
         if p.post.created_at.timestamp() <= now
-        and (prepare_for or now) < p.post.created_at.timestamp() + HORIZON
+        and (prepare_for or now) < p.post.created_at.timestamp() + horizon
     }
     if not visible:
         return []
@@ -472,7 +497,7 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     named_marks = ",".join(":" + name for name in visible_params)
     for pid, eligible in db.execute(
         f"SELECT post,({EXPIRED_DRAFT}) FROM submissions WHERE mode='public' AND post IN ({named_marks})",
-        {**expiry_params(now), **visible_params},
+        {**expiry_params(now, horizon), **visible_params},
     ):
         if not eligible:
             visible.pop(pid, None)
@@ -500,6 +525,11 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
                     "INSERT OR IGNORE INTO public_quota_candidates(post,level) VALUES(?,?)",
                     (c.post.post_id, level),
                 )
+    impression_rates = {}
+    if open_quota_fallback:
+        impression_rates = measured_impression_rates(
+            db, {pid: c.post.impression_count for pid, c in visible.items()}, now
+        )
     best = []
     leads = []
     independent = []
@@ -515,13 +545,17 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
         bucket = best
         if level == LEVEL["checkable"]:
             bucket = leads if has_lead else independent
+        age = now - c.post.created_at.timestamp()
+        impressions = c.post.impression_count or 0
         bucket.append(
             (
                 level,
-                now - c.post.created_at.timestamp() < 8 * 3600,
+                age < 8 * 3600,
                 -attempts,
                 bool(c.suggested_source_links_with_counts),
-                c.post.impression_count or 0,
+                open_quota_fallback and age < 4 * 3600,
+                impression_rates.get(pid, 0) if age < 4 * 3600 else 0,
+                impressions,
                 c.post.created_at.timestamp(),
                 pid,
             )
@@ -529,7 +563,7 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     if not best and leads and (open_quota_fallback or prepare_for is not None or db.execute(
         """SELECT 1 FROM submissions WHERE mode='public' AND stage='ready' AND retry_at>0
            AND created > ? - CASE WHEN arm=? THEN ? ELSE ? END LIMIT 1""",
-        (now, ARM, HORIZON, 8*3600),
+        (now, ARM, horizon, min(horizon, 8*3600)),
     ).fetchone()):
         # Use spare research capacity once stronger candidates have been exhausted.
         # Reader suggestions are leads. The usual citation and necessity checks apply.
@@ -602,6 +636,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     if now >= end or available_jobs <= 0:
         return 0
     remaining = refresh(db, args.log, now)
+    horizon = post_age_limit(db)
     prepare_for = None
     budget = min(available_jobs, args.workers, remaining)
     if remaining <= 0:
@@ -613,7 +648,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
             return 0
         if db.execute("""SELECT 1 FROM submissions WHERE mode='public' AND stage='ready' AND retry_at=0
                          AND created + CASE WHEN arm=? THEN ? ELSE ? END > ? LIMIT 1""",
-                      (ARM, HORIZON, 8*3600, prepare_for)).fetchone():
+                      (ARM, horizon, min(horizon, 8*3600), prepare_for)).fetchone():
             return 0
         budget = 1
     serving = rsi.latest_trial(db, args.model, "public")
@@ -629,6 +664,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
         open_quota_fallback=remaining > 0 and getattr(args, "public_research_on_quota", False),
     )
     fit = getattr(args, "public_type_fit", None) if getattr(args, "public_reader_priority", False) else None
+    research_at = time.time()
+    pool = [p for p in pool if research_at < p.post.created_at.timestamp() + horizon]
     selected = pool[:1] if prepare_for else reserve_vote_slot(db, pool, budget, fit, now)
     if not selected:
         return 0
@@ -638,7 +675,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 (post,prior_arm,prior_generation,prior_digest,prior_policy,prior_at,selected_at)
                 SELECT post,arm,generation,draft_digest,policy_id,at,:now
                 FROM submissions WHERE mode='public' AND post=:post AND {EXPIRED_DRAFT}""",
-            [dict(expiry_params(now), post=p.post.post_id) for p in selected],
+            [dict(expiry_params(now, horizon), post=p.post.post_id) for p in selected],
         )
     strategy = rsi.ResearchStrategy.decode(serving.serving_policy)
     policy = replace(
@@ -687,7 +724,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
             if draft.outcome == "research_in_progress":
                 continue
             done = time.time()
-            if done >= min(end, p.post.created_at.timestamp() + HORIZON):
+            if done >= min(end, p.post.created_at.timestamp() + post_age_limit(db)):
                 route = None
                 draft = Draft("expired", generated=draft.generated, score=draft.score)
             # Keep precheck and actual reaching of the publishing gate as distinct observations.
@@ -722,7 +759,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                             AND EXISTS (SELECT 1 FROM public_expired_draft_research r WHERE r.post=submissions.post
                                 AND r.prior_arm=submissions.arm AND r.prior_digest IS submissions.draft_digest
                                 AND r.prior_at IS submissions.at)""",
-                        dict(expiry_params(done), post=p.post.post_id),
+                        dict(expiry_params(done, horizon), post=p.post.post_id),
                     )
                 remember(
                     db,

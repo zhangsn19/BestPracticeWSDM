@@ -1620,6 +1620,33 @@ class CompetitionTests(TestCase):
         )
 
     @patch("compete.submit_note")
+    def test_public_post_age_cap_expires_queue_and_rechecks_after_final_review(self, submit):
+        now = time.time()
+        compete.save(self.db, "public_max_post_age_hours", 4)
+        note = public_corpus.match(self.post, [self.entry])
+        for arm, seconds, pid in ((compete.public_quota.ARM, 4 * 3600, "old"),
+                                  ("incumbent", 4 * 3600 + 1, "also_old"),
+                                  (compete.public_quota.ARM, 4 * 3600 - 5, "55")):
+            self.db.execute(
+                """INSERT INTO submissions(mode,post,arm,stage,at,created,body)
+                   VALUES('public',?,?,'ready',?,?,?)""",
+                (pid, arm, now, now-seconds, note.model_copy(update={"post_id": pid}).model_dump_json()),
+            )
+
+        with patch("compete.time.time", return_value=now) as clock:
+            def review(draft, hosts, audit):
+                self.assertEqual(draft.post_id, "55")
+                clock.return_value = now + 5
+                return "approved"
+            with patch("public_source_review.review_for_public_send", side_effect=review) as reviewer:
+                compete.flush(self.db, self.log, "public")
+                reviewer.assert_called_once()
+
+        submit.assert_not_called()
+        for row in self.db.execute("SELECT stage,send_attempted FROM submissions"):
+            self.assertEqual(tuple(row), ("expired", 0))
+
+    @patch("compete.submit_note")
     def test_public_quota_includes_unreconciled_writes(self, submit):
         now = time.time()
         self.db.executemany(

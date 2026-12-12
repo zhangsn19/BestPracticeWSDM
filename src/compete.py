@@ -930,12 +930,13 @@ def next_ready_draft(db, mode, now, *, screening=False, release=0, selected_post
            AND (:selected_post IS NULL OR post=:selected_post)
            AND (NOT :screening OR (
                (screened_digest IS NULL OR screened_digest IS NOT draft_digest)
-               AND created + CASE WHEN arm=:quota_arm THEN :horizon ELSE 28800 END > :release))
+               AND created + CASE WHEN arm=:quota_arm THEN :horizon ELSE :regular_horizon END > :release))
            ORDER BY CASE WHEN arm=:pilot THEN 1 ELSE 0 END, (mode='public' AND retry_at>0),
                     (mode='public' AND screened_digest IS NOT NULL AND screened_digest=draft_digest) DESC,
                     created DESC, post LIMIT 1""",
         {"mode": mode, "now": now, "screening": screening, "release": release, "selected_post": selected_post,
-         "quota_arm": public_quota.ARM, "horizon": public_quota.HORIZON, "pilot": public_precheck_pilot.ARM},
+         "quota_arm": public_quota.ARM, "horizon": public_quota.post_age_limit(db),
+         "regular_horizon": public_quota.post_age_limit(db, 8 * 3600), "pilot": public_precheck_pilot.ARM},
     ).fetchone()
 
 
@@ -943,10 +944,13 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
     """Return the remaining send budget when the public queue can continue."""
     now = time.time()
     if mode == "public":
+        quota_horizon = public_quota.post_age_limit(db)
+        regular_horizon = public_quota.post_age_limit(db, 8 * 3600)
         with db:
             db.execute("""UPDATE submissions SET stage='expired',body=NULL WHERE mode='public'
-                          AND stage='ready' AND created<=? - CASE WHEN arm=? THEN ? ELSE ? END""",
-                       (now, public_quota.ARM, public_quota.HORIZON, 8*3600))
+                          AND stage='ready' AND (created IS NULL OR created>? OR
+                              created<=? - CASE WHEN arm=? THEN ? ELSE ? END)""",
+                       (now, now, public_quota.ARM, quota_horizon, regular_horizon))
         if now >= START or public_precheck_pilot.stopped(db):
             with db:
                 db.execute("UPDATE submissions SET stage='expired',body=NULL WHERE mode='public' AND arm=? AND stage='ready'",
@@ -993,7 +997,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
             row = public_quota.prioritize_ready(
                 db, row, remaining, setting(db, "public_ready_vote_fit"), now, log
             )
-        deadline = row["created"] + (public_quota.HORIZON if row["arm"] == public_quota.ARM else 8 * 3600)
+        deadline = row["created"] + (quota_horizon if row["arm"] == public_quota.ARM else regular_horizon)
         if time.time() >= min(deadline, END):
             return
     key = (mode, row["post"])
@@ -1040,7 +1044,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
             if now >= snapshot.get("next_check", 0):
                 remaining = min(remaining, public_quota.refresh(db, log, now, reason="after_review"))
                 now = time.time()
-        horizon = public_quota.HORIZON if row["arm"] == public_quota.ARM else 8 * 3600
+        horizon = quota_horizon if row["arm"] == public_quota.ARM else regular_horizon
         deadline = min(row["created"] + horizon, START if row["arm"] == public_precheck_pilot.ARM else END)
         same_draft = "WHERE mode=? AND post=? AND stage='ready' AND body=?"
         if now >= deadline or verdict != "approved":
@@ -1069,6 +1073,13 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         )
         if claimed.rowcount != 1:
             return
+    # The sending claim can wait on SQLite after the last review and quota check.
+    if mode == "public" and time.time() >= deadline:
+        with db:
+            db.execute("""UPDATE submissions SET stage='expired',body=NULL,send_attempted=?,at=?
+                          WHERE mode=? AND post=? AND stage='sending' AND draft_digest=?""",
+                       (row["send_attempted"], row["at"], *key, digest))
+        return remaining if quota_driven else None
     try:
         response = submit_note(note, test_mode=mode == "test")
         note_id = str(response["data"]["id"])
@@ -1743,6 +1754,10 @@ def batch(db, args):
         options["score_audit_db"] = args.db
     assess_draft = partial(assess, **options) if options else assess
     feed_at = time.time()
+    returned = len(posts)
+    if mode == "public" and setting(db, "public_max_post_age_hours"):
+        horizon = public_quota.post_age_limit(db)
+        posts = [p for p in posts if 0 <= feed_at - p.post.created_at.timestamp() < horizon]
     if mode == "test" and (pilot := getattr(args, "revision_pilot", None)):
         revision_pilot.freeze_inputs(db, pilot, args.model)
     if time.time() >= setting(db, "sync_after_" + mode, 0):
@@ -1764,7 +1779,7 @@ def batch(db, args):
             remaining = 0
         if not remaining:
             reconcile_last_test_receipts(db, args.log)
-            record(args.log, event="public_page", returned=len(posts), selected=searched, research_deferred=not bool(searched),
+            record(args.log, event="public_page", returned=returned, selected=searched, research_deferred=not bool(searched),
                    reason="waiting_for_capacity_or_retry")
             due = setting(db, "public_quota_snapshot", {}).get("next_check", time.time() + 30)
             return max(1, min(30, due - time.time()))
@@ -2202,7 +2217,7 @@ def batch(db, args):
         except OSError as exc:
             record(args.log, event="skill_memory_error", error=type(exc).__name__)
     if mode == "public":
-        record(args.log, event="public_page", returned=len(posts), eligible=available,
+        record(args.log, event="public_page", returned=returned, eligible=available,
                selected=len(candidates), deferred=available-len(candidates),
                **({"reader_allocation": reader_allocation} if reader_allocation is not None else {}))
         reconcile_last_test_receipts(db, args.log)
@@ -2239,6 +2254,7 @@ def run(args):
             raise SystemExit("Another competition writer already owns this database")
         db = rsi.connect(args.db)
         initialize(db)
+        save(db, "public_max_post_age_hours", getattr(args, "public_max_post_age_hours", None))
         save(db, "quota_driven_public", getattr(args, "public_quota_fill", False))
         save(db, "public_research_on_quota", getattr(args, "public_research_on_quota", False))
         configured_hosts = list(getattr(args, "public_scope_publisher", None) or []) + list(
@@ -2338,6 +2354,7 @@ def run(args):
             public_reader_priority=bool(args.public_type_fit and getattr(args, "public_reader_priority", False)),
             public_source_review=getattr(args, "public_source_review", False),
             public_fresh_reach=getattr(args, "public_fresh_reach", False),
+            public_max_post_age_hours=getattr(args, "public_max_post_age_hours", None),
             public_near_zero_pilot=getattr(args, "public_near_zero_pilot", False),
             public_shadow_recheck=getattr(args,"public_shadow_recheck",False),
             public_record_shadow=getattr(args,"public_record_shadow",False),
@@ -2411,6 +2428,8 @@ if __name__ == "__main__":
         metavar="1..100",
         help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
+    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 25), metavar="1..24",
+                        help="Shorten the public research and submission window from original post creation.")
     parser.add_argument("--public-quota-model",
                         help="Model for quota candidate ranking, source research and both evidence checks.")
     parser.add_argument("--public-research-on-quota", action="store_true",
