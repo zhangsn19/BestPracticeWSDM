@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 import dotenv
 
 from cnapi.xurl_util import check_xurl_ready, run_xurl
+from public_count_rate import note_yield
 from quality import public_status_history, rating_label, rating_reasons, receipt_status
 
 
@@ -92,6 +93,15 @@ def public_report(notes):
                 "cited_urls": list(extract(text)[1]) if text is not None else None,
             }
         )
+    from compete import START, END
+    from quality import snowflake_timestamp
+
+    current_yield = {
+        "all_public_notes": note_yield(row["status"] for row in rows),
+        "written_in_scoring_window": note_yield(
+            row["status"] for row in rows if START <= snowflake_timestamp(row["note_id"]) < END
+        ),
+    }
     citations = [row["cited_urls"] for row in rows if row["cited_urls"] is not None]
     host_counts = Counter(host for urls in citations for host in {
         urlsplit(url).hostname.removeprefix("www.") for url in urls
@@ -100,6 +110,7 @@ def public_report(notes):
         "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
         "confirmed_notes": len(unique),
         "statuses": dict(counts),
+        "current_crh_count_and_rate": current_yield,
         "notes": rows,
         "citation_summary": {
             "notes_with_text": len(citations),

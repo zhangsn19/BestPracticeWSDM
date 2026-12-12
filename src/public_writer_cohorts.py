@@ -10,6 +10,7 @@ from pathlib import Path
 from statistics import median
 from urllib.parse import urlsplit
 
+from public_count_rate import note_yield
 from public_length_pairs import extract
 from public_rating_snapshot import merge_vote
 
@@ -104,6 +105,86 @@ def prolific(train, minimum):
         return (-lower_confidence(hits, len(group)), writer)
 
     return sorted(eligible, key=ranking)
+
+
+def volume_rate_choices(discovery):
+    """Select from early observations only. Keep count/rate trade-offs and all exact ties."""
+    observed = {
+        k: v["crh_per_published"]
+        for k, v in discovery.items()
+        if v["crh_per_published"]["count"] > 0
+    }
+    if not observed:
+        return {}
+
+    def dominates(left, right):
+        higher_count = left["count"] >= right["count"]
+        comparison = (
+            left["count"] * right["denominator"] - right["count"] * left["denominator"]
+        )
+        return (
+            higher_count
+            and comparison >= 0
+            and (left["count"] > right["count"] or comparison > 0)
+        )
+
+    max_count = max(row["count"] for row in observed.values())
+    max_rate = max(row["rate"] for row in observed.values())
+    return {
+        "highest_count": sorted(
+            k for k, v in observed.items() if v["count"] == max_count
+        ),
+        "highest_rate": sorted(k for k, v in observed.items() if v["rate"] == max_rate),
+        "count_and_rate_frontier": sorted(
+            k
+            for k, v in observed.items()
+            if not any(dominates(x, v) for x in observed.values())
+        ),
+    }
+
+
+def volume_rate_replay(train, test, topics, eligible_writers):
+    """Freeze the selection of writer or correction groups, then count new Notes in later groups."""
+    studies = {}
+    for feature in ("writer", "topic", "correction"):
+        early, late = defaultdict(list), defaultdict(list)
+        for rows, buckets in ((train, early), (test, late)):
+            for row in rows:
+                if feature == "writer":
+                    if row["writer"] not in eligible_writers:
+                        continue
+                    key = row["writer"][:12]
+                else:
+                    key = topics.get(row["id"], {}).get(feature)
+                    if not key:
+                        continue
+                buckets[key].append(first_day_status(row))
+        if not early or not late:
+            continue
+        earlier = {k: note_yield(v) for k, v in early.items()}
+        # Residual subjects and unspecified correction types do not define a research route.
+        choices = volume_rate_choices(
+            {
+                k: v
+                for k, v in earlier.items()
+                if k not in {"other", "advice_other", "unclassified"}
+            }
+        )
+        later = {
+            rule: {
+                "frozen_groups": keys,
+                **note_yield(label for key in keys for label in late.get(key, [])),
+            }
+            for rule, keys in choices.items()
+        }
+        studies[feature] = {
+            "discovery": earlier,
+            "holdout_by_rule": later,
+            "holdout_all_in_scope": note_yield(
+                label for group in late.values() for label in group
+            ),
+        }
+    return studies
 
 
 def matched_originals(groups, votes):
@@ -203,6 +284,7 @@ def summarize(cohort, ballots, topics, minimum=30, top=3):
             [n for n in notes.values() if n["team"] and n["at"] >= test_start], votes
         ),
         "matched_posts": matched_originals(groups, votes),
+        "volume_rate_replay": volume_rate_replay(train, test, topics, set(ranked)),
         "holdout": detail,
     }
 
@@ -224,6 +306,12 @@ def design_feedback(result, snapshot):
         "minimum_discovery_notes": result["minimum_notes"],
         "holdout": holdout,
         "matched_posts": result["matched_posts"],
+        "volume_rate_replay": {
+            feature: {
+                key: group[key] for key in ("holdout_by_rule", "holdout_all_in_scope")
+            }
+            for feature, group in result["volume_rate_replay"].items()
+        },
         "scope": "Selection uses the earlier period with a 24h gap. Sources can co-occur. "
         "Topic labels describe the correction after drafting. Use a date or source locator "
         "to test retrieval on fresh originals. Score blind passage support, then same-text "

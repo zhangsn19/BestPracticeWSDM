@@ -291,6 +291,8 @@ def operational(directory, mode):
                     key: study[key] for key in ("snapshot", "metric", "columns", "minimum_discovery_notes",
                                                 "holdout", "matched_posts", "scope")
                 }
+                if "volume_rate_replay" in study:
+                    feedback["out_of_period_api_writer_comparison"]["volume_rate_replay"] = study["volume_rate_replay"]
             except (OSError, ValueError, KeyError, TypeError):
                 pass
     funnel = summarize(directory)
@@ -951,6 +953,9 @@ def design(
         "Its online scope is X citations. A full publisher-passage replay can also supply external pages. "
         "In public_record_shadow compare records against the blind repeat on the same frozen inputs; "
         "inspect X prechecks and exact-text reader outcomes with their separate denominators. "
+        "Compare the number of CRH Notes in the same window, CRH per published Note and "
+        "CRH per mature research assignment together. A gain in one and decline in another is "
+        "a trade-off. Report denominators and pending or missing outcomes. "
         "Where out_of_period_api_writer_comparison is available, use matched originals and missing "
         "statuses to interpret apparent differences. Test a retrieval route to a passage that decides "
         "the original question. Topic, host frequencies and contributor grouping alone cannot "

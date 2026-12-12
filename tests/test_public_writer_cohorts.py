@@ -3,8 +3,15 @@ import unittest
 from collections import Counter
 
 import public_source_trial
+from public_count_rate import note_yield
 from public_reader_reach import calibration
-from public_writer_cohorts import DAY, first_day_status, matched_originals, split_cohort
+from public_writer_cohorts import (
+    DAY,
+    first_day_status,
+    matched_originals,
+    split_cohort,
+    volume_rate_choices,
+)
 from rsi import ResearchStrategy
 
 
@@ -140,3 +147,57 @@ class WriterCohortTests(unittest.TestCase):
                 if r.get("exact_confirmed")
             ]
             self.assertEqual((row["day_zero"], row["at_72h_missing"]), (1, 1))
+            joint = row["mature_crh_yield"]
+            self.assertEqual(
+                joint["per_submitted_note"], {"count": 0, "denominator": 1, "rate": 0}
+            )
+            self.assertIsNone(joint["per_known_submission"]["rate"])
+            self.assertEqual(
+                joint["per_research_assignment"]["denominator"], row["assigned"]
+            )
+            db.execute("UPDATE public_rating_receipts SET observed_age=?", (75 * 3600,))
+            (row,) = [
+                r
+                for r in public_source_trial.feedback(db, {}, 2e9)
+                if r.get("exact_confirmed")
+            ]
+            self.assertEqual(row["mature_crh_yield"]["per_submitted_note"]["count"], 1)
+            self.assertEqual(
+                row["mature_crh_yield"]["per_research_assignment"]["count"], 1
+            )
+            db.execute("UPDATE public_quota_source_trials SET at=?", (2e9 - 80 * 3600,))
+            (row,) = [
+                r
+                for r in public_source_trial.feedback(db, {}, 2e9)
+                if r.get("exact_confirmed")
+            ]
+            self.assertIsNone(
+                row["mature_crh_yield"]["per_research_assignment"]["rate"]
+            )
+
+    def test_high_volume_and_high_yield_tradeoffs_include_exact_ties(self):
+        groups = {
+            k: note_yield(
+                ["CRH"] * h
+                + ["unknown"] * missing
+                + ["no_transition"] * (n - h - missing)
+            )
+            for k, h, n, missing in [
+                ("volume", 12, 120, 10),
+                ("balanced", 9, 60, 2),
+                ("efficiency", 5, 20, 1),
+                ("identical", 5, 20, 0),
+                ("dominated", 4, 40, 0),
+                ("empty", 0, 0, 0),
+            ]
+        }
+        result = volume_rate_choices(groups)
+        self.assertEqual(result["highest_count"], ["volume"])
+        self.assertEqual(result["highest_rate"], ["efficiency", "identical"])
+        self.assertEqual(
+            result["count_and_rate_frontier"],
+            ["balanced", "efficiency", "identical", "volume"],
+        )
+        self.assertEqual(groups["volume"]["crh_per_known_status"]["denominator"], 110)
+        self.assertIsNone(groups["empty"]["crh_per_published"]["rate"])
+        self.assertEqual(volume_rate_choices({"empty": groups["empty"]}), {})

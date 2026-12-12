@@ -140,6 +140,11 @@ class QualityTests(TestCase):
         }
         result = public_report([note, unavailable, note])
         self.assertEqual(result["statuses"], {"NMR": 2})
+        current = result["current_crh_count_and_rate"]
+        self.assertEqual(current["all_public_notes"]["crh_per_published"],
+                         {"count": 0, "denominator": 2, "rate": 0})
+        self.assertIsNone(current["written_in_scoring_window"]["crh_per_published"]["rate"])
+
         new, old = result["notes"]
         self.assertEqual(new["reported_recent_ratings_per_model"], {})
         self.assertIsNone(new["cited_urls"])
