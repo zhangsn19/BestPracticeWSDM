@@ -160,8 +160,11 @@ def verify_positive(post, note, hosts, *, model=None, audit=None, final=False):
             return None
         records, images = material
     local_pdfs = set(pdf_urls(note.note_text)) & local if final else set()
+    if local_pdfs and audit is not None:
+        audit["pdf_capture_status"] = {}
     for url in sorted(local_pdfs):
-        record = short_pdf_record(url, hosts)
+        diagnostics = audit["pdf_capture_status"] if audit is not None else None
+        record = short_pdf_record(url, hosts, diagnostics=diagnostics)
         if record:
             records.append(record)
     for url in sorted(local - x_links - local_pdfs):

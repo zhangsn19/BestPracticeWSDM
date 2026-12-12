@@ -49,11 +49,13 @@ def fetch_pdf(url, hosts, directory):
         return "request_error", None
 
 
-def short_pdf_record(url, hosts):
+def short_pdf_record(url, hosts, *, diagnostics=None):
     document_url, fragment = urldefrag(url)
     page_reference = re.fullmatch(r"page=([1-9][0-9]{0,5})", fragment)
     with tempfile.TemporaryDirectory() as directory:
-        _, path = fetch_pdf(document_url, hosts, Path(directory))
+        status, path = fetch_pdf(document_url, hosts, Path(directory))
+        if diagnostics is not None:
+            diagnostics[url] = status if path is None else "page_extraction_failed"
         if path is None:
             return None
         with path.open("rb") as source:
@@ -78,4 +80,6 @@ def short_pdf_record(url, hosts):
                 if not text or length > 24000:
                     return None
                 pages.append({"page": index, "text": text})
+    if diagnostics is not None:
+        diagnostics[url] = "extracted"
     return {"url": url, "type": "cited PDF, extracted text by physical page", "pages": pages}
