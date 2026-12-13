@@ -1035,10 +1035,16 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
                 verdict = "retry"
                 audit["error"] = type(exc).__name__
         retry_count = 0
-        if verdict == "retry" and audit.get("reason") == "incomplete_citation_check":
+        if verdict == "retry" and audit.get("reason") in {
+            "incomplete_citation_check", "original_context_unavailable",
+        }:
             prior = row["review_retry_count"] if row["review_retry_digest"] == digest else 0
             retry_count = prior + 1
-            audit["citation_retry_count"] = retry_count
+            count_key = (
+                "citation_retry_count" if audit["reason"] == "incomplete_citation_check"
+                else "context_retry_count"
+            )
+            audit[count_key] = retry_count
         record(log, event="public_queue_review" if screening else "public_final_review",
                post_id=row["post"], arm=row["arm"],
                draft_hash=digest, verdict=verdict, **audit)
