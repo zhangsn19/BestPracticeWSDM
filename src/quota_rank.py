@@ -10,6 +10,7 @@ import post_cohorts
 from iterate import record
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.write_note import attached_images, reader_suggestions
+from retry_yield import read_events
 
 
 def history(text, fit):
@@ -97,17 +98,39 @@ def probe_batch(batch, model, log):
         raise
 
 
+def previous_scope(db, log):
+    """One-time migration for unsent revisions that could only cite the first draft."""
+    if not log or not log.is_file():
+        return {}
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS narrow_revisions(post TEXT PRIMARY KEY, attempts INTEGER)")
+        if not db.execute("SELECT 1 FROM state WHERE key='narrow_revisions_loaded'").fetchone():
+            latest = {e["post_id"]: e.get("stage") for e in read_events(log)
+                      if e.get("event") == "draft_attempt" and e.get("mode") == "public" and e.get("post_id")}
+            db.executemany("""INSERT OR IGNORE INTO narrow_revisions
+                SELECT post,attempts FROM public_quota_candidates WHERE post=?
+                  AND outcome IN ('nonpositive','NOT ENOUGH EVIDENCE','UNCHANGED REJECTED DRAFT')
+                  AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.post=public_quota_candidates.post
+                                  AND s.mode='public')""",
+                           [(pid,) for pid, stage in latest.items() if stage == "public_quota_research_narrow"])
+            db.execute("INSERT OR IGNORE INTO state VALUES('narrow_revisions_loaded','true')")
+    return dict(db.execute("SELECT post,attempts FROM narrow_revisions"))
+
+
 def shortlist(db, visible, rows, pace, now, horizon, model, log):
     fit = post_cohorts.monthly_fit()
     db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe (post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
     cached = {pid: json.loads(data) for pid, data in db.execute(
         "SELECT post,ratings FROM quota_record_probe WHERE checked>?", (now - 7200,))}
+    restricted = previous_scope(db, log)
     revisits = set()
     pool = []
     for pid, item in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
         if attempts:
-            if outcome == "error":
+            if restricted.get(pid) == attempts:
+                revisits.add(pid)
+            elif outcome == "error":
                 if now-last < min(2700, 300 * 2**min(attempts-1, 4)):
                     continue
             elif (attempts <= 2 and now-last >= 300 and outcome in {

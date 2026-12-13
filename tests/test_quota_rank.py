@@ -133,3 +133,18 @@ class RankingTests(TestCase):
                 quota, "candidates", return_value=[]) as candidates, patch.object(rising_posts, "measure", return_value=pace):
             quota.step(self.db, args, self.posts, Mock(), Mock(), Mock(), self.now+100, 1)
             self.assertEqual(candidates.call_args.args[1], self.posts[1:])
+
+    def test_source_scope_backfill_excludes_published_and_only_loads_once(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as root:
+            log = Path(root) / "run.jsonl"
+            log.write_text("\n".join(json.dumps(dict(event="draft_attempt", post_id=pid, mode="public",
+                                  stage="public_quota_research_narrow")) for pid in ("0", "1")))
+            self.db.executemany("INSERT INTO public_quota_candidates(post,level,attempts,outcome) VALUES(?,2,1,'nonpositive')",
+                                [("0",), ("1",)])
+            self.db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public','1','confirmed')")
+            self.assertEqual(quota_rank.previous_scope(self.db, log), {"0": 1})
+            self.db.execute("UPDATE public_quota_candidates SET attempts=2")
+            self.assertEqual(quota_rank.previous_scope(self.db, log), {"0": 1})
