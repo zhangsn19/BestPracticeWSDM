@@ -102,6 +102,7 @@ if log.exists():
         if event.get("event") == "public_refill_screen" and event.get("policy_id") == policy_id:
             screened.update(event.get("screened_context_digests", {}))
 last_empty_scan = 0.0
+last_complete_scan = None
 while time.time() < compete.END:
     phase = "quota"
     try:
@@ -135,6 +136,7 @@ while time.time() < compete.END:
         cursor = None
         visited_cursors = set()
         pages_read = 0
+        full_scan = last_complete_scan is None or time.monotonic() - last_complete_scan >= 300
         while True:
             try:
                 posts, cursor = get_eligible_page(100, cursor, test_mode=False, include_link_entities=True)
@@ -165,6 +167,10 @@ while time.time() < compete.END:
                             "reply_to": ctx.in_reply_to_post.text[:1200] if ctx.in_reply_to_post else "",
                         }
             if not cursor or cursor in visited_cursors:
+                if not cursor:
+                    last_complete_scan = time.monotonic()
+                break
+            if not full_scan and pages_read >= 2:
                 break
             visited_cursors.add(cursor)
         screening_keys = {
@@ -201,7 +207,7 @@ while time.time() < compete.END:
         candidate_ids = list(dict.fromkeys(newest + with_source_leads + by_reach))[:45]
         top = {pid: unseen[pid] for pid in candidate_ids}
         if not top:
-            if time.monotonic() - last_empty_scan >= 300:
+            if full_scan and time.monotonic() - last_empty_scan >= 300:
                 compete.record(
                     log, event="public_refill_no_new_candidates",
                     pages_read=pages_read, eligible_for_screening=len(pool),
