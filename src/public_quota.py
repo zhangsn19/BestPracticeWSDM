@@ -811,8 +811,13 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                               drafted=max(drafted,?),outcome=? WHERE post=?""",
                            (bool(draft.generated or draft.note), draft.outcome, p.post.post_id))
                 db.execute(
-                    """UPDATE public_quota_candidates SET last_attempt=?,attempts=attempts+1,outcome=?,
-                           drafted=max(drafted,?),score=?,verified=? WHERE post=?""",
+                    """INSERT INTO public_quota_candidates
+                           (last_attempt,outcome,drafted,score,verified,post,level,attempts)
+                           VALUES(?,?,?,?,?,?,?,1)
+                           ON CONFLICT(post) DO UPDATE SET
+                             last_attempt=excluded.last_attempt, attempts=public_quota_candidates.attempts+1,
+                             outcome=excluded.outcome, drafted=max(public_quota_candidates.drafted,excluded.drafted),
+                             score=excluded.score, verified=excluded.verified""",
                     (
                         done,
                         draft.outcome,
@@ -820,6 +825,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                         draft.score,
                         route,
                         p.post.post_id,
+                        LEVEL["checkable"],
                     ),
                 )
                 if route:
