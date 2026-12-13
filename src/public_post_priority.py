@@ -229,7 +229,7 @@ def batch_order(db, candidates, budget, workers, model, now, log, *, fresh_reach
             tuple(candidates),
         )
     )
-    fifo = sorted(candidates, key=seen.__getitem__)
+    fifo = sorted(candidates, key=lambda post: seen.get(post, now))
     # A queue forms when more jobs are ready than can start in the first worker wave.
     pool = fifo[: 2 * budget]
     assess_pending(db, model, now, log, wanted=pool)

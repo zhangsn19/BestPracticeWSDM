@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 import time
+import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
@@ -1912,7 +1913,7 @@ def batch(db, args):
             f"SELECT post,seen_at FROM public_feed_impressions WHERE post IN ({placeholders})",
             tuple(candidates),
         ))
-        candidates = {pid: candidates[pid] for pid in sorted(candidates, key=seen_at.__getitem__)[:args.posts]}
+        candidates = {pid: candidates[pid] for pid in sorted(candidates, key=lambda post: seen_at.get(post, float("inf")))[:args.posts]}
     if candidates:
         learn = bool(
             getattr(args, "learn_from_feedback", False) and not args.public_corpus
@@ -2409,6 +2410,7 @@ def run(args):
                     args.log,
                     event="batch_error",
                     error=type(exc).__name__,
+                    frames=[(frame.name, frame.lineno) for frame in traceback.extract_tb(exc.__traceback__)],
                     http_status=http_status(exc),
                 )
                 delay = min(900, delay * 2)
