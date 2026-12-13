@@ -491,6 +491,8 @@ def next_page_candidates(db, args, cursor, now):
     saved = db.execute("SELECT value FROM state WHERE key='next_public_quota_page'").fetchone()
     if saved and now < float(saved[0]):
         return []
+    started = time.monotonic()
+    cursor_digest = sha256(cursor.encode()).hexdigest()[:16]
     try:
         size = getattr(args, "public_page_size", None) or args.posts
         page = getattr(args, "public_followup_page", None)
@@ -503,12 +505,16 @@ def next_page_candidates(db, args, cursor, now):
     except Exception as exc:  # noqa: BLE001 -- continue with the head on a follow-up page failure
         posts = []
         delay = 900
-        record(args.log, event="public_quota_page_error", error=type(exc).__name__)
+        record(args.log, event="public_quota_page_error", error=type(exc).__name__,
+               cursor_digest=cursor_digest, elapsed_seconds=time.monotonic() - started)
     else:
         delay = 30 if getattr(args, "public_research_on_quota", False) else 300
         horizon = post_age_limit(db)
+        returned = len(posts)
         posts = [p for p in posts if 0 <= now - p.post.created_at.timestamp() < horizon]
-        record(args.log, event="public_quota_next_page", within_horizon=len(posts), reused_page=reused)
+        record(args.log, event="public_quota_next_page", returned=returned,
+               within_horizon=len(posts), reused_page=reused, cursor_digest=cursor_digest,
+               elapsed_seconds=time.monotonic() - started)
     with db:
         db.execute("INSERT OR REPLACE INTO state VALUES('next_public_quota_page',?)", (str(now + delay),))
     return posts
