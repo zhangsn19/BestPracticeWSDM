@@ -94,6 +94,7 @@ policy_id = sha256(json.dumps([policy, screening_prompt, research_model, screeni
 schema = {'type':'object','properties':{'ids':{'type':'array','items':{'type':'string'}}},
           'required':['ids'],'additionalProperties':False}
 screened = {}
+last_empty_scan = 0.0
 while time.time() < compete.END:
     phase = "quota"
     try:
@@ -126,6 +127,7 @@ while time.time() < compete.END:
         screening_context = {}
         cursor = None
         visited_cursors = set()
+        pages_read = 0
         while True:
             try:
                 posts, cursor = get_eligible_page(100, cursor, test_mode=False, include_link_entities=True)
@@ -135,6 +137,7 @@ while time.time() < compete.END:
                 compete.record(log, event="public_refill_partial_feed", candidates=len(pool),
                                error=type(exc).__name__)
                 break
+            pages_read += 1
             for ctx in posts:
                 p = ctx.post
                 if 0 <= time.time()-p.created_at.timestamp() < horizon:
@@ -191,6 +194,13 @@ while time.time() < compete.END:
         candidate_ids = list(dict.fromkeys(newest + with_source_leads + by_reach))[:45]
         top = {pid: unseen[pid] for pid in candidate_ids}
         if not top:
+            if time.monotonic() - last_empty_scan >= 300:
+                compete.record(
+                    log, event="public_refill_no_new_candidates",
+                    pages_read=pages_read, eligible_for_screening=len(pool),
+                    horizon_hours=horizon / 3600,
+                )
+                last_empty_scan = time.monotonic()
             time.sleep(45)
             continue
         now = time.time()
