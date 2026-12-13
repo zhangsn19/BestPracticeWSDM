@@ -1840,9 +1840,9 @@ def batch(db, args):
         ).fetchone()
         if exists or work and (work[0] is None or work[0] > time.time()):
             continue
-        if (
-            mode == "public"
-            and post.post.created_at.timestamp() <= time.time() - public_quota.regular_post_age_limit(db)
+        if mode == "public" and (
+            post.unavailable_references
+            or post.post.created_at.timestamp() <= feed_at - public_quota.regular_post_age_limit(db)
         ):
             continue
         candidates[post.post.post_id] = post
