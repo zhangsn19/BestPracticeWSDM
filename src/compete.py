@@ -433,8 +433,8 @@ def sync(db, log, mode):
         # The public arm always serves the incumbent. Group by its actual content across
         # experiments to give reflection comparable ages, even while challengers change.
         cohorts = Counter()
-        query = """SELECT e.model,s.policy_id,s.rating,s.at
-                   FROM submissions s JOIN experiments e ON e.generation=s.generation
+        query = """SELECT e.model,s.arm,s.policy_id,s.rating,s.at
+                   FROM submissions s LEFT JOIN experiments e ON e.generation=s.generation
                    WHERE s.mode='public' AND s.stage='confirmed' AND s.at>=? AND s.at<?
                      AND s.draft_digest IS NOT NULL AND s.receipt_digest=s.draft_digest"""
         for row in db.execute(query, (START, END)):
@@ -445,16 +445,18 @@ def sync(db, log, mode):
                 if age < 86400
                 else ("1_to_7d" if age < 604800 else "over_7d")
             )
-            cohorts[row["model"], policy_id, cohort, row["rating"] or "unknown"] += 1
+            cohorts[row["model"] or "unknown", row["arm"] or "unknown",
+                    policy_id, cohort, row["rating"] or "unknown"] += 1
         metrics["ratings_by_policy_and_age"] = [
             {
                 "model": model,
                 "policy": policy_id,
+                "arm": arm,
                 "age": age,
                 "rating": rating,
                 "count": n,
             }
-            for (model, policy_id, age, rating), n in sorted(cohorts.items())
+            for (model, arm, policy_id, age, rating), n in sorted(cohorts.items())
         ]
     save(db, "feedback_" + mode, metrics)
     record(log, event="official_receipts", mode=mode, **metrics)
