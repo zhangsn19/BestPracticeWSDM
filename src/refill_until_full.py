@@ -75,6 +75,8 @@ policy = replace(rsi.ResearchStrategy.decode(''), instruction=quota.GUIDE +
                  ' Find a primary record resolving the precise claim. Omit immaterial details.',
                  use_attached_media=True, reader_query=True, use_request_suggestions=True,
                  open_citations=True, use_official_x_records=True).encode()
+research_model = getenv("NOTE_MODEL_NAME", "gpt-6.2-astra")
+policy_id = sha256(policy.encode()).hexdigest()[:12]
 schema = {'type':'object','properties':{'ids':{'type':'array','items':{'type':'string'}}},
           'required':['ids'],'additionalProperties':False}
 screened = {}
@@ -205,7 +207,7 @@ while time.time() < compete.END:
             created = post.post.created_at.timestamp()
             if not 0 <= time.time() - created < horizon:
                 continue
-            draft,route=quota.study(post,log,policy,compete.assess,(),getenv('NOTE_MODEL_NAME', 'gpt-6.2-astra'))
+            draft,route=quota.study(post,log,policy,compete.assess,(),research_model)
             if draft.outcome == "research_in_progress":
                 continue
             digest = sha256(draft.note.note_text.encode()).hexdigest() if draft.note else None
@@ -235,20 +237,22 @@ while time.time() < compete.END:
                     if now >= created + quota.post_age_limit(db):
                         continue
                     queued = db.execute(
-                        """INSERT INTO submissions (mode,post,arm,body,stage,at,created,draft_digest)
-                           VALUES ('public',?,?,?,'ready',?,?,?)
+                        """INSERT INTO submissions (mode,post,arm,body,stage,at,created,draft_digest,policy_id)
+                           VALUES ('public',?,?,?,'ready',?,?,?,?)
                            ON CONFLICT(mode,post) DO UPDATE SET
                                arm=excluded.arm, body=excluded.body, stage='ready',
                                at=excluded.at, created=excluded.created, draft_digest=excluded.draft_digest,
+                               policy_id=excluded.policy_id,
                                screened_digest=NULL, withheld_digest=NULL, retry_at=0,
                                review_retry_digest=NULL, review_retry_count=0
                            WHERE submissions.stage='rejected' AND submissions.send_attempted=0
                              AND submissions.note_id IS NULL AND submissions.receipt_digest IS NULL
                              AND submissions.draft_digest=? AND submissions.withheld_digest=?""",
-                        (pid, quota.ARM, note.model_dump_json(), now, created, digest, parent, parent),
+                        (pid, quota.ARM, note.model_dump_json(), now, created, digest, policy_id, parent, parent),
                     ).rowcount == 1
                 compete.record(log, event="public_refill_handoff", post_id=pid,
-                               draft_hash=digest, parent_digest=parent, queued=queued)
+                               draft_hash=digest, parent_digest=parent, queued=queued,
+                               policy_id=policy_id, research_model=research_model)
                 if queued:
                     break
     except Exception as exc:
