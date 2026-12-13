@@ -47,7 +47,9 @@ def can_research(pid, fields):
         and (
             attempts[-1]['outcome'] == 'error'
             or (
-                attempts[-1]['outcome'] == 'NOT ENOUGH EVIDENCE'
+                attempts[-1]['outcome'] in {
+                    'NOT ENOUGH EVIDENCE', 'DRAFT FAILED EVIDENCE CHECK',
+                }
                 and evidence_digest(fields) != attempts[-1]['evidence']
             )
         )
