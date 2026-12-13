@@ -435,7 +435,8 @@ def sync(db, log, mode):
         cohorts = Counter()
         query = """SELECT e.model,s.policy_id,s.rating,s.at
                    FROM submissions s JOIN experiments e ON e.generation=s.generation
-                   WHERE s.mode='public' AND s.stage='confirmed' AND s.at>=? AND s.at<?"""
+                   WHERE s.mode='public' AND s.stage='confirmed' AND s.at>=? AND s.at<?
+                     AND s.draft_digest IS NOT NULL AND s.receipt_digest=s.draft_digest"""
         for row in db.execute(query, (START, END)):
             policy_id = row["policy_id"] or "unknown"
             age = time.time() - row["at"]
