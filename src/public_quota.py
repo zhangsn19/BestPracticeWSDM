@@ -659,7 +659,7 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, allow_revision=Tr
         previous = draft
         if draft.outcome == "nonpositive" and draft.note:
             draft = assess(post, log, policy, rejected=draft.note, require_changed_text=True,
-                           mode="public", trace_stage=ARM + "_narrow",
+                           mode="public", trace_stage=ARM + "_revisit", revision_source_scope="expand",
                            revision_hint="State just the directly established fact in the author's language. "
                            "Preserve uncertainty. Abstain if the post does not need a correction.", **model_args)
         elif draft.outcome != "nonpositive":

@@ -109,6 +109,17 @@ class RankingTests(TestCase):
         quota._study_claimed(self.posts[0], None, policy, assess, (), None)
         assess.assert_called_once()
 
+    def test_narrow_revision_may_find_a_better_primary_record(self):
+        policy = quota.rsi.ResearchStrategy("base", separate_research=True).encode()
+        note = ProposedMisleadingNote(post_id="0", note_text="Test https://example.org", misleading_tags=["factual_error"])
+        assess = Mock(side_effect=[Draft("nonpositive", note, -1), Draft("NOT ENOUGH EVIDENCE")])
+        draft, route = quota._study_claimed(self.posts[0], None, policy, assess, (), None)
+        self.assertIsNone(route)
+        self.assertEqual(draft.outcome, "NOT ENOUGH EVIDENCE")
+        self.assertIs(assess.call_args.kwargs["rejected"], note)
+        self.assertEqual(assess.call_args.kwargs["revision_source_scope"], "expand")
+        self.assertTrue(assess.call_args.kwargs["require_changed_text"])
+
     def test_optional_older_pool_requires_measured_growth(self):
         compete.save(self.db, "public_max_post_age_hours", 36)
         self.assertEqual(quota.post_age_limit(self.db, 8*3600), 8*3600)
