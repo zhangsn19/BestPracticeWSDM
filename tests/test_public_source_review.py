@@ -69,6 +69,7 @@ class SourceReviewTests(TestCase):
             self.lookup(elapsed)
             count = feed.call_count
             with rsi.connect(self.folder / "writer.db") as reopened:
+                self.addCleanup(reopened.close)
                 self.lookup(elapsed + 59, db=reopened)
                 self.assertEqual(feed.call_count, count)
             if elapsed in (60, 180, 420, 720):
@@ -162,6 +163,7 @@ class SourceReviewTests(TestCase):
         with self.db:
             self.db.execute("DELETE FROM learning_examples")
         with rsi.connect(self.folder / "writer.db") as reopened:
+            self.addCleanup(reopened.close)
             review.activate(reopened, "model", self.now + 200)
             restored = review.candidates(reopened, "model", self.now + 200)["1"]
             self.assertEqual(restored, parents["1"]._replace(arm=arm))

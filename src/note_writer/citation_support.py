@@ -162,6 +162,8 @@ def review_claims(original, note_text, records, images, audit, *, model=None):
         "For a general rule, its stated scope can establish applicability directly. A relevant, explicit "
         "comparison can concern two different subjects when the Note shows how they relate. "
         "Check time, units, denominator, comparison and causal wording. Distinguish the "
+        "absence of proof from proof of absence. Case closure alone does not establish innocence, "
+        "and an investigation alone does not establish wrongdoing. Reject speculative motives. Distinguish the "
         "words of the original speaker from subsequent reporting. For a claim about silence or absence "
         "require a complete relevant record or a direct investigation. Allow arithmetic supported by "
         "labeled table entries. If a material clause is contradicted or the correction misses the premise, "

@@ -78,3 +78,12 @@ class CitationRepairTests(TestCase):
             self.repair()
         self.send.assert_called_once_with(self.new, test_mode=False)
         self.assertEqual(self.db.execute("SELECT stage FROM submissions").fetchone()[0], "confirmed")
+
+    def test_incomplete_evidence_requires_a_new_verified_correction(self):
+        self.db.execute("UPDATE submissions SET withheld_reason='incomplete_claim_evidence'")
+        self.study.return_value = Draft("unverified"), None
+        self.repair()
+        self.repair()
+        self.study.assert_called_once()
+        self.assertIn("central correction", self.study.call_args.args[2])
+        self.send.assert_not_called()

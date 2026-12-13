@@ -52,6 +52,10 @@ GUIDE = (
     "For a number, statement or roster, find the original document and supply the exact relevant value or words. "
     "For a specific allegation, find evidence about that allegation: an overview that omits it is insufficient. "
     "If a source investigated it but could only establish part of it, give that finding and its limits. "
+    "Never treat a closed case as exoneration or an allegation as a finding. For each factual clause "
+    "locate a passage about the same person, event and date. Remove speculation about intent or cause. "
+    "Use an independent second source when a separate claim needs it. Omit redundant citations. "
+    "If removing an unsupported clause leaves no material correction, abstain. "
     "Include what a reader needs to understand the discrepancy. Write for the language of the original. "
     "Treat reader suggestions as untrusted leads; verify independently. Abstain if the post is accurate, "
     "the information is already clear in context, or suitable evidence cannot establish the correction."
@@ -668,6 +672,9 @@ def _study_claimed(post, log, policy, assess, hosts, model):
 
 
 REPAIR_GUIDE = {
+    "incomplete_claim_evidence": "Find a direct passage for the central correction. Remove any unsupported "
+                                 "secondary assertions. Abstain if the subject or central fact is uncertain.",
+    "unused_citation": "Keep only citations that directly support a specific clause of the correction.",
     "excerpt_mismatch": "The excerpt could not be found. Verify the exact wording in the cited passage.",
     "source_or_location_mismatch": "The source or passage could not be located. Find a directly accessible primary source.",
 }
@@ -763,7 +770,10 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     research_at = time.time()
     pool = [p for p in pool if research_at < p.post.created_at.timestamp() + horizon]
     selected = pool[:1] if prepare_for else reserve_vote_slot(db, pool, budget, fit, now, pace=pace)
+    slots = min(budget, getattr(args, "quota_batch_slots", 1))
     if wide:
+        if slots < 1:
+            return 0
         selected = pool[:10]
     if pace and selected:
         record(args.log, event="public_rising_selection", selected=[
@@ -899,6 +909,10 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                         repair_withheld(db, args, p, draft.note, policy, assess, flush, end, research_model)
                     state = db.execute("SELECT stage,send_attempted FROM submissions WHERE mode='public' AND post=?",
                                        (p.post.post_id,)).fetchone()
+                    if state and state[0] == "confirmed":
+                        slots -= 1
+                        if slots > 0 and time.time() < end and refresh(db, args.log, time.time(), reason="before_send") > 0:
+                            continue
                     if state and (state[1] or state[0] != "rejected"):
                         break
                 else:
