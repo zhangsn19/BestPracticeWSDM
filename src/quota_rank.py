@@ -124,6 +124,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log):
         "SELECT post,ratings FROM quota_record_probe WHERE checked>?", (now - 7200,))}
     restricted = previous_scope(db, log)
     revisits = set()
+    gaps = []
     pool = []
     for pid, item in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
@@ -148,12 +149,39 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log):
             if (cached[pid]["issue"] and cached[pid]["evidence"]
                     and (pid not in revisits or cached[pid].get("direct"))):
                 pool.append(score(item, pace[pid], now, horizon, fit, **cached[pid]))
+            elif not attempts and cached[pid]["issue"] and not cached[pid]["evidence"]:
+                gaps.append(pid)
             continue
         # Keep even text-only skips eligible for a second opinion with images and search.
         potential = max(level / 3, .35 if attached_images(item) else .1)
         pool.append(score(item, pace[pid], now, horizon, fit, potential, potential, potential))
     def priority(row):
         return (now - visible[row["post"]].post.created_at.timestamp() < 86400, row["score"])
+
+    # When group search left a plausible discrepancy unresolved, give it one
+    # isolated search. Missing evidence still cannot enter the writing queue.
+    if not pool and gaps:
+        db.execute("CREATE TABLE IF NOT EXISTS quota_solo_search(post TEXT PRIMARY KEY, checked REAL)")
+        tried = {r[0] for r in db.execute("SELECT post FROM quota_solo_search")}
+        gaps = sorted((pid for pid in gaps if pid not in tried),
+                      key=lambda pid: (cached[pid]["issue"], pace[pid].key), reverse=True)[:10]
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            searches = {pid: workers.submit(probe_batch, [visible[pid]], model, log) for pid in gaps}
+            for pid, job in searches.items():
+                try:
+                    rating = job.result()[pid]
+                except Exception as exc:
+                    record(log, event="quota_solo_search_error", post_id=pid, error=type(exc).__name__)
+                    continue
+                with db:
+                    db.execute("INSERT OR IGNORE INTO quota_solo_search VALUES(?,?)", (pid, now))
+                    if not (rating.get("direct") and rating["issue"] and rating["evidence"]):
+                        continue
+                    db.execute("UPDATE quota_record_probe SET checked=?,ratings=? WHERE post=?",
+                               (now, json.dumps(rating), pid))
+                cached[pid] = rating
+                pool.append(score(visible[pid], pace[pid], now, horizon, fit, **rating))
+        record(log, event="quota_solo_search", researched=len(gaps), recovered=len(pool))
 
     top = sorted(pool, key=priority, reverse=True)[:20]
     pending = [visible[r["post"]] for r in top if r["post"] not in cached]

@@ -148,3 +148,17 @@ class RankingTests(TestCase):
             self.assertEqual(quota_rank.previous_scope(self.db, log), {"0": 1})
             self.db.execute("UPDATE public_quota_candidates SET attempts=2")
             self.assertEqual(quota_rank.previous_scope(self.db, log), {"0": 1})
+
+    def test_individual_search_only_recovers_a_direct_record_once(self):
+        visible = {p.post.post_id: p for p in self.posts}
+        pace = {pid: rising_posts.Pace("unknown", 0, 0) for pid in visible}
+        def check():
+            return quota_rank.shortlist(self.db, visible, {}, pace, self.now, 86400, None, None)
+        def probe(batch, model):
+            return {p.post.post_id: dict(issue=1, evidence=int(len(batch)==1), clarity=1, direct=p.post.post_id=="1")
+                    for p in batch}
+        with patch.object(quota_rank, "probe", side_effect=probe) as search:
+            self.assertFalse(check())
+            self.assertEqual(check(), self.posts[1:])
+            self.assertEqual(check(), self.posts[1:])
+            self.assertEqual(search.call_count, 3)
