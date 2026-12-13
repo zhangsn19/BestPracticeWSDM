@@ -149,7 +149,17 @@ def publisher_text(url, hosts):
                     continue
                 if res.status_code != 200:
                     return f"http_{res.status_code}", []
-                if "html" not in res.headers.get("Content-Type", "").lower():
+                content_type = res.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                if content_type == "application/json":
+                    raw_json = bytearray()
+                    for chunk in res.iter_content(8192):
+                        raw_json.extend(chunk)
+                        if len(raw_json) > 24000:
+                            return "json_too_large", []
+                    document = raw_json.decode("utf-8-sig")
+                    json.loads(document)
+                    return "available", [document]
+                if "html" not in content_type:
                     return "non_html", []
                 raw = bytearray()
                 for chunk in res.iter_content(8192):
