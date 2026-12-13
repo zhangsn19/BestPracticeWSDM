@@ -44,8 +44,13 @@ def can_research(pid, fields):
     return (
         len(attempts) < 2
         and not attempts[0].get("legacy_retry")
-        and attempts[-1]['outcome'] == 'NOT ENOUGH EVIDENCE'
-        and evidence_digest(fields) != attempts[-1]['evidence']
+        and (
+            attempts[-1]['outcome'] == 'error'
+            or (
+                attempts[-1]['outcome'] == 'NOT ENOUGH EVIDENCE'
+                and evidence_digest(fields) != attempts[-1]['evidence']
+            )
+        )
     )
 
 def can_revise(pid, fields, parent):
