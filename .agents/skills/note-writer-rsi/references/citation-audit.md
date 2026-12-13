@@ -8,7 +8,7 @@ For each material clause, retain its exact wording, its printed citation URL, th
 
 | Evidence | What to check in the exact source |
 |---|---|
-| Table or scoreboard | Read the heading, date, definition and row or column labels with the cells. Reproduce the arithmetic. Check the numbers the post actually used before claiming they were wrong. |
+| Table or scoreboard | Read the heading, date, definition and row or column labels with the cells. Reproduce the arithmetic. Check the numbers the post actually used before claiming they were wrong. For annual thresholds, verify the year of the post and the corresponding source row. If a gateway reformats the table and the exact excerpt fails to match, capture the publisher page directly and bind the revised claim to the original row or prose. |
 | Study | Identify the participants, intervention, endpoint and interval. A measurement of short-term blood glucose cannot establish a long-term body-fat outcome. |
 | Quotation or narrative | Read the full relevant passage and the lines on both sides. “Says,” “ends by saying” and “was independently confirmed” are separate checkable claims. Verify the speaker and preserve tense and attribution. |
 | Image, video or diagram | Match the edition, scene or document to the source. Record a timestamp, figure label, frame detail or an explicit caption. A trailer landing page can establish a release title. Blade colors require the actual scene or an explicit description. |

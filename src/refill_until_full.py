@@ -134,9 +134,18 @@ while time.time() < compete.END:
             if not cursor or cursor in visited_cursors:
                 break
             visited_cursors.add(cursor)
+        screening_keys = {
+            pid: (
+                evidence_digest(fields),
+                screening_context[pid]["text"],
+                screening_context[pid]["quote"],
+                screening_context[pid]["reply_to"],
+            )
+            for pid, fields in pool.items()
+        }
         unseen = {
             pid: fields for pid, fields in pool.items()
-            if screened.get(pid) != evidence_digest(fields)
+            if screened.get(pid) != screening_keys[pid]
         }
         newest = sorted(unseen, key=created_at.__getitem__, reverse=True)[:20]
         now = time.time()
@@ -178,7 +187,7 @@ while time.time() < compete.END:
         ids = [pid for pid in dict.fromkeys(picks['ids']) if pid in top][:4]
         shortlisted = set(ids)
         screened.update(
-            (pid, evidence_digest(fields)) for pid, fields in top.items()
+            (pid, screening_keys[pid]) for pid in top
             if pid not in shortlisted
         )
         print('screened',len(top),'shortlisted',len(ids),flush=True)
@@ -188,7 +197,7 @@ while time.time() < compete.END:
                 break
             post=get_original_for_review(pid)
             if not post or post.has_media_attachments:
-                screened[pid] = evidence_digest(top[pid])
+                screened[pid] = screening_keys[pid]
                 continue
             if post.unavailable_references:
                 print('deferred: original reference unavailable', pid, flush=True)
