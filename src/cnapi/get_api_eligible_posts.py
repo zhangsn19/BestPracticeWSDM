@@ -162,16 +162,21 @@ def get_posts_eligible_for_notes(
 
 
 def get_eligible_page(
-    max_results: int, pagination_token: str | None = None, *, include_authors: bool = False, test_mode: bool = True,
+    max_results: int, pagination_token: str | None = None, *, include_authors: bool = False, include_link_entities: bool = False, test_mode: bool = True,
 ) -> tuple[list[PostWithContext], str | None]:
     response = _fetch_posts_eligible_for_notes(
-        max_results=max_results, test_mode=test_mode, pagination_token=pagination_token, include_authors=include_authors
+        max_results=max_results, test_mode=test_mode, pagination_token=pagination_token, include_authors=include_authors, include_link_entities=include_link_entities
     )
     if not test_mode and not response.get("data"):
         empty_page = response.get("data") == [] or (response.get("meta") or {}).get("result_count") == 0
         if not empty_page or response.get("errors"):
             raise ValueError("Public feed returned no identifiable result")
     posts = _parse_posts_eligible_response(response)
+    if include_link_entities:
+        from authored_links import expanded_case, link_destinations
+
+        by_post = link_destinations(response)
+        posts = [case[0] if (case := expanded_case(post, by_post)) else post for post in posts]
     if not test_mode:
         posts = [post for post in posts if not post.has_media_attachments]
     return posts, (response.get("meta") or {}).get("next_token")

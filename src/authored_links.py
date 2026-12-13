@@ -58,6 +58,16 @@ def expanded_case(context, by_post):
         return context.model_copy(update=updates), targets
 
 
+def link_destinations(raw):
+    return {
+        tweet["id"]: destinations(tweet)
+        for tweet in [
+            *(raw.get("data") or []),
+            *((raw.get("includes") or {}).get("tweets") or []),
+        ]
+    }
+
+
 def formal_cases():
     raw = _fetch_posts_eligible_for_notes(
         100, test_mode=False, include_link_entities=True
@@ -68,13 +78,7 @@ def formal_cases():
         raise ValueError(
             "No identifiable formal feed page for the authored-link comparison"
         )
-    by_post = {
-        tweet["id"]: destinations(tweet)
-        for tweet in [
-            *(raw.get("data") or []),
-            *((raw.get("includes") or {}).get("tweets") or []),
-        ]
-    }
+    by_post = link_destinations(raw)
     page = _parse_posts_eligible_response(raw)
     return page, {
         p.post.post_id: case for p in page if (case := expanded_case(p, by_post))

@@ -326,7 +326,7 @@ class SourceReviewTests(TestCase):
                       patch("time.time", return_value=self.now),
                       patch("time.sleep", side_effect=SystemExit),
                       patch("public_quota.quota", return_value={"remaining_quota": 1, "can_write_notes": True}),
-                      patch("cnapi.get_api_eligible_posts.get_public_page", return_value=([post], None)),
+                      patch("cnapi.get_api_eligible_posts.get_eligible_page", return_value=([post], None)),
                       patch("cnapi.get_api_eligible_posts.get_original_for_review", return_value=post),
                       patch("note_writer.llm_util.get_grok_search_json_response", return_value={"ids": [pid]}),
                       patch("public_quota.study", side_effect=research),
