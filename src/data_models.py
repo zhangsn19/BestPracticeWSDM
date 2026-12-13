@@ -28,6 +28,7 @@ class ProposedMisleadingNote(ProposedNote):
 class Media(BaseModel):
     media_key: str
     media_type: str
+    alt_text: Optional[str] = None
     url: Optional[str] = None
     preview_image_url: Optional[str] = None
     height: Optional[int] = None
