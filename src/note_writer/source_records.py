@@ -122,6 +122,23 @@ class PageText(HTMLParser):
             self.parts.append(text)
 
 
+def _json_record_passages(value):
+    if isinstance(value, list):
+        for item in value:
+            yield from _json_record_passages(item)
+    elif isinstance(value, dict):
+        fields = {
+            key: item for key, item in value.items()
+            if not isinstance(item, dict)
+            and (not isinstance(item, list) or all(not isinstance(v, (dict, list)) for v in item))
+        }
+        if fields:
+            yield json.dumps(fields, ensure_ascii=False)
+        for key, item in value.items():
+            if key not in fields:
+                yield from _json_record_passages(item)
+
+
 def publisher_text(url, hosts):
     current = url
     for _ in range(4):
@@ -157,7 +174,12 @@ def publisher_text(url, hosts):
                         if len(raw_json) > 24000:
                             return "json_too_large", []
                     document = raw_json.decode("utf-8-sig")
-                    json.loads(document)
+                    if document.startswith("(") and document.rstrip().endswith(")"):
+                        # Some public statistics feeds wrap JSON even without a callback.
+                        payload = json.loads(document.rstrip()[1:-1])
+                        return "available", list(_json_record_passages(payload))
+                    else:
+                        json.loads(document)
                     return "available", [document]
                 if "html" not in content_type:
                     return "non_html", []
