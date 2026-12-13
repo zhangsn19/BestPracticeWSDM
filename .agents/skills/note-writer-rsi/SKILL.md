@@ -141,6 +141,8 @@ The designer can set `open_citations` to request an explicit open or find on eve
 
 ### Improve one policy
 
+Expand the author’s short links using X entity metadata. For a headline or numeric claim, open the linked article and check the original wording, unit and denominator. For dynamic statistics, verify the labeled rows and the period against the public data feed. When a paper is inaccessible, look up its exact DOI and use a readable abstract only for claims it explicitly supports. OpenAlex abstracts can be restored from verified word positions before exact excerpt review.
+
 When a final review misses a clause in a long legal source, check the exact subsection in the official publication and rerun review with the official source and subsection locator. In the Section 702 case, the Cornell excerpts omitted querying language. The GovInfo text of 50 USC § 1881a(b) and (f) supported the revised distinction between targeting for collection and querying existing data. X returned the same reviewed text in the account’s written-note list.
 
 When X says the number of AI API notes on a post has reached its limit, record the original as post-capped even if the eligible feed still lists it. Check account quota separately and continue with a different original when quota remains.
