@@ -259,7 +259,9 @@ class SourceReviewTests(TestCase):
         post.post.attachment_count = 1
         with (patch.object(review, "get_original_for_review", return_value=post),
               patch.object(review, "verify_positive") as verifier):
-            self.assertEqual(review.review_for_public_send(note, [], {}), "retry")
+            audit = {}
+            self.assertEqual(review.review_for_public_send(note, [], audit), "withhold")
+            self.assertEqual(audit["reason"], "public_text_only")
             verifier.assert_not_called()
 
     def test_manually_invoked_public_writers_also_withhold_unverified_text(self):

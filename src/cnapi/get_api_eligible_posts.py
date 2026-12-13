@@ -28,7 +28,7 @@ def _fetch_posts_eligible_for_notes(
         "/2/notes/search/posts_eligible_for_notes"
         f"?test_mode={'true' if test_mode else 'false'}"
         f"&max_results={max_results}"
-        "&tweet.fields=author_id,created_at,public_metrics,possibly_sensitive,referenced_tweets,media_metadata,note_tweet,note_request_suggestions,suggested_source_links_with_counts"
+        "&tweet.fields=author_id,created_at,public_metrics,possibly_sensitive,attachments,referenced_tweets,media_metadata,note_tweet,note_request_suggestions,suggested_source_links_with_counts"
         f"{',entities' if include_link_entities else ''}"
         f"&expansions={expansions}"
         "&media.fields=alt_text,duration_ms,height,media_key,preview_image_url,public_metrics,type,url,width,variants"
@@ -171,7 +171,10 @@ def get_eligible_page(
         empty_page = response.get("data") == [] or (response.get("meta") or {}).get("result_count") == 0
         if not empty_page or response.get("errors"):
             raise ValueError("Public feed returned no identifiable result")
-    return _parse_posts_eligible_response(response), (response.get("meta") or {}).get("next_token")
+    posts = _parse_posts_eligible_response(response)
+    if not test_mode:
+        posts = [post for post in posts if not post.has_media_attachments]
+    return posts, (response.get("meta") or {}).get("next_token")
 
 
 def get_original_for_review(post_id: str) -> PostWithContext | None:

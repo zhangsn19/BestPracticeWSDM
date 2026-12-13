@@ -19,6 +19,22 @@ from data_models import ProposedMisleadingNote
 
 class AuthorContextTests(TestCase):
     @patch("cnapi.get_api_eligible_posts.run_xurl")
+    def test_public_feed_skips_media_even_when_attachment_details_are_missing(self, api):
+        row = {"id": "1", "author_id": "a", "text": "Example", "created_at": "2026-12-12T00:00:00Z"}
+        pictured = dict(row, attachments={"media_keys": ["photo"]})
+        api.return_value = {
+            "data": [pictured, dict(row, id="2", referenced_tweets=[{"type": "quoted", "id": "1"}]),
+                     dict(row, id="3", referenced_tweets=[{"type": "replied_to", "id": "1"}]),
+                     dict(row, id="4")],
+            "includes": {"tweets": [pictured]}, "meta": {"next_token": "more"},
+        }
+        public, cursor = get_eligible_page(100, test_mode=False)
+        self.assertEqual(([item.post.post_id for item in public], cursor), (["4"], "more"))
+        test, _ = get_eligible_page(100, test_mode=True)
+        self.assertEqual(len(test), 4)
+        self.assertTrue(get_original_for_review("2").has_media_attachments)
+
+    @patch("cnapi.get_api_eligible_posts.run_xurl")
     def test_flagged_original_or_reference_is_filtered_and_page_cursor_survives(self, api):
         row = {"id": "1", "author_id": "a", "text": "Example", "created_at": "2026-12-12T00:00:00Z"}
         flagged = dict(row, possibly_sensitive=True)

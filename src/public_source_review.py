@@ -218,12 +218,12 @@ def review_for_public_send(note, hosts, audit, *, expected_post=None):
         audit["reason"] = "invalid_note"
         return "withhold"
     post = get_original_for_review(note.post_id)
-    if not post or post.post.post_id != note.post_id or post.unavailable_references or any(
-        item and len(item.media) < (item.attachment_count or 0)
-        for item in (post.post, post.quoted_post, post.in_reply_to_post)
-    ):
+    if not post or post.post.post_id != note.post_id or post.unavailable_references:
         audit["reason"] = "original_context_unavailable"
         return "retry"
+    if post.has_media_attachments:
+        audit["reason"] = "public_text_only"
+        return "withhold"
     route = verify_positive(post, note, hosts, audit=audit, final=True)
     if route:
         audit["evidence"] = route

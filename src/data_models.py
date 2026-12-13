@@ -65,6 +65,13 @@ class PostWithContext(BaseModel):
     # suggested_source_links_with_counts: [{"url": str, "count": str}]
     suggested_source_links_with_counts: List[Dict[str, Any]] = []
 
+    @property
+    def has_media_attachments(self) -> bool:
+        return any(
+            item and (item.attachment_count or item.media)
+            for item in (self.post, self.quoted_post, self.in_reply_to_post)
+        )
+
 
 class NoteResult(BaseModel):
     draft: Optional[str] = None
