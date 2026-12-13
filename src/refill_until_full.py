@@ -209,7 +209,7 @@ while time.time() < compete.END:
         for pid in ids:
             if quota.quota()['remaining_quota'] == 0:
                 break
-            post=get_original_for_review(pid)
+            post=get_original_for_review(pid, include_link_entities=True)
             if not post or post.has_media_attachments:
                 screened[pid] = screening_keys[pid]
                 continue

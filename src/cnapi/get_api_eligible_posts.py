@@ -182,16 +182,23 @@ def get_eligible_page(
     return posts, (response.get("meta") or {}).get("next_token")
 
 
-def get_original_for_review(post_id: str) -> PostWithContext | None:
+def get_original_for_review(post_id: str, *, include_link_entities: bool = False) -> PostWithContext | None:
     """Read the full current original with its attached media and quoted/replied-to context."""
     query = urlencode({
         "ids": post_id,
-        "tweet.fields": "author_id,created_at,attachments,possibly_sensitive,referenced_tweets,note_tweet",
+        "tweet.fields": "author_id,created_at,attachments,possibly_sensitive,referenced_tweets,note_tweet"
+                        + (",entities" if include_link_entities else ""),
         "expansions": "attachments.media_keys,referenced_tweets.id,referenced_tweets.id.attachments.media_keys",
         "media.fields": "height,media_key,preview_image_url,type,url,width",
     })
     raw = run_xurl(["xurl", "/2/tweets?" + query], verbose_if_failed=False)
-    return next((post for post in _parse_posts_eligible_response(raw) if post.post.post_id == post_id), None)
+    post = next((post for post in _parse_posts_eligible_response(raw) if post.post.post_id == post_id), None)
+    if post and include_link_entities:
+        from authored_links import expanded_case, link_destinations
+
+        if case := expanded_case(post, link_destinations(raw)):
+            return case[0]
+    return post
 
 
 def get_public_page(max_results: int, pagination_token: str | None = None) -> tuple[list[PostWithContext], str | None]:
