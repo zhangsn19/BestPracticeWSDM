@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-13T00:16:49+00:00",
-  "writer_source_commit": "98136c36a37f1132bff2168963095f5a259879b3",
+  "writer_source_commit": "7b500bcc0184ef11004f14a6645a9be2a4d3a460",
   "entrypoint": "src/compete.py",
   "model_api_base": "https://api.gpt.ge/v1",
   "x_auth_mode": "oauth1",
@@ -257,5 +257,6 @@
     "environment": "NOTE_WRITER_SKIP_SENSITIVE",
     "default": "1"
   },
-  "arguments_verified_utc": "2026-12-13T00:32:35+00:00"
+  "arguments_verified_utc": "2026-12-13T00:32:35+00:00",
+  "public_media_policy": "Skip declared media on the original, quote or reply parent at intake and before publishing."
 }
