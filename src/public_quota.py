@@ -515,6 +515,12 @@ def next_page_candidates(db, args, cursor, now):
         returned = len(posts)
         post_ids = ",".join(sorted(p.post.post_id for p in posts))
         page_digest = sha256(post_ids.encode()).hexdigest()[:16]
+        if getattr(args, "public_research_on_quota", False):
+            previous = getattr(args, "public_quota_page_observation", None)
+            observation = (cursor_digest, page_digest)
+            repeats = min(previous[1] + 1, 4) if previous and previous[0] == observation else 0
+            args.public_quota_page_observation = (observation, repeats)
+            delay = min(delay * (repeats + 1), 120)
         posts = [p for p in posts if 0 <= now - p.post.created_at.timestamp() < horizon]
         record(args.log, event="public_quota_next_page", returned=returned,
                within_horizon=len(posts), reused_page=reused, cursor_digest=cursor_digest,
