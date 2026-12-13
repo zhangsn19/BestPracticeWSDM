@@ -122,7 +122,14 @@ while time.time() < compete.END:
         cursor = None
         visited_cursors = set()
         while True:
-            posts,cursor = get_eligible_page(100, cursor, test_mode=False, include_link_entities=True)
+            try:
+                posts, cursor = get_eligible_page(100, cursor, test_mode=False, include_link_entities=True)
+            except Exception as exc:
+                if not pool:
+                    raise
+                compete.record(log, event="public_refill_partial_feed", candidates=len(pool),
+                               error=type(exc).__name__)
+                break
             for ctx in posts:
                 p = ctx.post
                 if 0 <= time.time()-p.created_at.timestamp() < horizon:
