@@ -513,9 +513,12 @@ def next_page_candidates(db, args, cursor, now):
         delay = 30 if getattr(args, "public_research_on_quota", False) else 300
         horizon = post_age_limit(db)
         returned = len(posts)
+        post_ids = ",".join(sorted(p.post.post_id for p in posts))
+        page_digest = sha256(post_ids.encode()).hexdigest()[:16]
         posts = [p for p in posts if 0 <= now - p.post.created_at.timestamp() < horizon]
         record(args.log, event="public_quota_next_page", returned=returned,
                within_horizon=len(posts), reused_page=reused, cursor_digest=cursor_digest,
+               page_digest=page_digest,
                elapsed_seconds=time.monotonic() - started)
     with db:
         db.execute("INSERT OR REPLACE INTO state VALUES('next_public_quota_page',?)", (str(now + delay),))
