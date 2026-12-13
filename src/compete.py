@@ -2447,8 +2447,8 @@ if __name__ == "__main__":
         metavar="1..100",
         help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
-    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 25), metavar="1..24",
-                        help="Shorten the public research and submission window from original post creation.")
+    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 49), metavar="1..48",
+                        help="Set the public research and submission window from original post creation.")
     parser.add_argument("--public-quota-model",
                         help="Model for quota candidate ranking, source research and both evidence checks.")
     parser.add_argument("--public-research-on-quota", action="store_true",

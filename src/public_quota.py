@@ -60,10 +60,12 @@ GUIDE = (
 )
 
 
-def post_age_limit(db, default=HORIZON):
+def post_age_limit(db, default=None):
     row = db.execute("SELECT value FROM state WHERE key='public_max_post_age_hours'").fetchone()
     hours = json.loads(row[0]) if row else None
-    return min(default, hours * 3600) if hours and hours > 0 else default
+    if hours and hours > 0:
+        return hours * 3600 if default is None else min(default, hours * 3600)
+    return HORIZON if default is None else default
 
 
 def regular_post_age_limit(db):
