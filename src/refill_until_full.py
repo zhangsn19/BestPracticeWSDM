@@ -176,7 +176,11 @@ while time.time() < compete.END:
         by_reach = sorted(
             unseen, key=lambda pid: (rates.get(pid, 0), unseen[pid][0]), reverse=True
         )
-        candidate_ids = list(dict.fromkeys(newest + by_reach))[:45]
+        with_source_leads = [
+            pid for pid in by_reach
+            if any(source.get("url") for source in unseen[pid][4])
+        ][:10]
+        candidate_ids = list(dict.fromkeys(newest + with_source_leads + by_reach))[:45]
         top = {pid: unseen[pid] for pid in candidate_ids}
         if not top:
             time.sleep(45)
@@ -204,7 +208,11 @@ while time.time() < compete.END:
             (pid, screening_keys[pid]) for pid in top
             if pid not in shortlisted
         )
-        print('screened',len(top),'shortlisted',len(ids),flush=True)
+        compete.record(
+            log, event="public_refill_screen", screened=len(top),
+            shortlisted=len(ids), source_leads=len(with_source_leads),
+            shortlisted_with_source_leads=len(shortlisted.intersection(with_source_leads)),
+        )
         phase = "evidence_and_review"
         for pid in ids:
             if quota.quota()['remaining_quota'] == 0:
