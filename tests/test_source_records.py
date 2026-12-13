@@ -43,6 +43,21 @@ class SourceRecordTests(TestCase):
         )
         self.assertNotIn("Secret query", page.blocks)
 
+    def test_publisher_eligibility_list_survives_extraction(self):
+        page = PageText()
+        page.feed(
+            "<body><nav><ul><li>Other services</li></ul></nav><main>"
+            "<p>Applicants must receive one of the following:</p>"
+            "<ul><li>War Pensioners’ Mobility Supplement</li>"
+            "<li>Enhanced mobility rate of <abbr title='Personal Independence Payment'>PIP</abbr></li>"
+            "</ul></main></body>"
+        )
+        self.assertEqual(page.blocks, [
+            "Applicants must receive one of the following:",
+            "War Pensioners’ Mobility Supplement",
+            "Enhanced mobility rate of PIP",
+        ])
+
     def test_separate_claim_can_retrieve_a_distant_amount_within_the_passage_budget(
         self,
     ):

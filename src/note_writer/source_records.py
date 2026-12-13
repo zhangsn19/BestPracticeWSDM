@@ -17,7 +17,7 @@ from note_writer.reader_sources import cited_statuses, status_id
 from public_source_index import tokens
 from source_history import URL
 
-BLOCKS = {"p", "h1", "h2", "h3", "blockquote", "caption", "figcaption", "time", "tr"}
+BLOCKS = {"li", "p", "h1", "h2", "h3", "blockquote", "caption", "figcaption", "time", "tr"}
 BODY_INLINE = {"html", "body", "b", "i", "u", "strong", "em", "font", "span"}
 EXCLUDE = {
     "header",

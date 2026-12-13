@@ -14,6 +14,7 @@ from pathlib import Path
 
 from cnapi.get_api_eligible_posts import get_original_for_review, get_public_page
 from note_writer.llm_util import get_grok_search_json_response
+from os import getenv
 import compete
 import public_quota as quota
 import rsi
@@ -105,7 +106,8 @@ while time.time() < compete.END:
         pool = {}
         created_at = {}
         cursor = None
-        for _ in range(3):
+        visited_cursors = set()
+        while True:
             posts,cursor = get_public_page(100,cursor)
             for ctx in posts:
                 p = ctx.post
@@ -121,8 +123,9 @@ while time.time() < compete.END:
                     ):
                         pool[p.post_id] = fields
                         created_at[p.post_id] = p.created_at.timestamp()
-            if not cursor:
+            if not cursor or cursor in visited_cursors:
                 break
+            visited_cursors.add(cursor)
         unseen = {
             pid: fields for pid, fields in pool.items()
             if screened.get(pid) != evidence_digest(fields)
@@ -130,7 +133,7 @@ while time.time() < compete.END:
         newest = sorted(unseen, key=created_at.__getitem__, reverse=True)[:20]
         now = time.time()
         rates = {}
-        if horizon <= 8 * 3600 and unseen:
+        if unseen:
             with sqlite3.connect('file:.run/competition.sqlite3?mode=ro', uri=True) as db:
                 rates = quota.measured_impression_rates(
                     db, {pid: fields[0] for pid, fields in unseen.items()}, now
@@ -178,10 +181,13 @@ while time.time() < compete.END:
             if not post or post.has_media_attachments:
                 screened[pid] = evidence_digest(top[pid])
                 continue
+            if post.unavailable_references:
+                print('deferred: original reference unavailable', pid, flush=True)
+                continue
             created = post.post.created_at.timestamp()
             if not 0 <= time.time() - created < horizon:
                 continue
-            draft,route=quota.study(post,log,policy,compete.assess,(),'gpt-6.2-astra')
+            draft,route=quota.study(post,log,policy,compete.assess,(),getenv('NOTE_MODEL_NAME', 'gpt-6.2-astra'))
             if draft.outcome == "research_in_progress":
                 continue
             digest = sha256(draft.note.note_text.encode()).hexdigest() if draft.note else None

@@ -49,7 +49,7 @@ class QuotaPostAgeTests(TestCase):
         )
         self.assertEqual(
             [p.post.post_id for p in selected],
-            ["growing", "flat", "four_hours_growing", "six_hours_flat"],
+            ["growing", "four_hours_growing", "flat", "six_hours_flat"],
         )
         compete.save(db, "public_max_post_age_hours", 0)
         self.assertEqual(public_quota.post_age_limit(db), public_quota.HORIZON)

@@ -45,6 +45,22 @@ def _make_request(payload: dict, *, page_actions: list[str] | None = None, timeo
     if response.status_code != 200:
         raise RuntimeError(f"Model API returned HTTP {response.status_code}")
     data = response.json()
+    if usage_log := os.getenv("NOTE_MODEL_USAGE_LOG"):
+        entry = {
+            "at": time.time(),
+            "model": data.get("model") or payload.get("model"),
+            "provider": urlsplit(responses_url).hostname,
+            "response_id": data.get("id"),
+            "usage": data.get("usage"),
+        }
+        try:
+            fd = os.open(usage_log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (json.dumps(entry) + "\n").encode())
+            finally:
+                os.close(fd)
+        except OSError:
+            logging.getLogger(__name__).warning("Could not record model usage")
     if page_actions is not None:
         for item in data.get("output") or []:
             action = item.get("action") or {}

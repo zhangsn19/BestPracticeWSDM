@@ -432,6 +432,9 @@ class SubmissionBackoffTests(TestCase):
         exhausted = SubmissionError(403, {"detail":"Forbidden"}, {"X-Rate-Limit-Remaining":"0"})
         self.assertFalse(exhausted.generic_forbidden)
         self.assertTrue(SubmissionError(403, {"errors":[{"message":POST_INELIGIBLE}]}).post_specific)
+        capped = {"errors": [{"message": "Failed to create a note. The number of AI API notes on this post has reached limit."}]}
+        self.assertTrue(SubmissionError(403, capped).post_specific)
+        self.assertFalse(SubmissionError(403, capped, {"x-rate-limit-remaining": "0"}).post_specific)
 
     def test_reset_fallback_and_missing_headers(self):
         date = datetime.now(UTC)

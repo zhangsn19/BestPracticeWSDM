@@ -534,12 +534,14 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     unrated = [p for pid, p in visible.items() if pid not in rows]
     # Classify the newest arrivals first. Continue with older visible posts on the next poll.
     unrated.sort(key=lambda c: c.post.created_at, reverse=True)
+    ranking_failed = False
     for offset in range(0, min(48, len(unrated)), 16):
         batch = unrated[offset : offset + 16]
         try:
             levels = classify(batch, model)
         except Exception as exc:  # noqa: BLE001 -- keep earlier rankings on a transient model failure
             record(log, event="public_quota_ranking_error", error=type(exc).__name__)
+            ranking_failed = True
             break
         with db:
             for c, level in zip(batch, levels, strict=True):
@@ -573,12 +575,11 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
         bucket.append(
             (
                 level,
-                age < 8 * 3600,
                 -attempts,
                 bool(c.suggested_source_links_with_counts),
-                open_quota_fallback and age < 4 * 3600,
-                impression_rates.get(pid, 0) if age < 8 * 3600 else 0,
+                impression_rates.get(pid, 0),
                 impressions,
+                -age,
                 c.post.created_at.timestamp(),
                 pid,
             )
@@ -595,6 +596,17 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     if open_quota_fallback and not best and independent:
         record(log, event="public_quota_independent_leads", candidates=len(independent))
         best = independent
+    if open_quota_fallback and not best and ranking_failed:
+        fallback = [
+            post for post in unrated
+            if post.post.post_id not in rows
+            and not post.has_media_attachments
+            and not post.unavailable_references
+            and post.suggested_source_links_with_counts
+        ]
+        if fallback:
+            record(log, event="public_quota_unranked_leads", candidates=len(fallback))
+            return fallback
     return [visible[item[-1]] for item in sorted(best, reverse=True)]
 
 
