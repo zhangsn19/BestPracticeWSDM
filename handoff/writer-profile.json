@@ -1,6 +1,6 @@
 {
   "captured_utc": "2026-12-13T00:16:49+00:00",
-  "writer_source_commit": "be6175d6306fe6b0a7b47c4ee73876d4851153c8",
+  "writer_source_commit": "98136c36a37f1132bff2168963095f5a259879b3",
   "entrypoint": "src/compete.py",
   "model_api_base": "https://api.gpt.ge/v1",
   "x_auth_mode": "oauth1",
@@ -24,7 +24,7 @@
     "--public-quota-fill",
     "--public-research-on-quota",
     "--public-max-post-age-hours",
-    "4",
+    "8",
     "--public-quota-model",
     "gpt-6.2-sol",
     "--public-post-priority",
@@ -64,6 +64,12 @@
     "pmc.ncbi.nlm.nih.gov",
     "--public-review-publisher",
     "arxiv.org",
+    "--public-review-publisher",
+    "leanprover-community.github.io",
+    "--public-review-publisher",
+    "www.judiciary.uk",
+    "--public-review-publisher",
+    "www.fightful.com",
     "--public-type-study",
     ".agents/skills/note-writer-rsi/references/reader-fit-2026-12-06.json",
     "--public-image-query-replay",
@@ -250,5 +256,6 @@
   "sensitive_post_filter": {
     "environment": "NOTE_WRITER_SKIP_SENSITIVE",
     "default": "1"
-  }
+  },
+  "arguments_verified_utc": "2026-12-13T00:32:35+00:00"
 }
