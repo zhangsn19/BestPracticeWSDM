@@ -211,6 +211,20 @@ class WriterSmokeTest(TestCase):
         self.assertEqual(rejected.draft, wrong_source)
         self.assertEqual(self.search.call_count, 2)
 
+    def test_composition_uses_exact_selected_record_urls(self):
+        url = "https://example.org/report?date=2026-01-09&lang=es"
+        record = dict(decision="WRITE NOTE", post_claim="Monday", material_difference="Tuesday",
+                      sources=[dict(url="https://example.org/a", support="Context"), dict(url=url, support="Tuesday")])
+        draft = dict(self.draft, note_text="The first day is Tuesday.", source_ids=["2", "2"])
+        self.search.side_effect = [record, draft, {"supported": True}]
+        result = research_post_and_write_note(self.post, separate_research=True)
+        self.assertEqual(result.note.note_text, draft["note_text"] + " " + url)
+        for bad in [dict(draft, source_ids=["3"]), dict(draft, source_ids=[]),
+                    dict(draft, note_text="Other https://example.org/unverified")]:
+            self.search.side_effect = [record, bad]
+            result = research_post_and_write_note(self.post, separate_research=True)
+            self.assertEqual(result.refusal, "DRAFT CITATION OUTSIDE RESEARCH RECORD")
+
     def test_research_abstention_and_malformed_response(self):
         for record, refusal in (
             ({"decision": "NO NOTE NEEDED"}, "NO NOTE NEEDED"),

@@ -108,3 +108,17 @@ class RankingTests(TestCase):
         assess = Mock(return_value=Draft("NO NOTE NEEDED"))
         quota._study_claimed(self.posts[0], None, policy, assess, (), None)
         assess.assert_called_once()
+
+    def test_optional_older_pool_requires_measured_growth(self):
+        compete.save(self.db, "public_max_post_age_hours", 36)
+        self.assertEqual(quota.post_age_limit(self.db, 8*3600), 8*3600)
+        for p in self.posts:
+            p.post.created_at = datetime.fromtimestamp(self.now - 27*3600, UTC)
+            p.post.impression_count = 100000
+        pace = {"0": rising_posts.Pace("unknown", 20000, 1), "1": rising_posts.Pace("rising", 1300, 1)}
+        args = SimpleNamespace(public_research_on_quota=True, workers=1, model="test", log="unused")
+        with patch.object(quota, "refresh", return_value=1), patch.object(quota.rsi, "latest_trial",
+                return_value=SimpleNamespace(serving_policy="", generation=1)), patch.object(
+                quota, "candidates", return_value=[]) as candidates, patch.object(rising_posts, "measure", return_value=pace):
+            quota.step(self.db, args, self.posts, Mock(), Mock(), Mock(), self.now+100, 1)
+            self.assertEqual(candidates.call_args.args[1], self.posts[1:])

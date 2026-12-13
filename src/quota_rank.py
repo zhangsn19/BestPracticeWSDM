@@ -25,7 +25,7 @@ def history(text, fit):
 def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False):
     p = item.post
     label, rate, prior = history(p.text, fit)
-    freshness = max(0, 1 - (now - p.created_at.timestamp()) / horizon)
+    freshness = max(0, 1 - (now - p.created_at.timestamp()) / min(horizon, 86400))
     reach = min(1, math.log1p(max(0, pace.per_hour)) / math.log1p(100000))
     if pace.state == "unknown":
         reach *= .25
@@ -112,10 +112,11 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log):
                     continue
             elif (attempts <= 2 and now-last >= 300 and outcome in {
                     "DRAFT FAILED EVIDENCE CHECK", "DRAFT FAILED FORMAT CHECK", "NOT ENOUGH EVIDENCE",
-                    "nonpositive", "unverified"}):
+                    "DRAFT CITATION OUTSIDE RESEARCH RECORD", "nonpositive", "unverified"}):
                 # Reconsider an unsent post only when a new search identifies a concrete source.
                 checked = db.execute("SELECT checked FROM quota_record_probe WHERE post=?", (pid,)).fetchone()
-                if checked and checked[0] <= last and (attempts >= 2 or now - last < 7200):
+                if checked and checked[0] <= last and (attempts >= 2 or (
+                        now - last < 7200 and outcome != "DRAFT CITATION OUTSIDE RESEARCH RECORD")):
                     continue
                 revisits.add(pid)
             else:
@@ -128,7 +129,10 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log):
         # Keep even text-only skips eligible for a second opinion with images and search.
         potential = max(level / 3, .35 if attached_images(item) else .1)
         pool.append(score(item, pace[pid], now, horizon, fit, potential, potential, potential))
-    top = sorted(pool, key=lambda r: r["score"], reverse=True)[:20]
+    def priority(row):
+        return (now - visible[row["post"]].post.created_at.timestamp() < 86400, row["score"])
+
+    top = sorted(pool, key=priority, reverse=True)[:20]
     pending = [visible[r["post"]] for r in top if r["post"] not in cached]
     with ThreadPoolExecutor(max_workers=3) as workers:
         jobs = [workers.submit(probe_batch, pending[i:i+4], model, log) for i in range(0, len(pending), 4)]
@@ -152,7 +156,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log):
                 ranked.append(row)
         elif cached[pid]["issue"] and cached[pid]["evidence"]:
             ranked.append(score(visible[pid], pace[pid], now, horizon, fit, **cached[pid]))
-    ranked.sort(key=lambda r: r["score"], reverse=True)
+    ranked.sort(key=priority, reverse=True)
     record(log, event="quota_crh_ranking", visible=len(visible), eligible=len(pool),
            shortlisted=len(top), ranked=ranked)
     return [visible[r["post"]] for r in ranked]

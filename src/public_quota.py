@@ -65,6 +65,8 @@ GUIDE = (
 def post_age_limit(db, default=HORIZON):
     row = db.execute("SELECT value FROM state WHERE key='public_max_post_age_hours'").fetchone()
     hours = json.loads(row[0]) if row else None
+    if default == HORIZON and hours and hours > 24:
+        return min(36, hours) * 3600
     return min(default, hours * 3600) if hours and hours > 0 else default
 
 
@@ -775,10 +777,13 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     listed = [*posts, *(p for p in extra_posts if p.post.post_id not in head_ids)]
     pace = None
     wide = bool(getattr(args, "public_research_on_quota", False) and remaining > 0)
-    if horizon <= 24 * 3600:
+    if wide or horizon <= HORIZON:
         now = time.time()
         rising_posts.observe(db, extra_posts, now)
         pace = rising_posts.measure(db, listed, now, horizon)
+    if horizon > HORIZON:
+        listed = [p for p in listed if rising_posts.fresh(p, now, HORIZON) or (
+            wide and pace[p.post.post_id].state == "rising" and pace[p.post.post_id].per_hour >= 1000)]
     pool = candidates(
         db, listed, research_model or args.model, now, args.log,
         prepare_for=prepare_for, pace=pace, wide=wide,
