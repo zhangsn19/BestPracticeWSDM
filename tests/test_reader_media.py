@@ -12,6 +12,12 @@ from validate_reader_verifier import ARMS, summarize
 
 
 class ReaderMediaTests(TestCase):
+    def test_flagged_source_has_no_model_attachment(self):
+        page = {"data": [{"id": "1", "possibly_sensitive": True, "attachments": {"media_keys": ["v"]}}],
+                "includes": {"media": [{"media_key": "v", "type": "photo", "url": "https://pbs.twimg.com/photo"}]}}
+        with patch.dict("os.environ", NOTE_WRITER_SKIP_SENSITIVE="1"):
+            self.assertEqual(original_media({"1"}, [page]), {"1": ("possibly_sensitive", ())})
+
     def test_exact_attachment_join_uses_posters_and_public_photo_urls(self):
         lookup = {
             "data": [

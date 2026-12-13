@@ -3,6 +3,7 @@ from typing import Dict, List
 from urllib.parse import urlencode
 
 from cnapi.xurl_util import run_xurl
+from cnapi.sensitivity import skip_sensitive
 
 from data_models import Media, Post, PostWithContext, UnavailableReference
 
@@ -27,7 +28,7 @@ def _fetch_posts_eligible_for_notes(
         "/2/notes/search/posts_eligible_for_notes"
         f"?test_mode={'true' if test_mode else 'false'}"
         f"&max_results={max_results}"
-        "&tweet.fields=author_id,created_at,public_metrics,referenced_tweets,media_metadata,note_tweet,note_request_suggestions,suggested_source_links_with_counts"
+        "&tweet.fields=author_id,created_at,public_metrics,possibly_sensitive,referenced_tweets,media_metadata,note_tweet,note_request_suggestions,suggested_source_links_with_counts"
         f"{',entities' if include_link_entities else ''}"
         f"&expansions={expansions}"
         "&media.fields=alt_text,duration_ms,height,media_key,preview_image_url,public_metrics,type,url,width,variants"
@@ -98,6 +99,11 @@ def _parse_posts_eligible_response(resp: Dict) -> List[PostWithContext]:
 
     posts: List[Post] = []
     for item in resp.get("data", []):
+        if skip_sensitive(item) or any(
+            skip_sensitive(posts_by_id.get(ref["id"], {}))
+            for ref in item.get("referenced_tweets", [])
+        ):
+            continue
         post = _parse_individual_post(item, media_by_key, users)
 
         # What people who requested a note on this post suggested. These are un-vetted user input.
@@ -172,7 +178,7 @@ def get_original_for_review(post_id: str) -> PostWithContext | None:
     """Read the full current original with its attached media and quoted/replied-to context."""
     query = urlencode({
         "ids": post_id,
-        "tweet.fields": "author_id,created_at,attachments,referenced_tweets,note_tweet",
+        "tweet.fields": "author_id,created_at,attachments,possibly_sensitive,referenced_tweets,note_tweet",
         "expansions": "attachments.media_keys,referenced_tweets.id,referenced_tweets.id.attachments.media_keys",
         "media.fields": "height,media_key,preview_image_url,type,url,width",
     })

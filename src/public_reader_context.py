@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from dotenv import load_dotenv
 
 from cnapi.xurl_util import run_xurl
+from cnapi.sensitivity import skip_sensitive
 from data_models import Media
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.write_note import labeled_images
@@ -80,7 +81,7 @@ def lookup(ids):
     for i in range(0, len(ordered), 100):
         q = {
             "ids": ",".join(ordered[i : i + 100]),
-            "tweet.fields": "attachments,referenced_tweets,note_tweet,edit_history_tweet_ids,withheld",
+            "tweet.fields": "attachments,referenced_tweets,note_tweet,edit_history_tweet_ids,withheld,possibly_sensitive",
             "expansions": "attachments.media_keys,referenced_tweets.id,referenced_tweets.id.attachments.media_keys",
             "media.fields": "media_key,type,url,preview_image_url",
         }
@@ -114,7 +115,9 @@ def views(saved, ids):
             pid = p["id"]
             if pid not in ids or pid in by_post:
                 raise ValueError("Unexpected post in X response")
-            if not usable(p):
+            if not usable(p) or skip_sensitive(p) or any(
+                skip_sensitive(parents.get(ref["id"], {})) for ref in p.get("referenced_tweets", [])
+            ):
                 continue
             related = [("author_text", p)]
             for ref in p.get("referenced_tweets", []):

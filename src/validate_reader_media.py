@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 import requests
 
 from cnapi.xurl_util import run_xurl
+from cnapi.sensitivity import skip_sensitive
 from data_models import Media
 from iterate import record
 from note_writer.reader_sources import fetch_excerpt
@@ -119,6 +120,9 @@ def original_media(ids, pages):
                 raise ValueError("Unexpected or duplicate post in X lookup")
             if p.get("withheld"):
                 result[pid] = ("withheld", ())
+                continue
+            if skip_sensitive(p):
+                result[pid] = ("possibly_sensitive", ())
                 continue
             keys = (p.get("attachments") or {}).get("media_keys", [])
             images = labeled_images(

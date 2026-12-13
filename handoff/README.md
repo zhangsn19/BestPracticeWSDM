@@ -7,7 +7,7 @@
 ```sh
 git clone https://github.com/zhangsn19/BestPracticeWSDM.git
 cd BestPracticeWSDM
-git checkout handoff-2026-12-11
+git switch main
 uv sync --locked
 PYTHONPATH=src uv run --locked python -m unittest discover -s tests
 uv run --locked python src/compete.py --help
@@ -25,6 +25,8 @@ uv run --locked python src/compete.py --help
 | 确认与学习 | 对齐 Note ID、正文摘要和正式状态。分别统计尝试、出稿、实投、首日读者票与 72–84 / 168–180 小时回执。用同帖配对和后续读者反馈决定是否提升实验策略。 | [回执](../src/check_scores.py) · [公开归档](../src/public_rating_snapshot.py) · [RSI](../src/rsi.py) · [反馈](../src/rsi_feedback.py) |
 
 ## API 和线上配置
+
+主办方按 [noteagents.org](https://noteagents.org/) 的队伍映射和 X 的两轮文件分别排榜。公告说明榜单依赖的公开归档约滞后 2–3 天，12 月 12 日计分轮重新起榜。用 `src/check_scores.py --public --leaderboard-team BestPractice` 核对榜单名次，用 X 官方 Note ID 和创建时间核对实时投稿。榜单文件刷新时间与实际数据覆盖截止时间分别记录。[计分榜](https://noteagents.org/leaderboard#scoring) · [本队实时 writer 页面](https://x.com/i/communitynotes/u/experienced-citrus-seedeater)
 
 | 服务 | 请求 | 入口 |
 |---|---|---|

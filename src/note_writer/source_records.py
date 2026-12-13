@@ -12,6 +12,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import requests
 
 from cnapi.xurl_util import run_xurl
+from cnapi.sensitivity import skip_sensitive
 from note_writer.reader_sources import cited_statuses, status_id
 from public_source_index import tokens
 from source_history import URL
@@ -228,7 +229,7 @@ def x_texts(ids, *, include_profile=False):
         query = urlencode(
             {
                 "ids": ",".join(batch),
-                "tweet.fields": "author_id,created_at,note_tweet,withheld",
+                "tweet.fields": "author_id,created_at,note_tweet,withheld,possibly_sensitive",
                 "expansions": "author_id",
                 "user.fields": "username,description"
                 if include_profile
@@ -246,7 +247,7 @@ def x_texts(ids, *, include_profile=False):
             if pid not in batch or pid in found:
                 raise ValueError("Unexpected source post ID from X")
             text = (post.get("note_tweet") or {}).get("text") or post.get("text")
-            if text and not post.get("withheld"):
+            if text and not post.get("withheld") and not skip_sensitive(post):
                 author = authors.get(post.get("author_id"), {})
                 found[pid] = {
                     "author": author.get("username"),

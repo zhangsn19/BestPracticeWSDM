@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 from authored_links import SHORT_URL, destinations
 from cnapi.get_api_eligible_posts import get_public_page
 from cnapi.xurl_util import run_xurl
+from cnapi.sensitivity import skip_sensitive
 from data_models import PostWithContext
 from note_writer.reader_sources import status_id
 from public_fresh_reach import FRESH, HIGH
@@ -30,7 +31,7 @@ from retry_yield import read_events
 from rsi import ResearchStrategy, latest_trial, tally
 from train_public_post_priority import original_inputs
 
-FIELDS = "author_id,referenced_tweets,edit_history_tweet_ids,entities,note_tweet,withheld,created_at"
+FIELDS = "author_id,referenced_tweets,edit_history_tweet_ids,entities,note_tweet,withheld,created_at,possibly_sensitive"
 SCREEN = (
     "Choose one URL from the direct replies worth opening to resolve a specific material factual "
     "question in this original. A correction, an author's own specific clarification, or an "
@@ -53,6 +54,7 @@ def reply_records(rows, target, author, until, route):
             or int(rid) <= int(target)
             or snowflake_timestamp(rid) >= until
             or row.get("withheld")
+            or skip_sensitive(row)
             or row.get("edit_history_tweet_ids") != [rid]
             or not any(
                 ref.get("type") == "replied_to" and ref.get("id") == target

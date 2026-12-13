@@ -12,11 +12,29 @@ import rsi
 from cnapi.get_api_eligible_posts import (
     _parse_posts_eligible_response,
     get_eligible_page,
+    get_original_for_review,
 )
 from data_models import ProposedMisleadingNote
 
 
 class AuthorContextTests(TestCase):
+    @patch("cnapi.get_api_eligible_posts.run_xurl")
+    def test_flagged_original_or_reference_is_filtered_and_page_cursor_survives(self, api):
+        row = {"id": "1", "author_id": "a", "text": "Example", "created_at": "2026-12-12T00:00:00Z"}
+        flagged = dict(row, possibly_sensitive=True)
+        raw = {"data": [flagged, dict(row, id="2", referenced_tweets=[{"type": "quoted", "id": "1"}]),
+                        dict(row, id="3", referenced_tweets=[{"type": "replied_to", "id": "1"}])],
+               "includes": {"tweets": [flagged]}, "meta": {"next_token": "more"}}
+        api.return_value = raw
+        with patch.dict("os.environ", NOTE_WRITER_SKIP_SENSITIVE="1"):
+            self.assertEqual(get_eligible_page(100, test_mode=False), ([], "more"))
+            self.assertIn("possibly_sensitive", api.call_args.args[0][1])
+            self.assertIsNone(get_original_for_review("2"))
+            self.assertIn("possibly_sensitive", api.call_args.args[0][1])
+            self.assertEqual(len(_parse_posts_eligible_response({"data": [row, dict(row, id="4", possibly_sensitive=False)]})), 2)
+        with patch.dict("os.environ", NOTE_WRITER_SKIP_SENSITIVE="0"):
+            self.assertEqual(len(_parse_posts_eligible_response(raw)), 3)
+
     @patch("cnapi.get_api_eligible_posts.run_xurl")
     def test_join_original_and_quoted_authors_without_changing_control(self, api):
         raw = {

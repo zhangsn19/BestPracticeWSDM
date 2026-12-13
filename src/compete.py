@@ -1254,6 +1254,16 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
     reviews = {}
     if getattr(args, "public_source_review", False) and not args.public_corpus and now < END:
         reviews = public_source_review.candidates(db, args.model, now)
+    horizon = public_quota.post_age_limit(db, default=8 * 3600)
+    if horizon < 8 * 3600:
+        # Deferred experiments use an eight-hour intake. Fetch only originals that
+        # could still enter this deployment's narrower publishing window.
+        missing.difference_update(pid for (pid,) in db.execute(
+            """SELECT post FROM public_feed_impressions WHERE created<=?
+               AND post IN (SELECT value FROM json_each(?))""",
+            (now - horizon, json.dumps(sorted(missing))),
+        ))
+        reviews = {pid: p for pid, p in reviews.items() if now - horizon < p.created <= now}
     optional = {pid: p for pid, p in reviews.items()
                 if p.arm is None and pid not in missing and pid not in listed}
     misses = {pid: entry for pid, entry in misses.items() if pid in optional}
@@ -1276,7 +1286,10 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
     while cursor and cursor not in scanned and len(scanned) < 2 and due:
         scanned.add(cursor)
         try:
+            requested_cursor = cursor
             extra, cursor = get_public_page(page_size, cursor)
+            if len(scanned) == 1 and getattr(args, "public_research_on_quota", False):
+                args.public_followup_page = (requested_cursor, page_size, time.time(), extra)
         except Exception as exc:  # noqa: BLE001 -- primary-page service continues on optional fetch failure
             status, error = http_status(exc), type(exc).__name__
             if status == 429:
@@ -1306,6 +1319,7 @@ def recover_deferred_public_posts(db, args, head, cursor, page_size):
 
 
 def fetch(db, args):
+    args.public_followup_page = None
     if args.publish_when_admitted and (
         setting(db, "admitted", False) or time.time() >= setting(db, "next_probe", 0)
     ):

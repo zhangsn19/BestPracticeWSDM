@@ -478,7 +478,14 @@ def next_page_candidates(db, args, cursor, now):
     if saved and now < float(saved[0]):
         return []
     try:
-        posts, _ = get_public_page(getattr(args, "public_page_size", None) or args.posts, cursor)
+        size = getattr(args, "public_page_size", None) or args.posts
+        page = getattr(args, "public_followup_page", None)
+        reused = bool(page and page[:2] == (cursor, size) and 0 <= now - page[2] <= 30)
+        if reused:
+            posts = page[3]
+            args.public_followup_page = None
+        else:
+            posts, _ = get_public_page(size, cursor)
     except Exception as exc:  # noqa: BLE001 -- continue with the head on a follow-up page failure
         posts = []
         delay = 900
@@ -487,7 +494,7 @@ def next_page_candidates(db, args, cursor, now):
         delay = 30 if getattr(args, "public_research_on_quota", False) else 300
         horizon = post_age_limit(db)
         posts = [p for p in posts if 0 <= now - p.post.created_at.timestamp() < horizon]
-        record(args.log, event="public_quota_next_page", within_horizon=len(posts))
+        record(args.log, event="public_quota_next_page", within_horizon=len(posts), reused_page=reused)
     with db:
         db.execute("INSERT OR REPLACE INTO state VALUES('next_public_quota_page',?)", (str(now + delay),))
     return posts

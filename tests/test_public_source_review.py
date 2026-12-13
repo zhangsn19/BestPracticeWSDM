@@ -64,6 +64,33 @@ class SourceReviewTests(TestCase):
                 db or self.db, self.args, list(head), "second", 100
             )
 
+    @patch("compete.get_public_page")
+    def test_off_head_review_obeys_four_hour_publication_deadline(self, feed):
+        compete.save(self.db, "public_max_post_age_hours", 4)
+        self.insert("expired", age=4 * 3600)
+        self.lookup(0)
+        feed.assert_not_called()
+        fresh = self.insert("young", age=3 * 3600)
+        feed.return_value = ([fresh], None)
+        self.assertEqual(self.lookup(0), [fresh])
+        feed.assert_called_once()
+
+    def test_quota_ranking_reuses_only_the_same_recent_followup_page(self):
+        young = self.insert("young")
+        self.args.public_research_on_quota = True
+        self.args.posts = 100
+        with patch("compete.get_public_page", return_value=([young], None)) as recovered:
+            self.assertEqual(self.lookup(0), [young])
+            recovered.assert_called_once()
+        cached = self.args.public_followup_page
+        for cursor, age, expected in (("second", 5, [young]), ("different", 5, []), ("second", 31, [])):
+            with self.subTest(cursor=cursor, age=age), patch("public_quota.get_public_page", return_value=([], None)) as api:
+                self.args.public_followup_page = cached
+                compete.save(self.db, "next_public_quota_page", 0)
+                self.assertEqual(compete.public_quota.next_page_candidates(
+                    self.db, self.args, cursor, self.now + age), expected)
+                self.assertEqual(api.call_count, int(not expected))
+
     @patch("compete.get_public_page", return_value=([], None))
     def test_off_head_misses_space_optional_checks_until_last_five_minutes(self, feed):
         post = self.insert("old", age=review.LIMIT - 1200)
