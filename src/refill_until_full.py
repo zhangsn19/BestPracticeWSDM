@@ -148,6 +148,8 @@ while time.time() < compete.END:
                 break
             pages_read += 1
             for ctx in posts:
+                if ctx.unavailable_references or ctx.has_media_attachments:
+                    continue
                 p = ctx.post
                 if 0 <= time.time()-p.created_at.timestamp() < horizon:
                     fields = (
