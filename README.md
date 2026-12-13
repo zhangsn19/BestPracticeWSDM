@@ -2,9 +2,22 @@
 
 [团队交接：API、线上参数、算法与离线测试](handoff/README.md)
 
+## Team takeaways
+
+This repository includes a Chinese-language [takeaways and RSI review](TAKEAWAYS.md). It records lessons from qualification, public submissions, citation audits, reader ratings, peer comparisons and quota operations.
+
+- Select a post only when there is a concrete, material claim that a reliable record can resolve. A source that is relevant to the topic is not enough.
+- Preserve the original wording, attribution, units, dates, scope and uncertainty. Correct the smallest supported claim and do not infer a broader conclusion from the same evidence.
+- Prefer text-only contexts for the automatic pool. If an image, video, GIF or quoted attachment determines the meaning, inspect the full attachment and its surrounding context before drafting.
+- Rank candidates using both expected reader participation and expected CRH, then keep evidence and necessity gates independent. Heat, language and age are signals to measure, not guarantees.
+- Recheck the exact post, citations and draft after quota opens. Record official Note IDs and report CRH, NMR, CRNH and unknown outcomes with their observation window and denominator.
+- Promote an RSI change only after a blinded, disjoint comparison has mature outcomes. A higher offline approval count or a single Helpful Note does not establish an online gain.
+
+The software can run an automatic publishing loop, while the team's documented operating procedure keeps a fresh final review before each live submission. See [TAKEAWAYS.md](TAKEAWAYS.md) for the evidence and examples.
+
 ## Team writer
 
-Qualification is the first milestone. As soon as X opens the account's public contest feed, the running writer switches to publishing eligible, verified notes and continues through the scoring period. An official public Note ID confirms the first submission. The team tracks scoring-period CRH volume and the share of attempted posts, drafted posts and submitted notes that reach CRH. The organizers' leaderboard determines the final result.
+Qualification is the first milestone. Once X opens the account's public contest feed, the writer can publish eligible, verified notes through the scoring period. An official public Note ID confirms a submission. The team tracks scoring-period CRH volume and the share of attempted posts, drafted posts and submitted notes that reach CRH. The organizers' leaderboard determines the final result.
 
 The competition process runs `src/compete.py`. It checks candidate posts against cited sources, evaluates drafts with X, and reconciles submitted notes with official receipts. Its RSI experiments compare two research strategies on the same posts and track official quality per submission, per drafted post and per candidate. The skill and operating notes describe the promotion criteria. [RSI skill](.agents/skills/note-writer-rsi/SKILL.md) · [Operating notes](ITERATION.md) · [Contest rules](https://wsdmcup2027.github.io/)
 
