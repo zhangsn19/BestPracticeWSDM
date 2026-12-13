@@ -28,6 +28,8 @@ uv run --locked python src/compete.py --help
 
 主办方按 [noteagents.org](https://noteagents.org/) 的队伍映射和 X 的两轮文件分别排榜。公告说明榜单依赖的公开归档约滞后 2–3 天，12 月 12 日计分轮重新起榜。用 `src/check_scores.py --public --leaderboard-team BestPractice` 核对榜单名次，用 X 官方 Note ID 和创建时间核对实时投稿。榜单文件刷新时间与实际数据覆盖截止时间分别记录。[计分榜](https://noteagents.org/leaderboard#scoring) · [本队实时 writer 页面](https://x.com/i/communitynotes/u/experienced-citrus-seedeater)
 
+本队与 RiskRadar、Luminker、MGBoost、JuiceLab 的同窗投稿延迟、Helpful 数与分母，以及可复核的单位换算实例，见[同行投稿速度与核证](reports/同行投稿速度与核证-2026-12-13.md)。
+
 | 服务 | 请求 | 入口 |
 |---|---|---|
 | X 候选与原帖 | GET `/2/notes/search/posts_eligible_for_notes`、GET `/2/tweets` | [读取和解析](../src/cnapi/get_api_eligible_posts.py) |

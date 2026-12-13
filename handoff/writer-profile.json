@@ -1,6 +1,6 @@
 {
-  "captured_utc": "2026-12-11T07:20:12+00:00",
-  "writer_source_commit": "b216ca1bb7b8a30f2123546d0bd98999f290f341",
+  "captured_utc": "2026-12-13T00:16:49+00:00",
+  "writer_source_commit": "be6175d6306fe6b0a7b47c4ee73876d4851153c8",
   "entrypoint": "src/compete.py",
   "model_api_base": "https://api.gpt.ge/v1",
   "x_auth_mode": "oauth1",
@@ -23,6 +23,8 @@
     "--publish-when-admitted",
     "--public-quota-fill",
     "--public-research-on-quota",
+    "--public-max-post-age-hours",
+    "4",
     "--public-quota-model",
     "gpt-6.2-sol",
     "--public-post-priority",
@@ -37,17 +39,31 @@
     "--public-scope-publisher",
     "punchbowl.news",
     "--public-review-publisher",
+    "help.netflix.com",
+    "--public-review-publisher",
+    "www.thaipbs.or.th",
+    "--public-review-publisher",
+    "trumpwhitehouse.archives.gov",
+    "--public-review-publisher",
     "www.nbcsports.com",
     "--public-review-publisher",
     "support.discord.com",
     "--public-review-publisher",
     "clerk.house.gov",
     "--public-review-publisher",
+    "ohss.dhs.gov",
+    "--public-review-publisher",
+    "www.antifakenewscenter.com",
+    "--public-review-publisher",
+    "www.gov.ca.gov",
+    "--public-review-publisher",
     "www.cancer.gov",
     "--public-review-publisher",
     "newsdig.tbs.co.jp",
     "--public-review-publisher",
     "pmc.ncbi.nlm.nih.gov",
+    "--public-review-publisher",
+    "arxiv.org",
     "--public-type-study",
     ".agents/skills/note-writer-rsi/references/reader-fit-2026-12-06.json",
     "--public-image-query-replay",
@@ -230,5 +246,9 @@
       "dimension": "instruction",
       "seed": "independent_corroboration_v1"
     }
-  ]
+  ],
+  "sensitive_post_filter": {
+    "environment": "NOTE_WRITER_SKIP_SENSITIVE",
+    "default": "1"
+  }
 }
