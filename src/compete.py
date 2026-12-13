@@ -1095,7 +1095,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         # remain 'sending' and are reconciled by sync(); never blindly repeat a POST.
         problem = exc if isinstance(exc, SubmissionError) else None
         details = {"problem_type": problem.problem} if problem and problem.problem else {}
-        if problem and status == 403:
+        if problem and status in (400, 403):
             details.update(provider_messages=problem.messages, provider_codes=problem.codes)
         try_other_draft = False
         if status in (401, 403, 429):
