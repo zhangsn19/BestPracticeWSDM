@@ -35,7 +35,7 @@ class SubmissionError(RuntimeError):
             self.retry_at = retry_time(wait_headers)
         # The generic not-authorized-for-resource problem can also indicate an account allowlist.
         self.post_specific = (
-            status == 403
+            status in (400, 403)
             and any(
                 message.removeprefix("Failed to create a note. ") in (POST_INELIGIBLE, POST_NOTE_LIMIT)
                 for message in self.messages
