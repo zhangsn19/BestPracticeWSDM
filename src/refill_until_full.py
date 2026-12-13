@@ -178,7 +178,10 @@ while time.time() < compete.END:
         )
         with_source_leads = [
             pid for pid in by_reach
-            if any(source.get("url") for source in unseen[pid][4])
+            if any(
+                source.get("url") and f"/status/{pid}" not in source["url"]
+                for source in unseen[pid][4]
+            )
         ][:10]
         candidate_ids = list(dict.fromkeys(newest + with_source_leads + by_reach))[:45]
         top = {pid: unseen[pid] for pid in candidate_ids}
