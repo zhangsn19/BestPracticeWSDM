@@ -1807,6 +1807,14 @@ def batch(db, args):
                    reason="waiting_for_capacity_or_retry")
             due = setting(db, "public_quota_snapshot", {}).get("next_check", time.time() + 30)
             return max(1, min(30, due - time.time()))
+        if searched:
+            no_note_needed = {
+                post_id for (post_id,) in db.execute(
+                    "SELECT post FROM public_quota_candidates WHERE last_attempt>=? AND outcome=?",
+                    (feed_at, "NO NOTE NEEDED"),
+                )
+            }
+            posts = [post for post in posts if post.post.post_id not in no_note_needed]
         # Research one alternate in parallel when a candidate may fail review.
         # The send gate still rechecks X quota and the exact draft.
         args = copy(args)
