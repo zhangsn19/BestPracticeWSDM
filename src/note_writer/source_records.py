@@ -139,6 +139,23 @@ def _json_record_passages(value):
                 yield from _json_record_passages(item)
 
 
+def _indexed_abstract(payload):
+    index = payload.get("abstract_inverted_index") if isinstance(payload, dict) else None
+    if not isinstance(index, dict):
+        return None
+    words = {}
+    for word, positions in index.items():
+        if not word or not isinstance(positions, list):
+            return None
+        for position in positions:
+            if type(position) is not int or position < 0 or position in words:
+                return None
+            words[position] = word
+    if words and min(words) == 0 and max(words) == len(words) - 1:
+        return " ".join(words[position] for position in range(len(words)))
+    return None
+
+
 def publisher_text(url, hosts):
     current = url
     for _ in range(4):
@@ -178,8 +195,11 @@ def publisher_text(url, hosts):
                         # Some public statistics feeds wrap JSON even without a callback.
                         payload = json.loads(document.rstrip()[1:-1])
                         return "available", list(_json_record_passages(payload))
-                    else:
-                        json.loads(document)
+                    payload = json.loads(document)
+                    if dest.hostname == "api.openalex.org":
+                        abstract = _indexed_abstract(payload)
+                        if abstract:
+                            return "available", [payload.get("title") or "", abstract]
                     return "available", [document]
                 if "html" not in content_type:
                     return "non_html", []

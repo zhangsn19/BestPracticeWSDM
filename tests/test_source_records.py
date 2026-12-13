@@ -119,6 +119,21 @@ class SourceRecordTests(TestCase):
         response.iter_content.return_value = [b" " * 24001]
         self.assertEqual(publisher_text(C, {"example.org"}), ("json_too_large", []))
 
+    @patch("note_writer.source_records.requests.get")
+    def test_openalex_abstract_restores_repeated_words_in_position_order(self, get):
+        response = get.return_value.__enter__.return_value
+        response.is_redirect = False
+        response.status_code = 200
+        response.headers = {"Content-Type": "application/json"}
+        url = "https://api.openalex.org/works/W123"
+        response.iter_content.return_value = [
+            b'{"title":"Income","abstract_inverted_index":{"rose.":[3],"Income":[0,2],"fell.":[1]}}'
+        ]
+        self.assertEqual(
+            publisher_text(url, {"api.openalex.org"}),
+            ("available", ["Income", "Income fell. Income rose."]),
+        )
+
     @patch("note_writer.source_records.run_xurl")
     def test_official_api_uses_returned_author_and_long_text_ignores_withheld(
         self, run
