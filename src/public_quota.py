@@ -66,6 +66,14 @@ def post_age_limit(db, default=HORIZON):
     return min(default, hours * 3600) if hours and hours > 0 else default
 
 
+def regular_post_age_limit(db):
+    """Use the configured public horizon, or the legacy default when unset."""
+    configured = db.execute(
+        "SELECT 1 FROM state WHERE key='public_max_post_age_hours'"
+    ).fetchone()
+    return post_age_limit(db) if configured else 8 * 3600
+
+
 def measured_impression_rates(db, impressions, now):
     """Compare the current counters with their first observed values on the same posts."""
     if not impressions:
@@ -587,7 +595,7 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     if not best and leads and (open_quota_fallback or prepare_for is not None or db.execute(
         """SELECT 1 FROM submissions WHERE mode='public' AND stage='ready' AND retry_at>0
            AND created > ? - CASE WHEN arm=? THEN ? ELSE ? END LIMIT 1""",
-        (now, ARM, horizon, min(horizon, 8*3600)),
+        (now, ARM, horizon, regular_post_age_limit(db)),
     ).fetchone()):
         # Use spare research capacity once stronger candidates have been exhausted.
         # Reader suggestions are leads. The usual citation and necessity checks apply.
@@ -683,7 +691,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
             return 0
         if db.execute("""SELECT 1 FROM submissions WHERE mode='public' AND stage='ready' AND retry_at=0
                          AND created + CASE WHEN arm=? THEN ? ELSE ? END > ? LIMIT 1""",
-                      (ARM, horizon, min(horizon, 8*3600), prepare_for)).fetchone():
+                      (ARM, horizon, regular_post_age_limit(db), prepare_for)).fetchone():
             return 0
         budget = 1
     serving = rsi.latest_trial(db, args.model, "public")

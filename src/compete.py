@@ -939,7 +939,7 @@ def next_ready_draft(db, mode, now, *, screening=False, release=0, selected_post
                     created DESC, post LIMIT 1""",
         {"mode": mode, "now": now, "screening": screening, "release": release, "selected_post": selected_post,
          "quota_arm": public_quota.ARM, "horizon": public_quota.post_age_limit(db),
-         "regular_horizon": public_quota.post_age_limit(db, 8 * 3600), "pilot": public_precheck_pilot.ARM},
+         "regular_horizon": public_quota.regular_post_age_limit(db), "pilot": public_precheck_pilot.ARM},
     ).fetchone()
 
 
@@ -948,7 +948,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
     now = time.time()
     if mode == "public":
         quota_horizon = public_quota.post_age_limit(db)
-        regular_horizon = public_quota.post_age_limit(db, 8 * 3600)
+        regular_horizon = public_quota.regular_post_age_limit(db)
         with db:
             db.execute("""UPDATE submissions SET stage='expired',body=NULL WHERE mode='public'
                           AND stage='ready' AND (created IS NULL OR created>? OR
@@ -1841,7 +1841,7 @@ def batch(db, args):
             continue
         if (
             mode == "public"
-            and post.post.created_at.timestamp() <= time.time() - 8 * 3600
+            and post.post.created_at.timestamp() <= time.time() - public_quota.regular_post_age_limit(db)
         ):
             continue
         candidates[post.post.post_id] = post

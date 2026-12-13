@@ -103,7 +103,7 @@ while time.time() < compete.END:
                 """SELECT 1 FROM submissions WHERE mode='public' AND
                    (stage='sending' OR (stage='ready' AND coalesce(retry_at,0)<=?
                     AND created>? - CASE WHEN arm=? THEN ? ELSE ? END)) LIMIT 1""",
-                (now, now, quota.ARM, horizon, min(horizon, 8*3600)),
+                (now, now, quota.ARM, horizon, quota.regular_post_age_limit(db)),
             ).fetchone()
             prior_posts = dict(db.execute(
                 """SELECT post, CASE WHEN stage='rejected' AND send_attempted=0
