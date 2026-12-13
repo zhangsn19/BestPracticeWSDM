@@ -96,6 +96,11 @@ policy_id = sha256(json.dumps([policy, screening_prompt, research_model, screeni
 schema = {'type':'object','properties':{'ids':{'type':'array','items':{'type':'string'}}},
           'required':['ids'],'additionalProperties':False}
 screened = {}
+if log.exists():
+    for line in log.read_text().splitlines():
+        event = json.loads(line)
+        if event.get("event") == "public_refill_screen" and event.get("policy_id") == policy_id:
+            screened.update(event.get("screened_context_digests", {}))
 last_empty_scan = 0.0
 while time.time() < compete.END:
     phase = "quota"
@@ -163,12 +168,12 @@ while time.time() < compete.END:
                 break
             visited_cursors.add(cursor)
         screening_keys = {
-            pid: (
+            pid: sha256(json.dumps((
                 evidence_digest(fields),
                 screening_context[pid]["text"],
                 screening_context[pid]["quote"],
                 screening_context[pid]["reply_to"],
-            )
+            ), ensure_ascii=False).encode()).hexdigest()
             for pid, fields in pool.items()
         }
         unseen = {
@@ -224,14 +229,16 @@ while time.time() < compete.END:
         )
         ids = [pid for pid in dict.fromkeys(picks['ids']) if pid in top][:4]
         shortlisted = set(ids)
-        screened.update(
-            (pid, screening_keys[pid]) for pid in top
+        screened_context_digests = {
+            pid: screening_keys[pid] for pid in top
             if pid not in shortlisted
-        )
+        }
+        screened.update(screened_context_digests)
         compete.record(
             log, event="public_refill_screen", screened=len(top),
             shortlisted=len(ids), source_leads=len(with_source_leads),
             shortlisted_with_source_leads=len(shortlisted.intersection(with_source_leads)),
+            policy_id=policy_id, screened_context_digests=screened_context_digests,
         )
         phase = "evidence_and_review"
         for pid in ids:
