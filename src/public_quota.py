@@ -49,6 +49,9 @@ EXPIRED_DRAFT = """stage='expired' AND note_id IS NULL AND receipt_digest IS NUL
 GUIDE = (
     "Prioritize a direct, checkable correction. For a reused image, identify its actual event, date or place. "
     "For a number, statement or roster, find the original document and supply the exact relevant value or words. "
+    "For a numerical error, show the operation and units. For an identity or policy claim, "
+    "match the specific account, item or legal category to the original profile or published rule. "
+    "Include the decisive passage or value in the correction. "
     "For a specific allegation, find evidence about that allegation: an overview that omits it is insufficient. "
     "If a source investigated it but could only establish part of it, give that finding and its limits. "
     "Include what a reader needs to understand the discrepancy. Write for the language of the original. "
@@ -571,7 +574,7 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
                 -attempts,
                 bool(c.suggested_source_links_with_counts),
                 open_quota_fallback and age < 4 * 3600,
-                impression_rates.get(pid, 0) if age < 4 * 3600 else 0,
+                impression_rates.get(pid, 0) if age < 8 * 3600 else 0,
                 impressions,
                 c.post.created_at.timestamp(),
                 pid,

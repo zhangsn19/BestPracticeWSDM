@@ -130,7 +130,7 @@ while time.time() < compete.END:
         newest = sorted(unseen, key=created_at.__getitem__, reverse=True)[:20]
         now = time.time()
         rates = {}
-        if horizon <= 4 * 3600 and unseen:
+        if horizon <= 8 * 3600 and unseen:
             with sqlite3.connect('file:.run/competition.sqlite3?mode=ro', uri=True) as db:
                 rates = quota.measured_impression_rates(
                     db, {pid: fields[0] for pid, fields in unseen.items()}, now
