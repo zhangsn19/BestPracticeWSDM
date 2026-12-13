@@ -44,6 +44,7 @@ import public_source_review
 import public_slot_priority
 import public_type_shadow
 import qualification_gate
+import receipt_audit
 import quality
 import replay_recheck
 import research_plan
@@ -293,6 +294,8 @@ def sync(db, log, mode):
             )
             if mode == "test":
                 qualification_gate.observe(db, note, str(post))
+    if mode == "public":
+        receipt_audit.run(db, log, notes=notes, hosts=setting(db, "public_review_publisher_hosts", []))
     recent = sorted(notes, key=lambda n: int(n["id"]), reverse=True)[:50]
     for note in recent:
         for item in _evaluation_outcomes(note):
@@ -1160,6 +1163,8 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         generation=row["generation"],
         arm=row["arm"],
     )
+    if mode == "public":
+        receipt_audit.run(db, log, note_id=note_id, hosts=setting(db, "public_review_publisher_hosts", []))
     if quota_driven:
         return min(remaining - 1, available)
 

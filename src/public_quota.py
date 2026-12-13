@@ -615,7 +615,7 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     return [visible[item[-1]] for item in ordered]
 
 
-def study(post, log, policy, assess, hosts, model=None):
+def study(post, log, policy, assess, hosts, model=None, *, allow_revision=True):
     claims = Path(log).parent / "quota-research-claims"
     claims.mkdir(parents=True, exist_ok=True)
     key = sha256(str(post.post.post_id).encode()).hexdigest()
@@ -639,7 +639,7 @@ def study(post, log, policy, assess, hosts, model=None):
             "research_model": model,
         }
         try:
-            draft, route = _study_claimed(post, log, policy, assess, hosts, model)
+            draft, route = _study_claimed(post, log, policy, assess, hosts, model, allow_revision=allow_revision)
         except Exception as exc:
             record(log, **result, outcome="error", error=type(exc).__name__)
             raise
@@ -647,9 +647,26 @@ def study(post, log, policy, assess, hosts, model=None):
         return draft, route
 
 
-def _study_claimed(post, log, policy, assess, hosts, model):
+def _study_claimed(post, log, policy, assess, hosts, model, *, allow_revision=True):
     model_args = {"research_model": model, "verification_model": model} if model else {}
     draft = assess(post, log, policy, mode="public", trace_stage=ARM, **model_args)
+    strategy = rsi.ResearchStrategy.decode(policy)
+    if (strategy.separate_research and allow_revision
+            and draft.outcome in {"DRAFT FAILED EVIDENCE CHECK", "DRAFT FAILED FORMAT CHECK", "nonpositive"}):
+        # One revision, still inside the original research lock. Do not retry an abstention.
+        previous = draft
+        if draft.outcome == "nonpositive" and draft.note:
+            draft = assess(post, log, policy, rejected=draft.note, require_changed_text=True,
+                           mode="public", trace_stage=ARM + "_narrow",
+                           revision_hint="State just the directly established fact in the author's language. "
+                           "Preserve uncertainty. Abstain if the post does not need a correction.", **model_args)
+        elif draft.outcome != "nonpositive":
+            revised = replace(strategy, instruction=strategy.instruction +
+                              " Recheck the dated primary record independently. Use one short factual correction "
+                              "and its exact URL. Omit all nonessential claims. If uncertain, abstain.")
+            draft = assess(post, log, revised.encode(), mode="public", trace_stage=ARM + "_recheck", **model_args)
+        record(log, event="public_quota_second_draft", post_id=post.post.post_id,
+               first=previous.outcome, outcome=draft.outcome)
     if draft.outcome not in ("positive", "nonpositive") or not draft.note:
         return draft, None
     note = draft.note
@@ -706,7 +723,8 @@ def repair_withheld(db, args, post, parent, policy, assess, flush, end, model):
                       " Search again, open the full source and write a fresh correction only if every "
                       "claim is directly supported. Abstain if the evidence is insufficient.").encode()
     try:
-        draft, route = study(post, args.log, revised, assess, getattr(args, "public_scope_publisher", ()) or (), model)
+        draft, route = study(post, args.log, revised, assess, getattr(args, "public_scope_publisher", ()) or (),
+                             model, allow_revision=False)
     except Exception as exc:
         record(args.log, **audit, outcome="error", error=type(exc).__name__)
         return
@@ -794,6 +812,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     policy = replace(
         strategy,
         instruction=(strategy.instruction + "\n" + GUIDE).strip(),
+        separate_research=wide or strategy.separate_research,
         use_attached_media=True,
         reader_query=True,
         use_request_suggestions=True,

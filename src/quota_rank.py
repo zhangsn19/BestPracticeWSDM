@@ -4,6 +4,7 @@ import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 import post_cohorts
 from iterate import record
@@ -21,7 +22,7 @@ def history(text, fit):
     return label, rate, min(1, rate / max(2 * mean, 1e-9))
 
 
-def score(item, pace, now, horizon, fit, evidence, issue, clarity):
+def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False):
     p = item.post
     label, rate, prior = history(p.text, fit)
     freshness = max(0, 1 - (now - p.created_at.timestamp()) / horizon)
@@ -29,8 +30,21 @@ def score(item, pace, now, horizon, fit, evidence, issue, clarity):
     if pace.state == "unknown":
         reach *= .25
     leads = bool(item.suggested_source_links_with_counts or reader_suggestions(item))
-    total = 20*prior + 20*evidence + 20*issue + 15*reach + 10*freshness + 10*clarity + 5*leads
+    # Prefer a specific, checkable correction over a high-traffic post with weak evidence.
+    total = 20*prior + 15*evidence + 15*issue + 15*reach + 10*freshness + 10*clarity + 5*leads
+    total += 10 * min(evidence, issue, clarity) if direct else 0
     return dict(post=p.post_id, cluster=label, crh=round(rate, 5), score=round(total, 4))
+
+
+def probe_signals(rating):
+    values = {k: rating[k] / 2 for k in ("evidence", "issue", "clarity")}
+    try:
+        url = urlsplit(rating["record_url"])
+        direct = url.scheme in ("http", "https") and bool(url.hostname and rating["difference"].strip())
+    except ValueError:
+        direct = False
+    # This is a search lead, never accepted as proof by the writer.
+    return dict(values, direct=direct)
 
 
 def probe(batch, model):
@@ -42,6 +56,7 @@ def probe(batch, model):
                               leads=reader_suggestions(item), sources=item.suggested_source_links_with_counts[:3])
         images.extend((f"Item {i}: {label}", url) for label, url in attached_images(item)[:2])
     fields = {k: {"type": "integer", "enum": [0, 1, 2]} for k in ("evidence", "issue", "clarity")}
+    fields.update(record_url={"type": "string"}, difference={"type": "string"})
     ratings = dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
     schema = dict(type="object", properties={k: ratings for k in inputs},
                   required=list(inputs), additionalProperties=False)
@@ -54,8 +69,11 @@ def probe(batch, model):
         "Score evidence accessibility, likelihood of a material factual issue at posting time, "
         "and clarity of a short sourced correction: 0 absent, 1 plausible, 2 strong. "
         "Give issue=0 for clear opinion, humor or accurate reports. A preview cannot establish video content. "
+        "Identify the strongest primary record URL and the exact discrepancy in one sentence per item. "
+        "Use empty strings when unknown. Avoid inferring what happened from a missing mention. "
+        "Resolve the original author's stance, including sarcasm, before scoring the need for context. "
         + json.dumps(inputs), schema, model_override=model, images=tuple(images), search=True, timeout=90)
-    return {p.post.post_id: {k: result[str(i)][k] / 2 for k in fields} for i, p in enumerate(batch)}
+    return {p.post.post_id: probe_signals(result[str(i)]) for i, p in enumerate(batch)}
 
 
 def probe_batch(batch, model, log):
@@ -81,16 +99,30 @@ def probe_batch(batch, model, log):
 
 def shortlist(db, visible, rows, pace, now, horizon, model, log):
     fit = post_cohorts.monthly_fit()
-    db.execute("CREATE TABLE IF NOT EXISTS quota_probe (post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
+    db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe (post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
     cached = {pid: json.loads(data) for pid, data in db.execute(
-        "SELECT post,ratings FROM quota_probe WHERE checked>?", (now - 7200,))}
+        "SELECT post,ratings FROM quota_record_probe WHERE checked>?", (now - 7200,))}
+    revisits = set()
     pool = []
     for pid, item in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
-        if attempts and (outcome != "error" or now-last < min(2700, 300 * 2**min(attempts-1, 4))):
-            continue
+        if attempts:
+            if outcome == "error":
+                if now-last < min(2700, 300 * 2**min(attempts-1, 4)):
+                    continue
+            elif (attempts <= 2 and now-last >= 300 and outcome in {
+                    "DRAFT FAILED EVIDENCE CHECK", "DRAFT FAILED FORMAT CHECK", "NOT ENOUGH EVIDENCE",
+                    "nonpositive", "unverified"}):
+                # Reconsider an unsent post only when a new search identifies a concrete source.
+                checked = db.execute("SELECT checked FROM quota_record_probe WHERE post=?", (pid,)).fetchone()
+                if checked and checked[0] <= last and (attempts >= 2 or now - last < 7200):
+                    continue
+                revisits.add(pid)
+            else:
+                continue
         if pid in cached:
-            if cached[pid]["issue"] and cached[pid]["evidence"]:
+            if (cached[pid]["issue"] and cached[pid]["evidence"]
+                    and (pid not in revisits or cached[pid].get("direct"))):
                 pool.append(score(item, pace[pid], now, horizon, fit, **cached[pid]))
             continue
         # Keep even text-only skips eligible for a second opinion with images and search.
@@ -108,11 +140,13 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log):
                 continue
             cached.update(ratings)
             with db:
-                db.executemany("INSERT OR REPLACE INTO quota_probe VALUES(?,?,?)",
+                db.executemany("INSERT OR REPLACE INTO quota_record_probe VALUES(?,?,?)",
                                [(pid, now, json.dumps(v)) for pid, v in ratings.items()])
     ranked = []
     for row in top:
         pid = row["post"]
+        if pid in revisits and not cached.get(pid, {}).get("direct"):
+            continue
         if pid not in cached:
             if rows.get(pid, (0,))[0] > 0:
                 ranked.append(row)

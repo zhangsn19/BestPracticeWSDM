@@ -80,3 +80,31 @@ class RankingTests(TestCase):
                 result = quota_rank.shortlist(self.db, visible, {}, pace, t, 86400, None, None)
                 self.assertEqual(result, self.posts[1:])
             probe.assert_called_once()
+
+    def test_revisit_needs_fresh_direct_record_and_never_retries_abstention(self):
+        visible = {p.post.post_id: p for p in self.posts}
+        pace = {pid: rising_posts.Pace("unknown", 0, 0) for pid in visible}
+        rows = {"0": (2, "nonpositive", self.now-600, 1), "1": (3, "NO NOTE NEEDED", self.now-600, 1)}
+        rating = dict(evidence=2, issue=2, clarity=2, difference="Different date", record_url="https://example.org/doc")
+        direct = quota_rank.probe_signals(rating)
+        self.assertTrue(direct["direct"])
+        self.assertFalse(quota_rank.probe_signals(dict(rating, record_url=""))["direct"])
+        with patch.object(quota_rank, "probe", return_value={"0": direct}) as probe:
+            self.assertEqual(quota_rank.shortlist(self.db, visible, rows, pace, self.now, 86400, None, None), self.posts[:1])
+            self.assertEqual(probe.call_args.args[0], self.posts[:1])
+            rows["0"] = (2, "nonpositive", self.now+1, 2)
+            self.assertFalse(quota_rank.shortlist(self.db, visible, rows, pace, self.now+301, 86400, None, None))
+
+    def test_one_research_revision_never_bypasses_verification(self):
+        policy = quota.rsi.ResearchStrategy("base", separate_research=True).encode()
+        note = ProposedMisleadingNote(post_id="0", note_text="Test https://example.org", misleading_tags=["factual_error"])
+        assess = Mock(side_effect=[Draft("DRAFT FAILED EVIDENCE CHECK"), Draft("positive", note, 1)])
+        with patch.object(quota, "verify_positive", return_value=None) as verify:
+            draft, route = quota._study_claimed(self.posts[0], None, policy, assess, (), None)
+            self.assertIsNone(route)
+            self.assertEqual(draft.outcome, "unverified")
+            self.assertEqual(assess.call_count, 2)
+            verify.assert_called_once()
+        assess = Mock(return_value=Draft("NO NOTE NEEDED"))
+        quota._study_claimed(self.posts[0], None, policy, assess, (), None)
+        assess.assert_called_once()
