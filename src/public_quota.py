@@ -536,7 +536,9 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     visible = {
         p.post.post_id: p
         for p in posts
-        if p.post.created_at.timestamp() <= now
+        if not p.has_media_attachments
+        and not p.unavailable_references
+        and p.post.created_at.timestamp() <= now
         and (prepare_for or now) < p.post.created_at.timestamp() + horizon
     }
     if not visible:
@@ -625,8 +627,6 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
         fallback = [
             post for post in unrated
             if post.post.post_id not in rows
-            and not post.has_media_attachments
-            and not post.unavailable_references
             and post.suggested_source_links_with_counts
         ]
         if fallback:
