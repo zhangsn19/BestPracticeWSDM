@@ -84,7 +84,8 @@ screening_prompt = (
     "jokes and mere speculation. For complaints or fairness comparisons, distinguish an identifiable "
     "factual discrepancy from additional background about one example. "
 )
-policy_id = sha256(json.dumps([policy, screening_prompt, research_model]).encode()).hexdigest()[:12]
+screening_model = "grok-4.3" if research_model == "grok-4.6" else research_model
+policy_id = sha256(json.dumps([policy, screening_prompt, research_model, screening_model]).encode()).hexdigest()[:12]
 schema = {'type':'object','properties':{'ids':{'type':'array','items':{'type':'string'}}},
           'required':['ids'],'additionalProperties':False}
 screened = {}
@@ -188,7 +189,7 @@ while time.time() < compete.END:
         phase = "candidate_ranking"
         picks = get_grok_search_json_response(
             screening_prompt + json.dumps(candidates, ensure_ascii=False),
-            schema, search=False,
+            schema, search=False, model_override=screening_model, timeout=45,
         )
         ids = [pid for pid in dict.fromkeys(picks['ids']) if pid in top][:4]
         shortlisted = set(ids)
