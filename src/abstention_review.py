@@ -82,7 +82,7 @@ def review(item, reason, model):
         return Review("unverified_source")
     actions = []
     ruling = get_grok_search_json_response(
-        INSTRUCTIONS + "Resolve a disagreement. A prior screening or draft found no reason to add a note. "
+        INSTRUCTIONS + "Resolve a disagreement. Earlier checks could not establish a need for a note. "
         "The other reviewer suggests a discrepancy. Test the strongest alternative interpretation. "
         "Reopen the cited record yourself. Choose correction_supported and repeat the exact URL "
         "only if the passage is present and directly establishes a material correction for this "

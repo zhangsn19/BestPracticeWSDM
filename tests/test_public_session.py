@@ -59,9 +59,11 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.pages.call_count, 2)
 
     def test_more_searches_but_no_additional_quota_release_consumed(self):
+        passes = []
         def study(db, args, posts, assess, remember, flush, end, budget, *, second_pass_stats):
             self.assertEqual(budget, 1)
-            if self.pages.call_count == 1:
+            passes.append(budget)
+            if len(passes) == 1:
                 second_pass_stats["remaining"] = 1
                 self.quota.return_value["remaining_quota"] = 6
                 return 0
@@ -71,7 +73,14 @@ class SessionTests(unittest.TestCase):
         with patch("public_quota.step", side_effect=study) as step:
             compete.run_public_session(self.db, self.args)
         self.assertEqual(step.call_count, 2)
+        self.assertEqual(self.pages.call_count, 1)
         self.assertEqual(compete.setting(self.db, "public_session_limit"), 0)
+
+    def test_search_beyond_four_pages_until_two_pages_without_new_fresh_posts(self):
+        self.pages.side_effect = [([self.item(str(i), 3600)], str(i)) for i in range(5)] + [
+            ([self.item("5", 90000)], "5"), ([self.item("4", 3600)], "6")]
+        self.assertEqual(len(compete._public_feed(self.db, self.args)), 5)
+        self.assertEqual(self.pages.call_count, 7)
 
     def test_uncertain_write_halts_session(self):
         def study(db, *args, **kwargs):

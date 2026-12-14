@@ -29,7 +29,7 @@ uv run --locked python src/compete.py --model YOUR_TEAM_MODEL --publish-when-adm
   --db .run/competition.sqlite3 --log .run/competition.jsonl
 ```
 
-The session checks live quota, fetches up to four public pages per pass, and skips originals the account already covered. If the ordinary ranking returns nothing, two independent searches can reopen previously skipped leads. A disagreement requires an opened source and a second check of the same record. Each pass can reconsider four untouched originals and three earlier writer abstentions.
+The session checks live quota and scans up to twelve public pages, stopping after two consecutive pages with no new recent originals once it reaches page four. It refreshes the feed after two minutes and checks account history again before each submission. When ordinary ranking returns nothing, independent searches can revisit skipped claims and unresolved evidence gaps. Reopening requires two checks of the same source. Each pass can reconsider four untouched originals and three earlier writer abstentions.
 
 After the writer and source checks, three separate model requests evaluate the exact draft. A context reader sees the original without the draft. A critic checks the correction against the original and mapped excerpts. A judge resolves their findings. Any veto blocks that draft. The sender verifies the approved text hash, checks the account history and live quota again, then records the X Note ID. The receipt audit independently checks the published text and its references without editing or deleting it.
 

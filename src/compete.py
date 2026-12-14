@@ -2300,20 +2300,24 @@ def batch(db, args):
 def _public_feed(db, args):
     """Fetch one bounded snapshot, deduplicated across pages and the shared account."""
     visible, cursors, cursor = {}, set(), None
-    for _ in range(4):
+    horizon = public_quota.post_age_limit(db)
+    stale_pages = 0
+    for page_count in range(1, 13):
         page, cursor = get_public_page(args.public_page_size or 100, cursor)
+        now = time.time()
+        stale_pages = 0 if any(rising_posts.fresh(p, now, horizon) and p.post.post_id not in visible
+                               for p in page) else stale_pages + 1
         visible.update((p.post.post_id, p) for p in page)
-        if not cursor or cursor in cursors:
+        if not cursor or cursor in cursors or (page_count >= 4 and stale_pages >= 2):
             break
         cursors.add(cursor)
     written = _account_posts()
     now = time.time()
-    horizon = public_quota.post_age_limit(db)
     fresh = [p for p in visible.values() if rising_posts.fresh(p, now, horizon)]
     posts = [p for p in fresh if p.post.post_id not in written]
     rising_posts.observe(db, posts, now)
     capture_public_head(db, posts, now)
-    record(args.log, event="public_session_feed", unique=len(visible), fresh=len(fresh),
+    record(args.log, event="public_session_feed", pages=page_count, unique=len(visible), fresh=len(fresh),
            already_written=len(fresh) - len(posts), available=len(posts))
     return posts
 
@@ -2340,6 +2344,7 @@ def run_public_session(db, args):
         rsi.policy(db, args.model, mode="public")
     save(db, "public_session_limit", baseline + initial)
     reason = "pass_limit"
+    feed_at = None
     try:
         for number in range(1, 21):
             now = time.time()
@@ -2355,7 +2360,9 @@ def run_public_session(db, args):
             if pending or budget <= 0:
                 reason = "unconfirmed" if pending else "allowance_used"
                 break
-            posts = _public_feed(db, args)
+            if feed_at is None or now - feed_at >= 120:
+                posts = _public_feed(db, args)
+                feed_at = time.time()
             stats = {}
             args.quota_batch_slots = budget
             done = public_quota.step(db, args, posts, assess, remember, flush, END, budget,

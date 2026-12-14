@@ -62,6 +62,21 @@ class SecondPassTests(TestCase):
         self.search.assert_not_called()
         self.assertFalse(self.stats)
 
+    def test_prior_solo_search_gap_needs_two_independent_source_opens(self):
+        self.add("1", level=0, issue=1, evidence=0)
+        self.db.execute("CREATE TABLE quota_solo_search(post TEXT PRIMARY KEY, checked REAL)")
+        self.db.execute("INSERT INTO quota_solo_search VALUES('1',?)", (self.now-100,))
+        self.verdicts(second=False)
+        self.assertFalse(self.run_pass())
+        self.assertEqual(self.search.call_count, 2)
+        self.assertEqual(self.db.execute("SELECT reason FROM quota_second_pass").fetchone(), ("evidence_gap",))
+        self.assertFalse(self.run_pass())
+        self.assertEqual(self.search.call_count, 2)
+        self.add("2", level=0, issue=1, evidence=0)
+        self.verdicts()
+        self.assertEqual([p.post.post_id for p in self.run_pass()], ["2"])
+        self.assertFalse(self.db.execute("SELECT 1 FROM submissions").fetchone())
+
     def test_verified_lead_is_only_a_hint_and_original_cache_stays_negative(self):
         original = self.add("1")
         self.verdicts()

@@ -153,19 +153,21 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
     for pid, item in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
         if (attempts or outcome is not None or last is not None or pid not in cached
-                or cached[pid]["issue"] or not rising_posts.fresh(item, now, horizon)
+                or (cached[pid]["issue"] and cached[pid]["evidence"])
+                or not rising_posts.fresh(item, now, horizon)
                 or not quota_selection.intact(item)):
             continue
         velocity = pace[pid]
         rising = velocity.state == "rising"
-        conflict = level > 0 or cached[pid]["evidence"] > 0
+        gap = bool(cached[pid]["issue"] and not cached[pid]["evidence"])
+        conflict = level > 0 or cached[pid]["evidence"] > 0 or gap
         key = _lead_key(item)
         unseen = bool(key and key != lead_keys.get(pid))
         if not (conflict or key or rising or (velocity.state == "unknown" and velocity.per_hour >= 1000)):
             continue
         if not available(pid):
             continue
-        reason = "unseen_lead" if unseen else "conflict" if conflict else "lead" if key else "reach"
+        reason = "evidence_gap" if gap else "unseen_lead" if unseen else "conflict" if conflict else "lead" if key else "reach"
         base = score(item, velocity, now, horizon, fit, 0, 0, 0)["score"]
         queue.append(((rising and conflict, unseen, conflict, rising, base, pid), pid, reason))
 
@@ -179,7 +181,8 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
                     SELECT :post,:now,:reason WHERE {untouched}""",
                                      {"post": pid, "now": now, "reason": reason}).rowcount
             if claimed:
-                jobs[pid] = workers.submit(abstention_review.review, visible[pid], "screening_no_issue", model)
+                prior = "insufficient_evidence" if reason == "evidence_gap" else "screening_no_issue"
+                jobs[pid] = workers.submit(abstention_review.review, visible[pid], prior, model)
                 if len(jobs) == SECOND_PASS_LIMIT:
                     break
         for pid, job in jobs.items():
