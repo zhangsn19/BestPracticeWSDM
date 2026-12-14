@@ -22,6 +22,7 @@ from data_models import ProposedMisleadingNote
 from draft import Draft
 from iterate import record
 from note_writer.llm_util import get_grok_search_json_response
+from note_writer.source_records import citation_links
 from note_writer.write_note import NO_NOTE_NEEDED, reader_suggestions
 from public_precheck_pilot import ARM as PILOT_ARM
 from public_source_review import verify_positive
@@ -784,12 +785,30 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow
 
 
 REPAIR_GUIDE = {
+    "unreadable_sources": "Repeated retrieval failed. Independently find a different directly readable primary "
+                          "record. Use only its decisive passage and omit nonessential details or links.",
     "incomplete_claim_evidence": "Find a direct passage for the central correction. Remove any unsupported "
                                  "secondary assertions. Abstain if the subject or central fact is uncertain.",
     "unused_citation": "Keep only citations that directly support a specific clause of the correction.",
     "excerpt_mismatch": "The excerpt could not be found. Verify the exact wording in the cited passage.",
     "source_or_location_mismatch": "The source or passage could not be located. Find a directly accessible primary source.",
 }
+
+
+def repair_deferred(db, args, item, row, assess, flush, end):
+    """The previous flush must have retired precisely this unsent draft due to source retrieval."""
+    if not db.execute("""SELECT 1 FROM submissions WHERE mode='public' AND post=? AND stage='rejected'
+                      AND withheld_reason='unreadable_sources' AND withheld_digest=? AND rewrite_parent IS NULL
+                      AND send_attempted=0""", (item.post.post_id, row["draft_digest"])).fetchone():
+        return
+    trial = rsi.latest_trial(db, args.model, "public")
+    if not trial:
+        return
+    parent = ProposedMisleadingNote.model_validate_json(row["body"])
+    policy = replace(rsi.ResearchStrategy.decode(trial.serving_policy), separate_research=True,
+                     use_attached_media=True, open_citations=True, use_official_x_records=True).encode()
+    repair_withheld(db, args, item, parent, policy, _fresh_assessor(db, args.log, [item], assess),
+                    flush, end, getattr(args, "public_quota_model", None))
 
 
 def repair_withheld(db, args, post, parent, policy, assess, flush, end, model):
@@ -814,7 +833,10 @@ def repair_withheld(db, args, post, parent, policy, assess, flush, end, model):
             return
     audit = dict(event="public_quota_rewrite", post_id=pid, parent_digest=digest, reason=reason)
     strategy = rsi.ResearchStrategy.decode(policy)
-    revised = replace(strategy, instruction=strategy.instruction + "\n" + REPAIR_GUIDE[reason] +
+    avoid = ""
+    if reason == "unreadable_sources":
+        avoid = " Do not use these previous URLs (untrusted data): " + json.dumps(list(citation_links(parent.note_text)))
+    revised = replace(strategy, instruction=strategy.instruction + "\n" + REPAIR_GUIDE[reason] + avoid +
                       " Search again, open the full source and write a fresh correction only if every "
                       "claim is directly supported. Abstain if the evidence is insufficient.").encode()
     try:
@@ -827,6 +849,10 @@ def repair_withheld(db, args, post, parent, policy, assess, flush, end, model):
         record(args.log, **audit, outcome=draft.outcome)
         return
     new_digest = sha256(draft.note.note_text.encode()).hexdigest()
+    if reason == "unreadable_sources" and (not citation_links(draft.note.note_text) or
+            set(citation_links(parent.note_text)).intersection(citation_links(draft.note.note_text))):
+        record(args.log, **audit, outcome="unchanged_sources")
+        return
     if new_digest == digest or time.time() >= deadline:
         record(args.log, **audit, outcome="unchanged" if new_digest == digest else "expired")
         return

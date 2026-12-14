@@ -66,6 +66,20 @@ class RankingTests(TestCase):
         self.assertEqual(result, self.posts[::-1])
         self.assertFalse(quota.early_arrivals(self.db, self.posts, pace, self.now, 172800))
 
+    def test_accelerating_cached_skip_gets_one_new_probe_and_never_reopens_abstention(self):
+        for p in self.posts:
+            p.post.created_at = datetime.fromtimestamp(self.now-3600, UTC)
+        visible = {p.post.post_id: p for p in self.posts}
+        pace = {pid: rising_posts.Pace("unknown", 0, 0, 4000, .7) for pid in visible}
+        ratings = {pid: dict(issue=0, evidence=0, clarity=0) for pid in visible}
+        with patch.object(quota_rank, "probe", return_value=ratings) as probe:
+            quota_rank.shortlist(self.db, visible, {}, pace, self.now, 172800, None, None, early=True)
+            rows = {"1": (2, "NO NOTE NEEDED", self.now, 1)}
+            for delay in (599, 601, 1250):
+                quota_rank.shortlist(self.db, visible, rows, pace, self.now+delay, 172800, None, None, early=True)
+        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(probe.call_args.args[0], self.posts[:1])
+
     def test_full_post_keeps_other_worker_result_but_ambiguous_write_stops(self):
         for stage, count in (("rejected", 2), ("sending", 1)):
             self.db.execute("DELETE FROM submissions")

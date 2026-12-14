@@ -105,6 +105,23 @@ class AutomaticFinalReviewTests(TestCase):
         ).fetchone()
         self.assertEqual(tuple(row), ("confirmed", "900", 1, sha256(self.note.note_text.encode()).hexdigest()))
 
+    def test_repeated_unreadable_source_retires_unsent_draft_for_one_rewrite(self):
+        compete.save(self.db, "public_expand_review", True)
+
+        def unreadable(post, note, hosts, *, audit, final):
+            audit.update(claim_verdict="insufficient", citation_capture={"https://example.org/hours": "unreadable"})
+
+        self.verify.side_effect = unreadable
+        self.send()
+        self.assertEqual(self.db.execute("SELECT review_retry_count FROM submissions").fetchone()[0], 1)
+        self.db.execute("UPDATE submissions SET retry_at=0")
+        self.send()
+        self.assertEqual(tuple(self.db.execute(
+            "SELECT stage,withheld_reason,send_attempted FROM submissions").fetchone()),
+            ("rejected", "unreadable_sources", 0))
+        self.submit.assert_not_called()
+        self.panel.assert_not_called()
+
     def test_failed_evidence_check_cannot_be_overridden_by_panel(self):
         self.verify.return_value = None
         self.send()

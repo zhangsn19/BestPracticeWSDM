@@ -1096,10 +1096,16 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
                 verdict = "retry"
                 audit["error"] = type(exc).__name__
         retry_count = 0
-        if verdict == "retry" and audit.get("reason") == "incomplete_citation_check":
+        source_failure = audit.get("reason") == "incomplete_citation_check" or (
+            expand and audit.get("reason") == "incomplete_claim_evidence"
+            and "unreadable" in (audit.get("citation_capture") or {}).values())
+        if verdict == "retry" and source_failure:
             prior = row["review_retry_count"] if row["review_retry_digest"] == digest else 0
             retry_count = prior + 1
             audit["citation_retry_count"] = retry_count
+            if (expand and not screening and row["arm"] == public_quota.ARM
+                    and retry_count >= 2 and row["send_attempted"] == 0 and not row["rewrite_parent"]):
+                verdict, audit["reason"] = "withhold", "unreadable_sources"
         record(log, event="public_queue_review" if screening else "public_final_review",
                post_id=row["post"], arm=row["arm"],
                draft_hash=digest, verdict=verdict, **audit)
@@ -2421,8 +2427,11 @@ def run_public_session(db, args):
             # Include deferred drafts still in the eligible feed. They require the same fresh panel.
             for item in posts:
                 pid = item.post.post_id
-                if next_ready_draft(db, "public", time.time(), selected_post=pid):
+                row = next_ready_draft(db, "public", time.time(), selected_post=pid)
+                if row:
                     flush(db, args.log, "public", selected_post=pid)
+                    if getattr(args, "public_expand_review", False) and row["arm"] == public_quota.ARM:
+                        public_quota.repair_deferred(db, args, item, row, assess, flush, END)
             confirmed, pending = _public_counts(db)
             record(args.log, event="public_session_pass", number=number, studied=done,
                    confirmed=confirmed - baseline, pending=pending, second_pass=stats)

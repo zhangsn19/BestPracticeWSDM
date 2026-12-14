@@ -48,6 +48,10 @@ Expanded sessions check up to four new arrivals under 12 hours old before older 
 
 Citation captures run concurrently with at most three workers per review. In expanded mode the context and evidence reviewers work independently in parallel. The judge still needs both votes. On an explicit full-post refusal the writer continues with other completed drafts, while uncertain sends still stop the session. Each successful submission retains its own receipt audit.
 
+After two incomplete source retrievals for the same unsent draft in expanded mode, the writer can make one fresh attempt with different URLs. It must pass a new positive precheck and the entire final review. This path never reopens attempted submissions or panel vetoes.
+
+An unattempted post under 12 hours old can get one additional source search during its two-hour cache lifetime if the first screen was negative, ten minutes have passed, recent growth exceeds or equals 1,000 impressions per hour, and the acceleration score reaches 0.25. This exception does not apply to writer abstentions.
+
 The same one-time search can revisit an unsuccessful research attempt after five minutes when no public queue or submission record exists. It checks the original without seeing the previous text or score. Where an earlier search lacked a confirmed page opening, a dedicated retrieval can try once to match a passage against the source body. A separate judge must reopen the same URL. The writer skips earlier scored texts using their hashes. A previous final veto remains binding.
 
 After the writer and source checks, three separate model requests evaluate the exact draft. A context reader sees the original without the draft. A critic checks the correction against the original and mapped excerpts. A judge resolves their findings. Any veto blocks that draft. The sender verifies the approved text hash, checks the account history and live quota again, then records the X Note ID. The receipt audit independently checks the published text and its references without editing or deleting it.

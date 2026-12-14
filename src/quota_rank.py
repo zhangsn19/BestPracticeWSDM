@@ -318,8 +318,22 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
         return row
 
     db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe (post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
-    cached = {pid: json.loads(data) for pid, data in db.execute(
-        "SELECT post,ratings FROM quota_record_probe WHERE checked>?", (now - 7200,))}
+    cached, times = {}, {}
+    for pid, data, checked in db.execute("SELECT post,ratings,checked FROM quota_record_probe WHERE checked>?",
+                                         (now - 7200,)):
+        cached[pid], times[pid] = json.loads(data), checked
+    if early:
+        # A rapidly changing story may have gained a primary source since its first probe.
+        # Only reconsider a cached screen. Never reopen a writer abstention or attempted send.
+        db.execute("CREATE TABLE IF NOT EXISTS quota_growth_probe(post TEXT PRIMARY KEY, checked REAL)")
+        tried = {row[0] for row in db.execute("SELECT post FROM quota_growth_probe")}
+        changing = [pid for pid in visible if pid in cached and pid not in tried and now-times[pid] >= 600
+                    and not rows.get(pid, (0, None, None, 0))[3]
+                    and not (cached[pid]["evidence"] and cached[pid]["issue"])
+                    and rising_posts.fresh(visible[pid], now, 12*HOUR)
+                    and (pace[pid].recent_rate or 0) >= 1000 and pace[pid].acceleration >= .25]
+        for pid in changing:
+            del cached[pid]
     lead_keys = {pid: rating.pop("_lead_key", None) for pid, rating in cached.items()}
     restricted = previous_scope(db, log)
     revisits = set()
@@ -390,6 +404,13 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
 
     top = _research_sample(sorted(pool, key=priority, reverse=True), visible, now, horizon)
     pending = [visible[r["post"]] for r in top if r["post"] not in cached]
+    if early:
+        refreshed = [p.post.post_id for p in pending if p.post.post_id in times]
+        if refreshed:
+            with db:
+                db.executemany("INSERT OR IGNORE INTO quota_growth_probe VALUES(?,?)",
+                               [(pid, now) for pid in refreshed])
+            record(log, event="quota_growth_probe", selected=len(refreshed))
     with ThreadPoolExecutor(max_workers=3) as workers:
         jobs = [workers.submit(probe_batch, pending[i:i+4], model, log) for i in range(0, len(pending), 4)]
         for job in jobs:
@@ -412,7 +433,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
         if (pid in revisits or _needs_direct(visible[pid], checked_at, horizon)) and not cached.get(pid, {}).get("direct"):
             continue
         if pid not in cached:
-            if rows.get(pid, (0,))[0] > 0:
+            if pid not in times and rows.get(pid, (0,))[0] > 0:
                 ranked.append(row)
         elif cached[pid]["issue"] and cached[pid]["evidence"]:
             ranked.append(rank(visible[pid], **cached[pid]))

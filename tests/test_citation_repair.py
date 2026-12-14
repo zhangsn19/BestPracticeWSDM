@@ -64,6 +64,35 @@ class CitationRepairTests(TestCase):
         self.repair()
         self.study.assert_not_called()
 
+    def test_deferred_rewrite_is_bound_to_the_retired_text_and_rechecked(self):
+        self.db.execute("UPDATE submissions SET withheld_reason='unreadable_sources'")
+        self.db.execute("INSERT INTO public_quota_candidates(post,level,attempts) VALUES('123',2,1)")
+        self.study.return_value = Draft("positive", self.new, .4), "direct_records"
+        args = SimpleNamespace(model="test", log=None)
+        row = {"body": self.parent.model_dump_json(), "draft_digest": "other"}
+        flush = Mock()
+        with patch.object(quota.rsi, "latest_trial", return_value=SimpleNamespace(serving_policy="base")):
+            quota.repair_deferred(self.db, args, self.post, row, Mock(), flush, self.now+100)
+            self.study.assert_not_called()
+            row["draft_digest"] = sha256(self.parent.note_text.encode()).hexdigest()
+            quota.repair_deferred(self.db, args, self.post, row, Mock(), flush, self.now+100)
+            quota.repair_deferred(self.db, args, self.post, row, Mock(), flush, self.now+100)
+        self.study.assert_called_once()
+        flush.assert_called_once_with(self.db, None, "public", selected_post="123")
+        self.assertEqual(tuple(self.db.execute("SELECT stage,send_attempted FROM submissions").fetchone()),
+                         ("ready", 0))
+        self.send.assert_not_called()
+
+    def test_repeated_source_failure_cannot_reuse_the_same_url(self):
+        self.db.execute("UPDATE submissions SET withheld_reason='unreadable_sources'")
+        same = self.parent.model_copy(update={"note_text": "Changed wording https://example.org"})
+        self.study.return_value = Draft("positive", same, 0.5), "direct_records"
+        self.repair()
+        self.repair()
+        self.study.assert_called_once()
+        self.send.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT stage FROM submissions").fetchone()[0], "rejected")
+
     def test_same_text_cannot_return_to_queue(self):
         self.study.return_value = Draft("positive", self.parent), "review"
         self.repair()
