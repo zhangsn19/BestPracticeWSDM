@@ -1060,9 +1060,10 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
     if mode == "public":
         audit = {}
         tiered = row["arm"] == public_quota.ARM and quota_horizon > public_quota.LATE
+        expand = multi_agent and setting(db, "public_expand_review", False)
         late = tiered and time.time() >= row["created"] + public_quota.LATE
         blocked, primary = (public_quota.send_review(db, row["post"], digest,
-                            setting(db, "public_research_on_quota", False))
+                            setting(db, "public_research_on_quota", False), **({"expand": True} if expand else {}))
                             if row["arm"] == public_quota.ARM else (None, False))
         if note.post_id != row["post"] or (row["draft_digest"] and row["draft_digest"] != digest):
             verdict = "withhold"
@@ -1083,7 +1084,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
                         verdict, audit["reason"] = "withhold", "missing_panel_approval"
                     elif note.post_id in _account_posts():
                         verdict, audit["reason"] = "withhold", "account_already_wrote"
-                if verdict == "approved" and late:
+                if verdict == "approved" and late and not expand:
                     if not public_quota.recheck_late_growth(db, note.post_id, row["created"], audit):
                         verdict, audit["reason"] = "retry", "late_growth_unconfirmed"
                 if verdict == "approved" and tiered and not late and time.time() >= row["created"] + public_quota.LATE:
@@ -2378,7 +2379,7 @@ def run_public_session(db, args):
             if feed_at is None or now - feed_at >= 120 or (growth_due and now >= growth_due):
                 posts = _public_feed(db, args)
                 feed_at = time.time()
-                if number == 1:
+                if number == 1 and not getattr(args, "public_expand_review", False):
                     growth_due = public_quota.next_growth_sample(db, posts, feed_at, public_quota.post_age_limit(db))
                 elif growth_due and feed_at >= growth_due:
                     growth_due = None
@@ -2442,6 +2443,7 @@ def run(args):
         services.callback(db.close)
         initialize(db)
         save(db, "public_multi_agent", getattr(args, "public_multi_agent", False))
+        save(db, "public_expand_review", getattr(args, "public_expand_review", False))
         save(db, "public_max_post_age_hours", getattr(args, "public_max_post_age_hours", None))
         save(db, "quota_driven_public", getattr(args, "public_quota_fill", False))
         save(db, "public_research_on_quota", getattr(args, "public_research_on_quota", False))
@@ -2530,6 +2532,7 @@ def run(args):
             event="started",
             model=args.model,
             public_multi_agent=getattr(args, "public_multi_agent", False),
+            public_expand_review=getattr(args, "public_expand_review", False),
             live_enabled=args.publish_when_admitted,
             public_revision_criterion=args.public_revision_criterion,
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
@@ -2622,6 +2625,8 @@ if __name__ == "__main__":
                         help="Public horizon. Default 48h for multi-agent sessions and 24h otherwise.")
     parser.add_argument("--public-session-cap", type=int, choices=range(1, 66), metavar="1..65",
                         help="Limit confirmed submissions in this multi-agent session, even if X allows more.")
+    parser.add_argument("--public-expand-review", action="store_true",
+                        help="Use reach and precheck for priority, retaining primary evidence and independent approval.")
     parser.add_argument("--public-quota-model",
                         help="Model for quota candidate ranking, source research and both evidence checks.")
     parser.add_argument("--public-research-on-quota", action="store_true",
@@ -2721,6 +2726,8 @@ if __name__ == "__main__":
     parser.add_argument("--once", action="store_true")
     os.umask(0o077)
     args = parser.parse_args()
+    if args.public_expand_review and not (args.public_multi_agent and args.public_session_cap):
+        parser.error("--public-expand-review requires --public-multi-agent and --public-session-cap")
     if args.public_max_post_age_hours is None:
         args.public_max_post_age_hours = 48 if args.public_multi_agent else 24
     if args.public_multi_agent and (not args.public_research_on_quota or args.public_corpus):

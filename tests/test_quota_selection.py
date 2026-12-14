@@ -124,6 +124,44 @@ class SelectionTests(TestCase):
         self.post.post.attachment_count = 1
         self.assertIsNone(self.study(draft(-0.2), draft(-0.1, "Alternative."))[1])
         self.verifier.assert_not_called()
+
+    def test_expansion_binds_below_floor_score_to_primary_passage_and_exact_text(self):
+        original = draft(-1.75)
+        def review():
+            return selection.choose(self.post, self.log, [(original, self.policy)], (), None, quota.verify_positive,
+                                    wide=True, expand=True)
+        checked, route = review()
+        self.assertTrue(selection.eligible(checked, route, wide=True))
+        self.assertFalse(selection.eligible(checked, route, wide=False))
+        self.assertEqual(checked.quota_review.basis, selection.EXPANDED)
+        with sqlite3.connect(":memory:") as db:
+            compete.initialize(db)
+            digest = selection.digest(original)
+            db.execute("""INSERT INTO public_quota_candidates(post,level,score,scored_digest,review_basis)
+                       VALUES('123',2,?,?,?)""", (original.score, digest, selection.EXPANDED))
+            self.assertEqual(quota.send_review(db, "123", digest, True, expand=True), (None, True))
+            self.assertTrue(quota.send_review(db, "123", digest, True)[0])
+            self.assertTrue(quota.send_review(db, "123", "mismatch", True, expand=True)[0])
+        self.excerpt = "A different fact."
+        self.assertIsNone(review()[1])
+        self.post.post.attachment_count = 1
+        self.assertIsNone(review()[1])
+
+    def test_expand_only_once_never_reopens_vetoes_or_abstentions(self):
+        from rising_posts import Pace
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        posts, pace = [], {}
+        for pid, outcome in [("123", "nonpositive"), ("124", NO_NOTE_NEEDED), ("125", "unverified")]:
+            db.execute("INSERT INTO public_quota_candidates(post,level,attempts,outcome) VALUES(?,1,1,?)", (pid, outcome))
+            p = self.post.model_copy(deep=True)
+            p.post.post_id = pid
+            posts.append(p)
+            pace[pid] = Pace("unknown", 0, 0)
+        db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public','125','rejected')")
+        self.assertEqual(quota.expanded_candidates(db, posts, pace, self.now, 48*3600), [self.post])
+        self.assertFalse(quota.expanded_candidates(db, posts, pace, self.now, 48*3600))
         self.auditor.assert_not_called()
 
     def test_direct_record_ranks_before_indirect_context_then_score_breaks_ties(self):
