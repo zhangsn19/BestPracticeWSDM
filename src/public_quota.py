@@ -31,6 +31,9 @@ from retry_yield import read_events
 
 ARM = "public_quota_research"
 HORIZON = 24 * 3600
+LATE = 36 * 3600
+MAX_AGE = 48 * 3600
+FAST_GROWTH = 1000
 LEVEL = {"skip": 0, "checkable": 1, "specific_record": 2, "apparent_discrepancy": 3}
 # Frozen in public_vote_priority on earlier two-writer posts. Values estimate ten raters by 24h.
 VOTE_TYPE_FIT = "39c0925cfc458620a888f849dbc7e7bebc4749cd978bc2c1bd9c0aaddcdb06da"
@@ -71,8 +74,65 @@ def post_age_limit(db, default=HORIZON):
     row = db.execute("SELECT value FROM state WHERE key='public_max_post_age_hours'").fetchone()
     hours = json.loads(row[0]) if row else None
     if default == HORIZON and hours and hours > 24:
-        return min(36, hours) * 3600
+        return min(MAX_AGE, hours * 3600)
     return min(default, hours * 3600) if hours and hours > 0 else default
+
+
+def fast_growth(velocity):
+    return velocity.state == "rising" and velocity.per_hour >= FAST_GROWTH
+
+
+def within_tier(item, velocity, now, horizon):
+    if not rising_posts.fresh(item, now, horizon):
+        return False
+    age = now - item.post.created_at.timestamp()
+    return age < (LATE if horizon > LATE else HORIZON) or fast_growth(velocity)
+
+
+def next_growth_sample(db, posts, now, horizon):
+    """On a cold start, give the last band one chance to acquire a measured rate."""
+    if horizon <= LATE:
+        return None
+    older = [p for p in posts if LATE <= now - p.post.created_at.timestamp() < horizon
+             and p.post.impression_count is not None]
+    if not older:
+        return None
+    velocities = rising_posts.measure(db, older, now, horizon)
+    due = []
+    for p in older:
+        pid = p.post.post_id
+        if velocities[pid].state != "unknown":
+            continue
+        earliest = db.execute("""SELECT min(observed) FROM post_pace_samples
+            WHERE post=? AND observed BETWEEN ? AND ?""", (pid, now-1200, now)).fetchone()[0]
+        if earliest is not None and now < earliest + 301 < p.post.created_at.timestamp() + horizon:
+            due.append(earliest + 301)
+    return max(due, default=None)
+
+
+def recheck_late_growth(db, post_id, created, audit):
+    """Re-read the eligible feed after review. A lifetime average never admits an older post."""
+    cursor, seen = None, set()
+    for _ in range(12):
+        page, cursor = get_public_page(100, cursor)
+        item = next((p for p in page if p.post.post_id == post_id), None)
+        if item:
+            now = time.time()
+            if item.post.created_at.timestamp() != created or item.post.impression_count is None:
+                return False
+            rising_posts.observe(db, [item], now)
+            # A second read within the same minute must not reuse an older, higher counter.
+            with db:
+                db.execute("""UPDATE post_pace_samples SET observed=?,impressions=?
+                              WHERE post=? AND minute=? AND observed<?""",
+                           (now, item.post.impression_count, post_id, int(now // 60), now))
+            velocity = rising_posts.measure(db, [item], now, MAX_AGE)[post_id]
+            audit["late_growth"] = {"state": velocity.state, "per_hour": round(velocity.per_hour, 2)}
+            return fast_growth(velocity)
+        if not cursor or cursor in seen:
+            break
+        seen.add(cursor)
+    return False
 
 
 def measured_impression_rates(db, impressions, now):
@@ -832,7 +892,10 @@ def _research_rounds(db, args, workers, selected, listed, pace, wide, policy, as
     strategy = rsi.ResearchStrategy.decode(policy)
     reopened = []
     for post, url in leads:
-        if not rising_posts.fresh(post, time.time(), min(horizon, HORIZON)):
+        review_at = time.time()
+        if not rising_posts.fresh(post, review_at, quota_rank.review_horizon(horizon)):
+            continue
+        if horizon > LATE and not within_tier(post, pace[post.post.post_id], review_at, horizon):
             continue
         if db.execute("SELECT 1 FROM submissions WHERE mode='public' AND post=?", (post.post.post_id,)).fetchone():
             continue
@@ -878,8 +941,16 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
         rising_posts.observe(db, extra_posts, now)
         pace = rising_posts.measure(db, listed, now, horizon)
     if horizon > HORIZON:
-        listed = [p for p in listed if rising_posts.fresh(p, now, HORIZON) or (
-            wide and pace[p.post.post_id].state == "rising" and pace[p.post.post_id].per_hour >= 1000)]
+        if wide:
+            if horizon > LATE:
+                bands = Counter(int((now - p.post.created_at.timestamp()) // (12 * 3600)) for p in listed
+                                if rising_posts.fresh(p, now, horizon))
+                late = [pace[p.post.post_id] for p in listed if LATE <= now - p.post.created_at.timestamp() < horizon]
+                record(args.log, event="public_age_tiers", counts=[bands[i] for i in range(4)],
+                       late_fast=sum(map(fast_growth, late)), late_unknown=sum(v.state == "unknown" for v in late))
+            listed = [p for p in listed if within_tier(p, pace[p.post.post_id], now, horizon)]
+        else:
+            listed = [p for p in listed if rising_posts.fresh(p, now, HORIZON)]
     pool = candidates(
         db, listed, research_model or args.model, now, args.log,
         prepare_for=prepare_for, pace=pace, wide=wide,
@@ -889,7 +960,10 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     )
     fit = getattr(args, "public_type_fit", None) if getattr(args, "public_reader_priority", False) else None
     research_at = time.time()
-    pool = [p for p in pool if research_at < p.post.created_at.timestamp() + horizon]
+    if horizon > LATE and wide:
+        pool = [p for p in pool if within_tier(p, pace[p.post.post_id], research_at, horizon)]
+    else:
+        pool = [p for p in pool if research_at < p.post.created_at.timestamp() + horizon]
     slots = min(budget, getattr(args, "quota_batch_slots", 1))
     if wide:
         if slots < 1:

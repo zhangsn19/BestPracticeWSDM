@@ -1,6 +1,7 @@
 import json
 import sqlite3
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -211,6 +212,22 @@ class ReviewIntegrationTests(TestCase):
         self.refresh.return_value = 0
         self.step(posts)
         self.ask.assert_not_called()
+
+    def test_extended_window_reopens_screened_abstentions_until_48_hours(self):
+        posts = [item(str(h), h*3600) for h in (30, 42, 49)]
+        pace = {p.post.post_id: rising_posts.Pace("rising", 1500, 1) for p in posts}
+        for post in posts:
+            self.seed(post)
+        now = time.time()
+        self.assertFalse(reviews.pending(self.db, posts, pace, now, 36*3600))
+        selected = reviews.pending(self.db, posts, pace, now, 48*3600)
+        self.assertEqual({post.post.post_id for post, _ in selected}, {"30", "42"})
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            leads = reviews.reconsider(self.db, self.args.log, workers, selected, "fixture", now+600, 48*3600)
+        self.assertEqual({(p.post.post_id, url) for p, url in leads}, {("30", URL), ("42", URL)})
+        self.assertEqual(self.ask.call_count, 4)
+        self.assertFalse(reviews.pending(self.db, posts, pace, now, 48*3600))
+        self.submit.assert_not_called()
 
     def test_ambiguous_send_stops_review_but_keeps_first_reason(self):
         other = item("456")

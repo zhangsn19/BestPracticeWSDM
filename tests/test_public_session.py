@@ -92,6 +92,24 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(step.call_count, 1)
         self.send.assert_not_called()
 
+    def test_session_cap_limits_a_larger_allowance(self):
+        self.args.public_session_cap = 3
+        self.quota.return_value["remaining_quota"] = 7
+        with patch("public_quota.step", return_value=0) as step:
+            compete.run_public_session(self.db, self.args)
+        self.assertEqual(step.call_args.args[-1], 3)
+
+    def test_cold_session_refreshes_once_after_five_minutes_for_late_posts(self):
+        compete.save(self.db, "public_max_post_age_hours", 48)
+        self.pages.return_value = ([self.item("old", 37*3600)], None)
+        with patch("compete.time.time", return_value=self.now) as clock, patch("compete.time.sleep") as sleep, \
+                patch("public_quota.step", return_value=0):
+            sleep.side_effect = lambda seconds: setattr(clock, "return_value", self.now+seconds)
+            compete.run_public_session(self.db, self.args)
+        self.assertEqual(self.pages.call_count, 2)
+        sleep.assert_called_once_with(301)
+        self.send.assert_not_called()
+
     def test_retry_excludes_prior_scored_text_from_database_log_and_current_round(self):
         self.db.execute("""INSERT INTO public_quota_candidates(post,level,attempts,scored_digest)
                           VALUES('1',1,1,'first')""")

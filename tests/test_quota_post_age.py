@@ -10,6 +10,19 @@ from data_models import Post, PostWithContext
 
 
 class QuotaPostAgeTests(TestCase):
+    def test_tier_boundaries_and_unmeasured_lifetime_reach(self):
+        from rising_posts import Pace
+        now = 1700000000
+        for hours, state, rate, expected in [
+            (-1, "rising", 2000, False), (12, "flat", 0, True), (24, "unknown", 0, True),
+            (35.9, "flat", 0, True), (36, "unknown", 100000, False), (36, "rising", 999, False),
+            (36, "rising", 1000, True), (47.9, "rising", 1001, True), (48, "rising", 10000, False),
+        ]:
+            with self.subTest(hours=hours, state=state, rate=rate):
+                post = PostWithContext(post=Post(post_id="7", author_id="a", text="example", media=[],
+                                        created_at=datetime.fromtimestamp(now - hours*3600, UTC)))
+                self.assertEqual(public_quota.within_tier(post, Pace(state, rate, 0), now, 48*3600), expected)
+
     def test_age_is_checked_before_classifying_and_measured_growth_orders_ties(self):
         now = 1700000000
         db = sqlite3.connect(":memory:")

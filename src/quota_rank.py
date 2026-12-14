@@ -16,6 +16,34 @@ from note_writer.reader_sources import status_id
 from note_writer.write_note import NO_NOTE_NEEDED, attached_images, reader_suggestions
 from retry_yield import read_events
 
+HOUR = 3600
+
+
+def review_horizon(horizon):
+    """Legacy 36h mode restricted second opinions to the first day."""
+    return min(horizon, (48 if horizon > 36*HOUR else 24) * HOUR)
+
+
+def _needs_direct(item, now, horizon):
+    return horizon > 36*HOUR and now - item.post.created_at.timestamp() >= 36*HOUR
+
+
+def _research_sample(ordered, visible, now, horizon):
+    """Reserve probe capacity, never publication slots. Fill unused places by overall score."""
+    if horizon <= 36*HOUR or len(ordered) <= 20:
+        return ordered[:20]
+    places = {2: 3, 3: 2}  # 24–36h and 36–48h respectively, in twelve-hour bands.
+    reserved, others = [], []
+    for row in ordered:
+        age = now - visible[row["post"]].post.created_at.timestamp()
+        band = int(age // (12*HOUR))
+        if places.get(band, 0):
+            reserved.append(row)
+            places[band] -= 1
+        else:
+            others.append(row)
+    return reserved + others[:20-len(reserved)]
+
 
 def history(text, fit):
     # Snapshot CRH per note, not the chance that any note on a post ever turned helpful.
@@ -30,7 +58,8 @@ def history(text, fit):
 def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False):
     p = item.post
     label, rate, prior = history(p.text, fit)
-    freshness = max(0, 1 - (now - p.created_at.timestamp()) / min(horizon, 86400))
+    age = now - p.created_at.timestamp()
+    freshness = max(0, 1 - age / min(horizon, 86400))
     reach = min(1, math.log1p(max(0, pace.per_hour)) / math.log1p(100000))
     if pace.state == "unknown":
         reach *= .25
@@ -38,6 +67,8 @@ def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False)
     # Prefer a specific, checkable correction over a high-traffic post with weak evidence.
     total = 20*prior + 15*evidence + 15*issue + 15*reach + 10*freshness + 10*clarity + 5*leads
     total += 10 * min(evidence, issue, clarity) if direct else 0
+    if horizon > 36*HOUR and (age < 12*HOUR or (24*HOUR <= age < 36*HOUR and pace.state == "rising")):
+        total += 4
     return dict(post=p.post_id, cluster=label, crh=round(rate, 5), score=round(total, 4))
 
 
@@ -137,12 +168,13 @@ def _lead_key(item):
     return None
 
 
-def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead_keys, stats, *, page_check=False):
+def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead_keys, stats, *,
+                 failed_probes=(), page_check=False):
     """Recheck an unresolved original once. A successful review is a lead for normal research."""
     # The abstention review module also uses our ranking function.
     import abstention_review
 
-    horizon = min(86400, horizon)
+    horizon = review_horizon(horizon)
     started = time.monotonic()
     table = "quota_page_checks" if page_check else "quota_second_pass"
     db.execute(f"""CREATE TABLE IF NOT EXISTS {table}(
@@ -180,12 +212,15 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
             base = score(item, velocity, now, horizon, fit, 0, 0, 0)["score"]
             queue.append(((False, False, False, False, base, pid), pid, "prior_draft"))
             continue
-        if (attempts or outcome is not None or last is not None or pid not in cached
-                or (cached[pid]["issue"] and cached[pid]["evidence"])):
+        rating = cached.get(pid, {})
+        needs_lead = _needs_direct(item, now, horizon) and not rating.get("direct")
+        if (attempts or outcome is not None or last is not None
+                or (not rating and not (needs_lead and pid in failed_probes))
+                or (rating.get("issue") and rating.get("evidence") and not needs_lead)):
             continue
         rising = velocity.state == "rising"
-        gap = bool(cached[pid]["issue"] and not cached[pid]["evidence"])
-        conflict = level > 0 or cached[pid]["evidence"] > 0 or gap
+        gap = needs_lead or bool(rating.get("issue") and not rating.get("evidence"))
+        conflict = level > 0 or rating.get("evidence", 0) > 0 or gap
         key = _lead_key(item)
         unseen = bool(key and key != lead_keys.get(pid))
         if not (conflict or key or rising or (velocity.state == "unknown" and velocity.per_hour >= 1000)):
@@ -274,6 +309,9 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
             else:
                 continue
         if pid in cached:
+            if _needs_direct(item, now, horizon) and not cached[pid].get("direct"):
+                # Cached positive scores without a concrete discrepancy and URL need a fresh review.
+                continue
             if (cached[pid]["issue"] and cached[pid]["evidence"]
                     and (pid not in revisits or cached[pid].get("direct"))):
                 pool.append(score(item, pace[pid], now, horizon, fit, **cached[pid]))
@@ -284,7 +322,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
         potential = max(level / 3, .35 if attached_images(item) else .1)
         pool.append(score(item, pace[pid], now, horizon, fit, potential, potential, potential))
     def priority(row):
-        return (now - visible[row["post"]].post.created_at.timestamp() < 86400, row["score"])
+        return (horizon > 36*HOUR or now - visible[row["post"]].post.created_at.timestamp() < 86400, row["score"])
 
     # When group search left a plausible discrepancy unresolved, give it one
     # isolated search. Missing evidence still cannot enter the writing queue.
@@ -311,7 +349,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                 pool.append(score(visible[pid], pace[pid], now, horizon, fit, **rating))
         record(log, event="quota_solo_search", researched=len(gaps), recovered=len(pool))
 
-    top = sorted(pool, key=priority, reverse=True)[:20]
+    top = _research_sample(sorted(pool, key=priority, reverse=True), visible, now, horizon)
     pending = [visible[r["post"]] for r in top if r["post"] not in cached]
     with ThreadPoolExecutor(max_workers=3) as workers:
         jobs = [workers.submit(probe_batch, pending[i:i+4], model, log) for i in range(0, len(pending), 4)]
@@ -329,9 +367,10 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                                [(pid, now, json.dumps(dict(v, _lead_key=lead_keys[pid]) if public_multi_agent else v))
                                 for pid, v in ratings.items()])
     ranked = []
+    checked_at = now + time.monotonic() - started
     for row in top:
         pid = row["post"]
-        if pid in revisits and not cached.get(pid, {}).get("direct"):
+        if (pid in revisits or _needs_direct(visible[pid], checked_at, horizon)) and not cached.get(pid, {}).get("direct"):
             continue
         if pid not in cached:
             if rows.get(pid, (0,))[0] > 0:
@@ -345,7 +384,8 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
         stats = second_pass_stats if second_pass_stats is not None else {}
         stats["unprobed"] = len(pool) - len(top)
         recovered = _second_pass(db, visible, rows, pace, now + time.monotonic() - started,
-                                 horizon, model, fit, cached, lead_keys, stats)
+                                 horizon, model, fit, cached, lead_keys, stats,
+                                 failed_probes={item.post.post_id for item in pending} - cached.keys())
         record(log, event="quota_second_pass", **stats)
         if check_missing_pages and not (recovered or stats["remaining"] or stats["unprobed"]):
             recovered = _second_pass(db, visible, rows, pace, now + time.monotonic() - started,

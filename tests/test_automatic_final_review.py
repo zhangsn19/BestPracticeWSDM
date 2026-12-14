@@ -112,6 +112,55 @@ class AutomaticFinalReviewTests(TestCase):
         self.panel.assert_not_called()
         self.submit.assert_not_called()
 
+    def old_post(self, hours, impressions=10000):
+        compete.save(self.db, "public_max_post_age_hours", 48)
+        created = self.now - hours*3600
+        self.db.execute("UPDATE submissions SET created=? WHERE post='10'", (created,))
+        item = self.post("10")
+        item.post.created_at = datetime.fromtimestamp(created, UTC)
+        item.post.impression_count = impressions
+        return item
+
+    def test_oldest_band_needs_measured_growth_and_primary_source_even_with_positive_score(self):
+        item = self.old_post(36)
+        public_quota.rising_posts.observe(self.db, [item], self.now - 360)
+        item.post.impression_count += 100
+        with patch.object(public_quota, "get_public_page", return_value=([item], None)):
+            self.send()
+        self.assertTrue(self.verify.call_args.kwargs["require_primary"])
+        self.submit.assert_called_once()
+
+    def test_oldest_band_cannot_send_on_unknown_or_low_growth(self):
+        item = self.old_post(42, 5000000)
+        with patch.object(public_quota, "get_public_page", return_value=([item], None)):
+            self.send()
+            self.submit.assert_not_called()
+            self.db.execute("UPDATE submissions SET retry_at=0")
+            item.post.impression_count -= 99
+            public_quota.rising_posts.observe(self.db, [item], self.now - 360)
+            item.post.impression_count += 99
+            self.send()
+        self.assertEqual(self.db.execute("SELECT stage FROM submissions").fetchone()[0], "ready")
+        self.submit.assert_not_called()
+
+    def test_review_crossing_36_hours_requires_a_fresh_late_review(self):
+        self.old_post(36-1/3600)
+        with patch("compete.time.time", return_value=self.now) as clock:
+            def approve(*args):
+                clock.return_value = self.now + 2
+                return self.approve(*args)
+            self.panel.side_effect = approve
+            self.send()
+        self.submit.assert_not_called()
+        self.assertEqual(self.db.execute("SELECT stage FROM submissions").fetchone()[0], "ready")
+
+    def test_48_hours_is_exclusive(self):
+        self.old_post(48)
+        self.send()
+        self.assertEqual(self.db.execute("SELECT stage FROM submissions").fetchone()[0], "expired")
+        self.verify.assert_not_called()
+        self.submit.assert_not_called()
+
     def test_panel_veto_blocks_verified_draft(self):
         def veto(post, note, audit):
             self.approve(post, note, audit)

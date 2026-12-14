@@ -25,11 +25,22 @@ Run only one writer for the account. Use the persistent database and publisher c
 
 ```sh
 uv run --locked python src/compete.py --model YOUR_TEAM_MODEL --publish-when-admitted \
-  --public-quota-fill --public-research-on-quota --public-multi-agent --public-max-post-age-hours 24 \
+  --public-quota-fill --public-research-on-quota --public-multi-agent --public-max-post-age-hours 48 \
   --db .run/competition.sqlite3 --log .run/competition.jsonl
 ```
 
-The session checks live quota and scans up to twelve public pages, stopping after two consecutive pages with no new recent originals once it reaches page four. It refreshes the feed after two minutes and checks account history again before each submission. When ordinary ranking returns nothing, independent searches can revisit skipped claims and unresolved evidence gaps. Reopening requires two checks of the same source. Each pass can reconsider four untouched originals and three earlier writer abstentions.
+The session checks live quota and scans up to twelve public pages, stopping after two consecutive pages with no new recent originals once it reaches page four. It refreshes the feed after two minutes and checks account history again before each submission. When ordinary ranking returns nothing, independent searches can revisit skipped claims and unresolved evidence gaps. Reopening requires two checks of the same source. Each pass can reconsider four unresolved originals and three earlier writer abstentions.
+
+Multi-agent sessions default to a 48-hour window. Add `--public-session-cap 3` to submit at most three Notes, subject to remaining X quota. The 24-hour rolling account limit is unchanged. Shorter windows remain available. The legacy 25–36 hour setting still requires 1,000 measured views per hour after the first day.
+
+| Post age in the 48-hour window | Research priority and safeguards |
+|---|---|
+| Under 12 hours | Add four ranking points for recency. |
+| 12 to under 24 hours | Rank by evidence, reach, age and historical topic outcomes. |
+| 24 to under 36 hours | Add four points for measured growth. Reserve up to three initial search positions. |
+| 36 to under 48 hours | Require at least 1,000 new views per hour measured over at least five minutes. Reserve up to two initial search positions. Require a direct correction lead, a primary passage at final review and a fresh feed growth check before publishing. |
+
+Search positions never guarantee submission. If no earlier sample exists and other research is exhausted, the session can wait once for a second measurement. The writer skips posts at or beyond 48 hours.
 
 The same one-time search can revisit an unsuccessful research attempt after five minutes when no public queue or submission record exists. It checks the original without seeing the previous text or score. Where an earlier search lacked a confirmed page opening, a dedicated retrieval can try once to match a passage against the source body. A separate judge must reopen the same URL. The writer skips earlier scored texts using their hashes. A previous final veto remains binding.
 
@@ -53,7 +64,7 @@ python src/replay_quota_screen.py .run/live-20261212/run.jsonl --since 2026-12-1
 
 ### Reviewing a skipped post
 
-In `src/compete.py`, the public `--public-research-on-quota` path can reconsider a writer's `NO NOTE NEEDED` decision while writing capacity remains. Each pass considers up to three unsubmitted originals still in the feed and younger than 24 hours, subject to any shorter configured window. The usual topic prior, reach, recency and reader leads set their order. Earlier skips in the same database are eligible even when the original reason is missing.
+In `src/compete.py`, the public `--public-research-on-quota` path can reconsider a writer's `NO NOTE NEEDED` decision while writing capacity remains. Each pass considers up to three unsubmitted originals in the eligible age bands. Windows up to 36 hours retain the previous 24-hour maximum for reconsideration. The usual topic prior, reach, recency and reader leads set their order. Earlier skips in the same database are eligible even when the original reason is missing.
 
 The second reviewer gets the original context and attachments without the first decision. A disagreement needs a concrete claim, material difference, passage and an opened HTTPS source. A third call considers both positions and must independently open the same page and uphold the correction. These roles use separate requests to the configured model. Only the URL goes back to the writer as an untrusted lead. Draft verification, X evaluation, final review, deduplication and quota checks still apply.
 

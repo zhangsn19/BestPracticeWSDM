@@ -62,6 +62,28 @@ class SecondPassTests(TestCase):
         self.search.assert_not_called()
         self.assertFalse(self.stats)
 
+    def test_extended_review_covers_older_posts_but_still_requires_two_page_opens(self):
+        def check(hours):
+            return quota_rank.shortlist(self.db, self.visible, self.rows, self.pace, self.now,
+                                        hours*3600, "test", None, public_multi_agent=True, second_pass_stats=self.stats)
+        self.add("1", age=30*3600)
+        self.verdicts()
+        self.assertFalse(check(36))
+        self.search.assert_not_called()
+        self.assertEqual([p.post.post_id for p in check(48)], ["1"])
+        self.add("2", age=40*3600, issue=1, evidence=1)
+        self.pace["2"] = Pace("rising", 1500, 1)
+        self.verdicts(second=False)
+        self.assertFalse(check(48))
+        self.assertEqual(self.stats["attempted"], 1)
+        self.add("3", age=41*3600, cached=False)
+        self.pace["3"] = Pace("rising", 2000, 1)
+        self.probe.side_effect = TimeoutError()
+        self.verdicts()
+        self.assertEqual([p.post.post_id for p in check(48)], ["3"])
+        self.assertEqual(self.search.call_count, 6)
+        self.assertEqual(self.stats["recovered"], 1)
+
     def test_prior_solo_search_gap_needs_two_independent_source_opens(self):
         self.add("1", level=0, issue=1, evidence=0)
         self.db.execute("CREATE TABLE quota_solo_search(post TEXT PRIMARY KEY, checked REAL)")

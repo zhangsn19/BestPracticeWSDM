@@ -134,6 +134,57 @@ class RankingTests(TestCase):
             quota.step(self.db, args, self.posts, Mock(), Mock(), Mock(), self.now+100, 1)
             self.assertEqual(candidates.call_args.args[1], self.posts[1:])
 
+    def test_extended_window_bonuses_keep_topic_prior_and_legacy_scores(self):
+        now = int(self.now)
+        post = self.posts[0]
+        fit = post_cohorts.monthly_fit()
+        for hours, state, extra in ((11, "unknown", 4), (12, "rising", 0), (23, "rising", 0),
+                                    (24, "rising", 4), (30, "unknown", 0), (35, "rising", 4), (36, "rising", 0)):
+            with self.subTest(hours=hours, state=state):
+                post.post.created_at = datetime.fromtimestamp(now-hours*3600, UTC)
+                pace = rising_posts.Pace(state, 2000, 1)
+                scores = [quota_rank.score(post, pace, now, h*3600, fit, 1, 1, 1) for h in (24, 36, 48)]
+                self.assertEqual(scores[0], scores[1])
+                self.assertEqual(scores[1]["cluster"], scores[2]["cluster"])
+                self.assertEqual(scores[1]["crh"], scores[2]["crh"])
+                self.assertAlmostEqual(scores[2]["score"]-scores[1]["score"], extra)
+
+    def test_extended_probe_budget_cannot_be_exhausted_by_young_posts(self):
+        visible, pace, rows = {}, {}, {}
+        for i, hours in enumerate([2]*25 + [30]*5 + [40]*4):
+            pid = str(i)
+            item = self.posts[0].model_copy(deep=True)
+            item.post.post_id = pid
+            item.post.created_at = datetime.fromtimestamp(self.now-hours*3600, UTC)
+            visible[pid] = item
+            rows[pid] = (3 if hours == 2 else 0, None, None, 0)
+            pace[pid] = rising_posts.Pace("unknown" if i in (25, 26) else "rising", 1000, 1)
+        def probe(batch, model):
+            return {p.post.post_id: dict(issue=1, evidence=1, clarity=1, direct=True) for p in batch}
+        with patch.object(quota_rank, "probe", side_effect=probe) as search:
+            result = quota_rank.shortlist(self.db, visible, rows, pace, self.now, 48*3600, None, None)
+        ids = {int(p.post.post_id) for p in result}
+        self.assertEqual(search.call_count, 5)
+        self.assertEqual(len(ids), 20)
+        self.assertEqual(ids.intersection(range(25, 30)), {27, 28, 29})
+        self.assertEqual(len(ids.intersection(range(30, 34))), 2)
+
+    def test_after_36h_direct_lead_required_on_first_probe_cache_and_model_failure(self):
+        visible = {p.post.post_id: p for p in self.posts}
+        pace = {pid: rising_posts.Pace("rising", 1500, 1) for pid in visible}
+        rows = {pid: (3, None, None, 0) for pid in visible}
+        for item in self.posts:
+            item.post.created_at = datetime.fromtimestamp(self.now-37*3600, UTC)
+        def check():
+            return quota_rank.shortlist(self.db, visible, rows, pace, self.now, 48*3600, None, None)
+        with patch.object(quota_rank, "probe", side_effect=TimeoutError()):
+            self.assertFalse(check())
+        ratings = {pid: dict(issue=1, evidence=1, clarity=1, direct=pid=="1") for pid in visible}
+        with patch.object(quota_rank, "probe", return_value=ratings) as search:
+            self.assertEqual(check(), self.posts[1:])
+            self.assertEqual(check(), self.posts[1:])
+            search.assert_called_once()
+
     def test_source_scope_backfill_excludes_published_and_only_loads_once(self):
         import json
         from pathlib import Path

@@ -17,7 +17,6 @@ from note_writer.write_note import (
 )
 
 LIMIT = 3
-DAY = 24 * 3600
 DISAGREE = "material_discrepancy"
 REOPEN = "correction_supported"
 SKIP = (*ABSTENTION_REASONS, "insufficient_evidence")
@@ -124,7 +123,8 @@ def initialize(db):
 
 def pending(db, posts, pace, now, horizon):
     """The old writer recorded only an outcome. Include those originals without resetting attempts."""
-    visible = {p.post.post_id: p for p in posts if rising_posts.fresh(p, now, min(DAY, horizon))}
+    limit = quota_rank.review_horizon(horizon)
+    visible = {p.post.post_id: p for p in posts if rising_posts.fresh(p, now, limit)}
     if not visible:
         return []
     marks = ",".join("?" for _ in visible)
@@ -148,9 +148,10 @@ def pending(db, posts, pace, now, horizon):
 def reconsider(db, log, workers, candidates, model, end, horizon):
     """Claim once in SQLite on the main thread. Workers have no writer or submission access."""
     jobs = {}
+    limit = quota_rank.review_horizon(horizon)
     for item, reason in candidates:
         pid, now = item.post.post_id, time.time()
-        if now >= end or not rising_posts.fresh(item, now, min(horizon, DAY)):
+        if now >= end or not rising_posts.fresh(item, now, limit):
             continue
         with db:
             claimed = db.execute("""INSERT INTO quota_abstention_reviews(post,first_reason,checked)

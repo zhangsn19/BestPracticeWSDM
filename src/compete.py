@@ -1059,6 +1059,8 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
     digest = sha256(note.note_text.encode()).hexdigest()
     if mode == "public":
         audit = {}
+        tiered = row["arm"] == public_quota.ARM and quota_horizon > public_quota.LATE
+        late = tiered and time.time() >= row["created"] + public_quota.LATE
         blocked, primary = (public_quota.send_review(db, row["post"], digest,
                             setting(db, "public_research_on_quota", False))
                             if row["arm"] == public_quota.ARM else (None, False))
@@ -1072,7 +1074,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
             try:
                 verdict = public_source_review.review_for_public_send(
                     note, setting(db, "public_review_publisher_hosts", []), audit,
-                    **({"require_primary": True} if primary else {}),
+                    **({"require_primary": True} if primary or late else {}),
                     **({"multi_agent": True} if multi_agent else {}),
                 )
                 if multi_agent and verdict == "approved":
@@ -1081,6 +1083,11 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
                         verdict, audit["reason"] = "withhold", "missing_panel_approval"
                     elif note.post_id in _account_posts():
                         verdict, audit["reason"] = "withhold", "account_already_wrote"
+                if verdict == "approved" and late:
+                    if not public_quota.recheck_late_growth(db, note.post_id, row["created"], audit):
+                        verdict, audit["reason"] = "retry", "late_growth_unconfirmed"
+                if verdict == "approved" and tiered and not late and time.time() >= row["created"] + public_quota.LATE:
+                    verdict, audit["reason"] = "retry", "entered_late_tier"
             except Exception as exc:  # noqa: BLE001 -- the review failed before any POST
                 verdict = "retry"
                 audit["error"] = type(exc).__name__
@@ -1129,11 +1136,18 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         if claimed.rowcount != 1:
             return
     # The sending claim can wait on SQLite after the last review and quota check.
-    if mode == "public" and time.time() >= deadline:
+    after_claim = time.time()
+    if mode == "public" and after_claim >= deadline:
         with db:
             db.execute("""UPDATE submissions SET stage='expired',body=NULL,send_attempted=?,at=?
                           WHERE mode=? AND post=? AND stage='sending' AND draft_digest=?""",
                        (row["send_attempted"], row["at"], *key, digest))
+        return remaining if quota_driven else None
+    if mode == "public" and tiered and not late and after_claim >= row["created"] + public_quota.LATE:
+        with db:
+            db.execute("""UPDATE submissions SET stage='ready',send_attempted=?,at=?,
+                          retry_at=? WHERE mode=? AND post=? AND stage='sending' AND draft_digest=?""",
+                       (row["send_attempted"], row["at"], after_claim + 1, *key, digest))
         return remaining if quota_driven else None
     try:
         response = submit_note(note, test_mode=mode == "test")
@@ -2334,8 +2348,9 @@ def run_public_session(db, args):
     if pending or time.time() < setting(db, "submit_after_public", 0):
         record(args.log, event="public_session_end", reason="unconfirmed" if pending else "cooldown")
         return
-    initial = public_quota.refresh(db, args.log, time.time(), reason="session_start")
-    record(args.log, event="public_session_start", allowance=initial)
+    available = public_quota.refresh(db, args.log, time.time(), reason="session_start")
+    initial = min(available, getattr(args, "public_session_cap", None) or available)
+    record(args.log, event="public_session_start", allowance=initial, available=available)
     if not initial:
         reason = "quota_unavailable" if setting(db, "public_quota_snapshot", {}).get("error") else "no_capacity"
         record(args.log, event="public_session_end", confirmed=0, reason=reason)
@@ -2344,7 +2359,7 @@ def run_public_session(db, args):
         rsi.policy(db, args.model, mode="public")
     save(db, "public_session_limit", baseline + initial)
     reason = "pass_limit"
-    feed_at = None
+    feed_at = growth_due = None
     try:
         for number in range(1, 21):
             now = time.time()
@@ -2360,9 +2375,13 @@ def run_public_session(db, args):
             if pending or budget <= 0:
                 reason = "unconfirmed" if pending else "allowance_used"
                 break
-            if feed_at is None or now - feed_at >= 120:
+            if feed_at is None or now - feed_at >= 120 or (growth_due and now >= growth_due):
                 posts = _public_feed(db, args)
                 feed_at = time.time()
+                if number == 1:
+                    growth_due = public_quota.next_growth_sample(db, posts, feed_at, public_quota.post_age_limit(db))
+                elif growth_due and feed_at >= growth_due:
+                    growth_due = None
             stats = {}
             args.quota_batch_slots = budget
             done = public_quota.step(db, args, posts, assess, remember, flush, END, budget,
@@ -2379,6 +2398,12 @@ def run_public_session(db, args):
                 reason = "unconfirmed" if pending else "allowance_used"
                 break
             if not (done or stats.get("remaining") or stats.get("unprobed") or stats.get("more_abstentions")):
+                if growth_due and growth_due < END and number < 20:
+                    wait = max(0, growth_due - time.time())
+                    record(args.log, event="public_growth_wait", seconds=round(wait, 1))
+                    time.sleep(wait)
+                    feed_at = growth_due = None
+                    continue
                 reason = "pool_exhausted"
                 break
     except Exception:
@@ -2593,8 +2618,10 @@ if __name__ == "__main__":
         metavar="1..100",
         help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
-    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 37), default=24, metavar="1..36",
-                        help="Public quota horizon (default 24h). After 24h require measured growth of 1000 views/h.")
+    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 49), metavar="1..48",
+                        help="Public horizon. Default 48h for multi-agent sessions and 24h otherwise.")
+    parser.add_argument("--public-session-cap", type=int, choices=range(1, 66), metavar="1..65",
+                        help="Limit confirmed submissions in this multi-agent session, even if X allows more.")
     parser.add_argument("--public-quota-model",
                         help="Model for quota candidate ranking, source research and both evidence checks.")
     parser.add_argument("--public-research-on-quota", action="store_true",
@@ -2694,9 +2721,12 @@ if __name__ == "__main__":
     parser.add_argument("--once", action="store_true")
     os.umask(0o077)
     args = parser.parse_args()
-    if args.public_multi_agent and (not args.public_research_on_quota or args.public_corpus
-                                    or args.public_max_post_age_hours > 24):
-        parser.error("--public-multi-agent requires --public-research-on-quota, --model and an age limit <= 24h")
+    if args.public_max_post_age_hours is None:
+        args.public_max_post_age_hours = 48 if args.public_multi_agent else 24
+    if args.public_multi_agent and (not args.public_research_on_quota or args.public_corpus):
+        parser.error("--public-multi-agent requires --public-research-on-quota and --model")
+    if (args.public_session_cap or args.public_max_post_age_hours > 36) and not args.public_multi_agent:
+        parser.error("A per-session cap or a window over 36h requires --public-multi-agent")
     if args.public_research_on_quota and not (args.publish_when_admitted and args.public_quota_fill):
         parser.error("--public-research-on-quota requires --publish-when-admitted and --public-quota-fill")
     if args.public_reader_priority and not args.public_type_study:
