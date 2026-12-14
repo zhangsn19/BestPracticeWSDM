@@ -598,7 +598,7 @@ def next_page_candidates(db, args, cursor, now):
 
 
 def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallback=False, pace=None, wide=False,
-               public_multi_agent=False, second_pass_stats=None):
+               public_multi_agent=False, second_pass_stats=None, early=False):
     horizon = post_age_limit(db)
     visible = {
         p.post.post_id: p
@@ -643,6 +643,8 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     if wide and pace:
         options = (dict(public_multi_agent=True, second_pass_stats=second_pass_stats, check_missing_pages=True)
                    if public_multi_agent else {})
+        if early:
+            options["early"] = True
         return quota_rank.shortlist(db, visible, rows, pace, now, horizon, model, log, **options)
     impression_rates = {}
     if open_quota_fallback:
@@ -914,6 +916,18 @@ def _research_rounds(db, args, workers, selected, listed, pace, wide, policy, as
     yield from run(reopened)
 
 
+def early_arrivals(db, listed, pace, now, horizon):
+    """Give a single probe batch to new arrivals before spending time on archived retries."""
+    db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe (post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
+    seen = {row[0] for row in db.execute("""
+        SELECT post FROM quota_record_probe UNION SELECT post FROM submissions WHERE mode='public'
+        UNION SELECT post FROM public_quota_candidates WHERE attempts>0""")}
+    fresh = [p for p in listed if p.post.post_id not in seen
+             and rising_posts.fresh(p, now, min(horizon, 12*3600)) and quota_selection.intact(p)]
+    return sorted(fresh, key=lambda p: quota_rank.early_signal(
+        now - p.post.created_at.timestamp(), pace[p.post.post_id]), reverse=True)[:4]
+
+
 def expanded_candidates(db, listed, pace, now, horizon):
     """Give unresolved research one new source-first attempt, without reopening the submission queue."""
     db.execute("""CREATE TABLE IF NOT EXISTS public_expanded_research(
@@ -992,14 +1006,22 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 listed = [p for p in listed if within_tier(p, pace[p.post.post_id], now, horizon)]
         else:
             listed = [p for p in listed if rising_posts.fresh(p, now, HORIZON)]
-    pool = expanded_candidates(db, listed, pace, now, horizon) if expand else []
-    if pool:
-        record(args.log, event="public_expanded_research", selected=len(pool))
+    pool = []
+    if expand:
+        arrivals = early_arrivals(db, listed, pace, now, horizon)
+        if arrivals:
+            pool = candidates(db, arrivals, research_model or args.model, now, args.log,
+                              wide=True, pace=pace, public_multi_agent=True, early=True)
+            record(args.log, event="public_early_arrivals", checked=len(arrivals), selected=len(pool))
+        if not pool:
+            pool = expanded_candidates(db, listed, pace, now, horizon)
+            if pool:
+                record(args.log, event="public_expanded_research", selected=len(pool))
     pool = pool or candidates(
         db, listed, research_model or args.model, now, args.log,
         prepare_for=prepare_for, pace=pace, wide=wide,
         open_quota_fallback=remaining > 0 and getattr(args, "public_research_on_quota", False),
-        **(dict(public_multi_agent=True, second_pass_stats=second_pass_stats)
+        **({"public_multi_agent": True, "second_pass_stats": second_pass_stats, "early": expand}
            if getattr(args, "public_multi_agent", False) else {}),
     )
     fit = getattr(args, "public_type_fit", None) if getattr(args, "public_reader_priority", False) else None
@@ -1017,8 +1039,9 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
         selected = pool[:1] if prepare_for else reserve_vote_slot(db, pool, budget, fit, now, pace=pace)
     if pace and selected:
         record(args.log, event="public_rising_selection", selected=[
-            dict(post=p.post.post_id, age_minutes=round((research_at-p.post.created_at.timestamp())/60, 1),
-                 state=pace[p.post.post_id].state, impressions_per_hour=round(pace[p.post.post_id].per_hour))
+            {"post": p.post.post_id, "age_minutes": round((research_at-p.post.created_at.timestamp())/60, 1),
+             "state": pace[p.post.post_id].state, "impressions_per_hour": round(pace[p.post.post_id].per_hour),
+             "recent_rate": pace[p.post.post_id].recent_rate, "acceleration": pace[p.post.post_id].acceleration}
             for p in selected])
     if not selected and not (wide and abstention_review.pending(db, listed, pace, research_at, horizon)):
         return 0
@@ -1149,8 +1172,16 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                     flush(db, args.log, "public", selected_post=p.post.post_id)
                     if draft.note:
                         repair_withheld(db, args, p, draft.note, used_policy, assess, flush, end, research_model)
-                    state = db.execute("SELECT stage,send_attempted FROM submissions WHERE mode='public' AND post=?",
+                    state = db.execute("SELECT stage,send_attempted,withheld_reason FROM submissions WHERE mode='public' AND post=?",
                                        (p.post.post_id,)).fetchone()
+                    if expand and state and (
+                        (state[0] == "rejected" and state[2] == "post_full")
+                        or (state[0] == "ready" and state[1] == 0)
+                    ):
+                        # A full original or a deferred pre-send review need not discard other workers' drafts.
+                        if time.time() < end and refresh(db, args.log, time.time(), reason="next_candidate") > 0:
+                            continue
+                        break
                     if state and state[0] == "confirmed":
                         slots -= 1
                         if slots > 0 and time.time() < end and refresh(db, args.log, time.time(), reason="before_send") > 0:

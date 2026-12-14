@@ -8,6 +8,8 @@ class Pace:
     state: str
     per_hour: float
     priority: float
+    recent_rate: float | None = None
+    acceleration: float = 0.0
 
     @property
     def key(self):
@@ -49,12 +51,21 @@ def measure(db, posts, now, horizon):
         age = now - post.created_at.timestamp()
         state = "unknown"
         rate = max(0, post.impression_count or 0) * 3600 / max(age, 900)
+        recent_rate, acceleration = None, 0.0
         if readings and post.impression_count is not None:
             latest, count = readings[-1]
+            # Short samples are a ranking signal only. Never promote them to a verified 5m rate.
+            if now - latest <= 120 and count == post.impression_count and latest - readings[0][0] >= 90:
+                at, previous = next(r for r in reversed(readings) if latest - r[0] >= 90)
+                recent_rate = (count - previous) * 3600 / (latest - at)
+                if at - readings[0][0] >= 90:
+                    baseline = (previous - readings[0][1]) * 3600 / (at - readings[0][0])
+                    acceleration = max(0, (recent_rate - baseline) / (recent_rate + baseline + 1000))
             if now - latest <= 120 and latest - readings[0][0] >= 300:
                 at, previous = next(r for r in reversed(readings) if latest - r[0] >= 300)
                 rate = (count - previous) * 3600 / (latest - at)
                 state = "rising" if rate > 0 else "flat"
         confidence = 0.25 if state == "unknown" else 1.0
-        result[post.post_id] = Pace(state, rate, confidence * rate * max(0, 1 - age / horizon))
+        result[post.post_id] = Pace(state, rate, confidence * rate * max(0, 1 - age / horizon),
+                                    recent_rate, acceleration)
     return result

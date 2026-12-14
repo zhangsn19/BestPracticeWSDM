@@ -214,7 +214,8 @@ def verify_positive(post, note, hosts, *, model=None, audit=None, final=False, r
     )
 
 
-def review_for_public_send(note, hosts, audit, *, expected_post=None, require_primary=False, multi_agent=False):
+def review_for_public_send(note, hosts, audit, *, expected_post=None, require_primary=False, multi_agent=False,
+                           parallel=False):
     """Review the exact, already queued text without executing a write or using its precheck score."""
     if expected_post is not None and expected_post != note.post_id:
         audit["reason"] = "queued_identity_mismatch"
@@ -236,7 +237,7 @@ def review_for_public_send(note, hosts, audit, *, expected_post=None, require_pr
     if route:
         audit["evidence"] = route
         if multi_agent:
-            return agent_panel.review(post, note, audit)
+            return agent_panel.review(post, note, audit, **({"parallel": True} if parallel else {}))
         return "approved"
     if audit.get("claim_verdict") == "insufficient":
         audit["reason"] = audit.get("citation_mismatch", "incomplete_claim_evidence")

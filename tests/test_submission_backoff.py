@@ -1,5 +1,6 @@
 import json
 import subprocess
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -441,7 +442,7 @@ class SubmissionBackoffTests(TestCase):
             compete.flush(self.db,self.log,"public")
             self.ready("2", 30)
             self.ready("3", 90)
-            with rsi.connect(self.log.parent/"db") as reopened:
+            with closing(rsi.connect(self.log.parent/"db")) as reopened, reopened:
                 compete.flush(reopened,self.log,"public")
                 compete.flush(reopened,self.log,"public")
         self.assertEqual([call.args[0].post_id for call in send.call_args_list], ["1","2"])

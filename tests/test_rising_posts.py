@@ -21,6 +21,19 @@ class RisingPostsTests(unittest.TestCase):
         for age, eligible in [(-1, False), (0, True), (14399, True), (14400, False), (86400, False)]:
             self.assertEqual(rising_posts.fresh(self.post("a", age, 1), self.now, self.limit), eligible)
 
+    def test_short_signal_requires_separate_samples_and_ignores_counter_resets(self):
+        posts = [self.post("a", 1200, 1000)]
+        for offset, count in ((-210, 1000), (-110, 1020), (0, 1240)):
+            posts[0].post.impression_count = count
+            rising_posts.observe(self.db, posts, self.now + offset)
+        pace = rising_posts.measure(self.db, posts, self.now, self.limit)["a"]
+        self.assertEqual(pace.state, "unknown")
+        self.assertEqual(pace.recent_rate, 7200)
+        self.assertGreater(pace.acceleration, .5)
+        posts[0].post.impression_count = 10
+        rising_posts.observe(self.db, posts, self.now + 100)
+        self.assertIsNone(rising_posts.measure(self.db, posts, self.now + 100, self.limit)["a"].recent_rate)
+
     def test_growth_and_recency_outweigh_total(self):
         posts = [self.post("flat", 7200, 1000000), self.post("young", 1800, 5000),
                  self.post("older", 10800, 5000)]

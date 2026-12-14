@@ -41,6 +41,54 @@ class RankingTests(TestCase):
     def test_one_slot_two_studies_only_best_sent(self):
         self.run_studies("sending", 1, 1)
 
+    def test_acceptance_counts_only_real_confirmations_and_explicit_full_posts(self):
+        self.assertEqual(quota_rank.acceptance_by_age(self.db, self.now), [.5]*4)
+        for index, (hours, stage, reason, sent) in enumerate([
+                (1, "confirmed", None, 1), (40, "rejected", "post_full", 1),
+                (3, "sending", None, 1), (2, "rejected", "panel_critic", 0),
+                (40, "confirmed", None, 0)]):
+            self.db.execute("""INSERT INTO submissions(mode,post,created,at,stage,withheld_reason,send_attempted)
+                             VALUES('public',?,?,?,?,?,?)""",
+                            (str(index), self.now-hours*3600, self.now, stage, reason, sent))
+        self.assertEqual(quota_rank.acceptance_by_age(self.db, self.now), [6/11, .5, .5, 5/11])
+
+    def test_acceleration_wins_equal_evidence_and_only_unseen_posts_get_fast_probe(self):
+        for p in self.posts:
+            p.post.created_at = datetime.fromtimestamp(self.now-3600, UTC)
+            p.post.text = "A checkable claim."
+        pace = {"0": rising_posts.Pace("unknown", 500, 0, 100, 0),
+                "1": rising_posts.Pace("unknown", 500, 0, 5000, .8)}
+        self.assertEqual(quota.early_arrivals(self.db, self.posts, pace, self.now, 172800), self.posts[::-1])
+        visible = {p.post.post_id: p for p in self.posts}
+        ratings = {pid: dict(issue=1, evidence=1, clarity=1, direct=True) for pid in pace}
+        with patch.object(quota_rank, "probe", return_value=ratings):
+            result = quota_rank.shortlist(self.db, visible, {}, pace, self.now, 172800, None, None, early=True)
+        self.assertEqual(result, self.posts[::-1])
+        self.assertFalse(quota.early_arrivals(self.db, self.posts, pace, self.now, 172800))
+
+    def test_full_post_keeps_other_worker_result_but_ambiguous_write_stops(self):
+        for stage, count in (("rejected", 2), ("sending", 1)):
+            self.db.execute("DELETE FROM submissions")
+            args = SimpleNamespace(public_research_on_quota=True, workers=2, quota_batch_slots=1,
+                                   public_multi_agent=True, public_expand_review=True, model="test", log=None)
+
+            def study(p, *args, **kwargs):
+                note = ProposedMisleadingNote(post_id=p.post.post_id, note_text="Test https://example.org",
+                                              misleading_tags=["factual_error"])
+                return Draft("positive", note, score=1), "review"
+
+            def send(db, log, mode, selected_post):
+                db.execute("""INSERT INTO submissions(mode,post,stage,send_attempted,withheld_reason)
+                           VALUES(?,?,?,1,?)""", (mode, selected_post, stage, "post_full" if stage == "rejected" else None))
+
+            with patch.object(quota, "refresh", return_value=1), patch.object(quota.rsi, "latest_trial",
+                    return_value=SimpleNamespace(serving_policy="", generation=1)), patch.object(
+                    quota, "candidates", return_value=self.posts), patch.object(quota, "study", side_effect=study):
+                flush = Mock(side_effect=send)
+                rising_posts.observe(self.db, self.posts, self.now)
+                quota.step(self.db, args, self.posts, Mock(), Mock(), flush, self.now+100, 1)
+                self.assertEqual(flush.call_count, count)
+
     def test_stop_on_uncertain_send_even_if_more_slots(self):
         self.run_studies("sending", 2, 1)
 

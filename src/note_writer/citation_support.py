@@ -3,6 +3,7 @@
 import json
 import re
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from urllib.parse import quote, urlsplit
 
@@ -141,11 +142,14 @@ def match_claims(text, citations, material, visuals, result):
 def review_claims(original, note_text, records, images, audit, *, model=None, require_primary=False):
     urls = list(dict.fromkeys(citation_links(note_text)))
     sources = {r["url"]: r for r in records if r["url"] in urls and blocks(r)}
-    for url in urls:
-        if url not in sources:
-            fetched = page_capture(url, original, model)
-            if fetched:
-                sources[url] = fetched
+    missing = [url for url in urls if url not in sources]
+    if missing:
+        # Independent captures, but retain the printed order and require every source.
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            jobs = {url: workers.submit(page_capture, url, original, model) for url in missing}
+            for url, job in jobs.items():
+                if fetched := job.result():
+                    sources[url] = fetched
     audit["citation_capture"] = {url: sources[url]["type"] if url in sources else "unreadable" for url in urls}
     if set(urls) != sources.keys():
         return "insufficient"

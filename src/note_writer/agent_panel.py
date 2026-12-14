@@ -1,6 +1,8 @@
 """Independent context, evidence and adjudication requests for an exact public draft."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from hashlib import sha256
 
 from note_writer.citation_support import STRING, object_schema
@@ -87,7 +89,7 @@ def _mapped(claims):
     )
 
 
-def review(post, note, audit, *, model=None):
+def review(post, note, audit, *, model=None, parallel=False):
     """Run after claim verification. A substantive veto is final for this draft."""
     panel = audit["agent_panel"] = {"draft_hash": sha256(note.note_text.encode()).hexdigest()}
 
@@ -110,11 +112,14 @@ def review(post, note, audit, *, model=None):
     case = {"original": original, "note": note.note_text, "claims": evidence["claims"]}
     role = "context"
     try:
-        context = panel[role] = _ask(CONTEXT_TASK, CONTEXT, original, images, model, search=True)
-        if context["verdict"] != "potentially_misleading":
-            return finish("withhold", "panel_context")
-        role = "critic"
-        critic = panel[role] = _ask(CRITIC_TASK, CRITIC, case, images, model)
+        # Both reviewers see immutable inputs and neither sees the other's answer.
+        with ThreadPoolExecutor(max_workers=1) if parallel else nullcontext() as worker:
+            challenge = worker.submit(_ask, CRITIC_TASK, CRITIC, case, images, model) if worker else None
+            context = panel[role] = _ask(CONTEXT_TASK, CONTEXT, original, images, model, search=True)
+            if context["verdict"] != "potentially_misleading":
+                return finish("withhold", "panel_context")
+            role = "critic"
+            critic = panel[role] = challenge.result() if challenge else _ask(CRITIC_TASK, CRITIC, case, images, model)
         if critic["verdict"] != "supported":
             return finish("withhold", "panel_critic")
         role = "judge"

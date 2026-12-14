@@ -19,6 +19,32 @@ from retry_yield import read_events
 HOUR = 3600
 
 
+def acceptance_by_age(db, now):
+    """Smoothed local success fraction, conditional on acceptance or an explicit full post."""
+    counts = [[0, 0] for _ in range(4)]
+    for age, accepted in db.execute("""
+            SELECT at-created, stage='confirmed' FROM submissions
+            WHERE mode='public' AND send_attempted=1 AND at BETWEEN ? AND ?
+            AND at>=created AND at-created<172800
+            AND (stage='confirmed' OR (stage='rejected' AND withheld_reason='post_full'))""",
+            (now - 30*86400, now)):
+        bucket = counts[int(age // (12*HOUR))]
+        bucket[0] += accepted
+        bucket[1] += 1
+    prior = (sum(a for a, _ in counts) + 1) / (sum(n for _, n in counts) + 2)
+    return [(a + 10*prior) / (n + 10) for a, n in counts]
+
+
+def early_signal(age, pace):
+    """Prefer early momentum. Discount lifetime averages when no second reading exists."""
+    freshness = max(0, 1 - age / (12*HOUR))
+    if pace.recent_rate is None:
+        strength = min(1, max(0, pace.per_hour) / 5000) * (.4 if pace.state == "unknown" else 1)
+    else:
+        strength = min(1, pace.recent_rate / 5000) + pace.acceleration
+    return freshness * (3 + 7 * strength)
+
+
 def review_horizon(horizon):
     """Legacy 36h mode restricted second opinions to the first day."""
     return min(horizon, (48 if horizon > 36*HOUR else 24) * HOUR)
@@ -273,11 +299,24 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
 
 
 def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi_agent=False, second_pass_stats=None,
-              check_missing_pages=False):
+              check_missing_pages=False, early=False):
     started = time.monotonic()
     if second_pass_stats is not None:
         second_pass_stats.clear()
     fit = post_cohorts.monthly_fit()
+    acceptance = acceptance_by_age(db, now) if early else None
+
+    def rank(item, **signals):
+        pid = item.post.post_id
+        row = score(item, pace[pid], now, horizon, fit, **signals)
+        if acceptance:
+            age = now - item.post.created_at.timestamp()
+            chance = acceptance[min(3, max(0, int(age // (12*HOUR))))]
+            bonus = early_signal(age, pace[pid])
+            row.update(early_bonus=round(bonus, 2), acceptance=round(chance, 4),
+                       score=round((row["score"] + bonus) * chance, 4))
+        return row
+
     db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe (post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
     cached = {pid: json.loads(data) for pid, data in db.execute(
         "SELECT post,ratings FROM quota_record_probe WHERE checked>?", (now - 7200,))}
@@ -314,13 +353,13 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                 continue
             if (cached[pid]["issue"] and cached[pid]["evidence"]
                     and (pid not in revisits or cached[pid].get("direct"))):
-                pool.append(score(item, pace[pid], now, horizon, fit, **cached[pid]))
+                pool.append(rank(item, **cached[pid]))
             elif not attempts and cached[pid]["issue"] and not cached[pid]["evidence"]:
                 gaps.append(pid)
             continue
         # Keep even text-only skips eligible for a second opinion with images and search.
         potential = max(level / 3, .35 if attached_images(item) else .1)
-        pool.append(score(item, pace[pid], now, horizon, fit, potential, potential, potential))
+        pool.append(rank(item, evidence=potential, issue=potential, clarity=potential))
     def priority(row):
         return (horizon > 36*HOUR or now - visible[row["post"]].post.created_at.timestamp() < 86400, row["score"])
 
@@ -346,7 +385,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                     db.execute("UPDATE quota_record_probe SET checked=?,ratings=? WHERE post=?",
                                (now, json.dumps(rating), pid))
                 cached[pid] = rating
-                pool.append(score(visible[pid], pace[pid], now, horizon, fit, **rating))
+                pool.append(rank(visible[pid], **rating))
         record(log, event="quota_solo_search", researched=len(gaps), recovered=len(pool))
 
     top = _research_sample(sorted(pool, key=priority, reverse=True), visible, now, horizon)
@@ -376,7 +415,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
             if rows.get(pid, (0,))[0] > 0:
                 ranked.append(row)
         elif cached[pid]["issue"] and cached[pid]["evidence"]:
-            ranked.append(score(visible[pid], pace[pid], now, horizon, fit, **cached[pid]))
+            ranked.append(rank(visible[pid], **cached[pid]))
     ranked.sort(key=priority, reverse=True)
     record(log, event="quota_crh_ranking", visible=len(visible), eligible=len(pool),
            shortlisted=len(top), ranked=ranked)

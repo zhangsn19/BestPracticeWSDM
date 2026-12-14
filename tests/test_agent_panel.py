@@ -84,6 +84,20 @@ class AgentPanelTests(TestCase):
                 if role != "judge":
                     self.assertNotIn("judge", self.audit["agent_panel"])
 
+    def test_parallel_reviewers_keep_independent_vetoes(self):
+        from threading import Barrier
+        barrier = Barrier(2, timeout=3)
+
+        def vote(prompt, schema, **kwargs):
+            self.assertIsNot(schema, panel.JUDGE)
+            barrier.wait()
+            return self.context if schema is panel.CONTEXT else dict(self.critic, verdict="unsupported")
+
+        self.ask.side_effect = vote
+        self.assertEqual(panel.review(self.post, self.note, self.audit, parallel=True), "withhold")
+        self.assertEqual(self.audit["reason"], "panel_critic")
+        self.assertEqual(self.ask.call_count, 2)
+
     def test_explicit_veto_without_a_quote_is_final(self):
         critic = dict(verdict="unsupported", decisive_evidence="", reason="No statement about entry.")
         self.assertEqual(self.run_panel(self.context, critic, self.judge), "withhold")

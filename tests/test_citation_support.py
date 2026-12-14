@@ -33,6 +33,20 @@ class CitationSupportTests(TestCase):
                                         images, audit)
         return verdict, audit
 
+    def test_parallel_capture_still_requires_each_source(self):
+        from threading import Barrier
+        barrier = Barrier(2, timeout=3)
+
+        def capture(url, *args):
+            barrier.wait()
+            return self.records[0] if url == self.a else None
+
+        with patch.object(support, "page_capture", side_effect=capture):
+            verdict, audit = self.check(self.valid, records=[])
+        self.assertEqual(verdict, "insufficient")
+        self.assertEqual(audit["citation_capture"][self.b], "unreadable")
+        self.model.assert_not_called()
+
     def test_all_exact_spans_and_mapped_sources_are_required(self):
         self.assertEqual(self.check(self.valid)[0], "supported")
         self.assertFalse(self.model.call_args.kwargs["search"])

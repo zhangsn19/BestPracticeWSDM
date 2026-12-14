@@ -1073,11 +1073,14 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
             audit["reason"] = blocked
         else:
             try:
+                review_started = time.monotonic()
                 verdict = public_source_review.review_for_public_send(
                     note, setting(db, "public_review_publisher_hosts", []), audit,
                     **({"require_primary": True} if primary or late else {}),
                     **({"multi_agent": True} if multi_agent else {}),
+                    **({"parallel": True} if expand else {}),
                 )
+                audit["review_seconds"] = round(time.monotonic() - review_started, 2)
                 if multi_agent and verdict == "approved":
                     panel = audit.get("agent_panel") or {}
                     if panel.get("decision") != "approved" or panel.get("draft_hash") != digest:
@@ -2403,7 +2406,8 @@ def run_public_session(db, args):
             if pending or budget <= 0:
                 reason = "unconfirmed" if pending else "allowance_used"
                 break
-            if feed_at is None or now - feed_at >= 120 or (growth_due and now >= growth_due):
+            refresh_interval = 95 if getattr(args, "public_expand_review", False) else 120
+            if feed_at is None or now - feed_at >= refresh_interval or (growth_due and now >= growth_due):
                 posts = _public_feed(db, args)
                 feed_at = time.time()
                 if number == 1 and not getattr(args, "public_expand_review", False):
