@@ -29,9 +29,11 @@ if retry_log.exists():
         evidence_attempts.setdefault(event['post'], []).append(event)
 
 def evidence_digest(fields):
-    _, original, quoted, suggestions, sources = fields
+    _, original, quoted, suggestions, sources, reply = fields
     urls = sorted({source['url'] for source in sources if source.get('url')})
     evidence = (original, quoted, suggestions, urls)
+    if reply:
+        evidence += (reply,)
     return sha256(json.dumps(evidence, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 def can_research(pid, fields):
@@ -156,6 +158,7 @@ while time.time() < compete.END:
                         p.impression_count or 0, p.text[:550],
                         ctx.quoted_post.text[:350] if ctx.quoted_post else '',
                         ctx.note_request_suggestions, ctx.suggested_source_links_with_counts,
+                        ctx.in_reply_to_post.text if ctx.in_reply_to_post else "",
                     )
                     parent = prior_posts.get(p.post_id)
                     if (parent and can_revise(p.post_id, fields, parent)) or (
