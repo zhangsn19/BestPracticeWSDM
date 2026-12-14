@@ -1395,10 +1395,11 @@ def write_skill_memory(path: Path, db, model, reports, mode, receipts):
     if path.exists() and path.read_text() == body:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as temporary:
-        try:
+    temporary = NamedTemporaryFile(mode="w", dir=path.parent, delete=False)
+    try:
+        # Windows cannot atomically replace an open feedback file.
+        with temporary:
             temporary.write(body)
-            temporary.flush()
-            os.replace(temporary.name, path)
-        finally:
-            Path(temporary.name).unlink(missing_ok=True)
+        os.replace(temporary.name, path)
+    finally:
+        Path(temporary.name).unlink(missing_ok=True)
