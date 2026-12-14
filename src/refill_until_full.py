@@ -138,16 +138,22 @@ while time.time() < compete.END:
         cursor = None
         visited_cursors = set()
         pages_read = 0
+        retried_page = False
         full_scan = last_complete_scan is None or time.monotonic() - last_complete_scan >= 300
         while True:
             try:
                 posts, cursor = get_eligible_page(100, cursor, test_mode=False, include_link_entities=True)
             except Exception as exc:
+                if not retried_page and compete.http_status(exc) in (None, 502, 503, 504):
+                    retried_page = True
+                    time.sleep(2)
+                    continue
                 if not pool:
                     raise
                 compete.record(log, event="public_refill_partial_feed", candidates=len(pool),
                                error=type(exc).__name__)
                 break
+            retried_page = False
             pages_read += 1
             for ctx in posts:
                 if ctx.unavailable_references or ctx.has_media_attachments:
@@ -212,7 +218,7 @@ while time.time() < compete.END:
         candidate_ids = list(dict.fromkeys(newest + with_source_leads + by_reach))[:45]
         top = {pid: unseen[pid] for pid in candidate_ids}
         if not top:
-            if full_scan and time.monotonic() - last_empty_scan >= 300:
+            if full_scan and not cursor and time.monotonic() - last_empty_scan >= 300:
                 compete.record(
                     log, event="public_refill_no_new_candidates",
                     pages_read=pages_read, eligible_for_screening=len(pool),
