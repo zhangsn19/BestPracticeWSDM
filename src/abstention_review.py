@@ -10,6 +10,7 @@ import quota_rank
 import rising_posts
 from data_models import ABSTENTION_REASONS
 from iterate import record
+from note_writer.citation_support import normalized, page_capture
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.write_note import (
     NO_NOTE_NEEDED, URL_PATTERN, _get_post_with_context_description_for_prompt, attached_images,
@@ -46,17 +47,20 @@ class Review:
     lead: str | None = None
 
 
-def _opened(url, actions):
+def _record_url(url):
     if (not isinstance(url, str) or len(url) > 2048 or not URL_PATTERN.fullmatch(url)
             or "\\" in url or not url.isprintable()):
         return False
     try:
         parsed = urlsplit(url)
         return (parsed.scheme == "https" and bool(parsed.hostname) and parsed.username is None
-                and parsed.port in (None, 443)
-                and any(urldefrag(url).url == urldefrag(action).url for action in actions))
+                and parsed.port in (None, 443))
     except ValueError:
         return False
+
+
+def _opened(url, actions):
+    return _record_url(url) and any(urldefrag(url).url == urldefrag(action).url for action in actions)
 
 
 def review(item, reason, model):
@@ -64,8 +68,14 @@ def review(item, reason, model):
     context = _get_post_with_context_description_for_prompt(item)
     kwargs = dict(images=attached_images(item), search=True, model_override=model, timeout=60)
     opened = []
+    capture = reason == "missing_page_open"
+    instruction = (
+        "Use open_page to access the original publisher's record, including the relevant date. "
+        "Copy one short, contiguous passage exactly in the source language. Avoid search snippets. "
+        "If the target cannot be opened, find an accessible primary record or abstain. "
+    ) if capture else ""
     opinion = get_grok_search_json_response(
-        INSTRUCTIONS + "Independently check the case both for and against a correction. "
+        INSTRUCTIONS + instruction + "Independently check the case both for and against a correction. "
         "Use material_discrepancy only when a specific, checkable assertion is misleading. "
         "Give the claim, what changes for readers, one direct HTTPS URL you opened, and a short "
         "exact supporting passage. Otherwise select the appropriate abstention.\n" + context,
@@ -78,13 +88,22 @@ def review(item, reason, model):
                        and len(opinion[k]) <= 1000 for k in ("claim", "difference", "passage"))):
         return Review("invalid_review")
     url = opinion.get("url")
-    if not _opened(url, opened):
+    if capture:
+        if not _record_url(url):
+            return Review("invalid_record_url")
+        # This request gets the original but never the proposed passage, verdict or previous draft.
+        body = page_capture(url, context, model)
+        if not body or body.get("url") != url:
+            return Review("record_unavailable")
+        if not any(normalized(opinion["passage"]) in normalized(p) for p in body.get("passages", [])):
+            return Review("passage_not_matched")
+    elif not _opened(url, opened):
         return Review("unverified_source")
     actions = []
     ruling = get_grok_search_json_response(
         INSTRUCTIONS + "Resolve a disagreement. Earlier checks could not establish a need for a note. "
         "The other reviewer suggests a discrepancy. Test the strongest alternative interpretation. "
-        "Reopen the cited record yourself. Choose correction_supported and repeat the exact URL "
+        "Use open_page to reopen the cited record yourself. Choose correction_supported and repeat the exact URL "
         "only if the passage is present and directly establishes a material correction for this "
         "post. Extra background alone is insufficient. In doubt choose insufficient_evidence.\n"
         + json.dumps({"original": context, "first_reason": reason, "review": opinion}, ensure_ascii=False),

@@ -181,6 +181,24 @@ class SecondPassTests(TestCase):
             self.assertEqual(self.stats["attempted"], 0)
         self.assertEqual(self.search.call_count, 3)
 
+    def test_only_missing_open_can_receive_one_dedicated_retrieval(self):
+        self.add("1")
+        self.add("2")
+        self.verdicts(first=False)
+        self.assertFalse(self.run_pass())
+        self.db.execute("UPDATE quota_second_pass SET reviewer='already_accurate' WHERE post='2'")
+        self.verdicts()
+        with patch.object(abstention_review, "page_capture", return_value={
+                "url": "https://city.gov/report", "passages": ["The total was 152."]}) as capture:
+            def check():
+                return quota_rank.shortlist(self.db, self.visible, self.rows, self.pace, self.now, 86400,
+                                            "test", None, public_multi_agent=True, check_missing_pages=True)
+            self.assertEqual([i.post.post_id for i in check()], ["1"])
+            self.assertFalse(check())
+            capture.assert_called_once()
+        self.assertEqual(self.db.execute("SELECT post FROM quota_page_checks").fetchall(), [("1",)])
+        self.assertFalse(self.db.execute("SELECT 1 FROM submissions").fetchone())
+
     def test_prior_draft_excludes_missing_record_cooldown_final_outcomes_and_submissions(self):
         self.prior_draft("1", "NO NOTE NEEDED")
         self.prior_draft("2", verified="review")

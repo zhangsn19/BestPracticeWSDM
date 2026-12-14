@@ -72,6 +72,23 @@ class ReviewerTests(TestCase):
                 self.assertIsNone(self.check().lead)
 
 
+    def test_missing_open_can_only_recover_from_matching_body_and_independent_open(self):
+        with patch.object(reviews, "page_capture") as capture:
+            def retry():
+                return reviews.review(item(), "missing_page_open", "mock")
+            self.ask.return_value = OPINION
+            for source in (None, {"url": URL, "passages": ["Opening time not announced"]},
+                           {"url": URL + "-different", "passages": [OPINION["passage"]]}):
+                capture.return_value = source
+                self.assertIsNone(retry().lead)
+            capture.return_value = {"url": URL, "passages": ["Grand opening:  Tuesday morning"]}
+            self.ask.side_effect = [OPINION, RULING]
+            self.assertIsNone(retry().lead)
+            self.ask.side_effect = answer
+            self.assertEqual(retry().lead, URL)
+            self.assertNotIn(OPINION["passage"], capture.call_args.args[1])
+
+
 class ReviewIntegrationTests(TestCase):
     def setUp(self):
         self.db = sqlite3.connect(":memory:")

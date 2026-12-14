@@ -576,7 +576,8 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
                     (c.post.post_id, level),
                 )
     if wide and pace:
-        options = dict(public_multi_agent=True, second_pass_stats=second_pass_stats) if public_multi_agent else {}
+        options = (dict(public_multi_agent=True, second_pass_stats=second_pass_stats, check_missing_pages=True)
+                   if public_multi_agent else {})
         return quota_rank.shortlist(db, visible, rows, pace, now, horizon, model, log, **options)
     impression_rates = {}
     if open_quota_fallback:
