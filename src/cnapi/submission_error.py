@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 
 POST_INELIGIBLE = "The post is ineligible to write a note via API call."
+POST_FULL = "Failed to create a note. The number of AI API notes on this post has reached limit."
 PROBLEM = re.compile(r"https://api\.(?:twitter|x)\.com/2/problems/([a-z0-9-]{1,80})")
 ACCOUNT_PROBLEMS = {"client-forbidden", "usage-capped", "rate-limit-exceeded"}
 
@@ -33,7 +34,10 @@ class SubmissionError(RuntimeError):
             wait_headers = headers if status == 429 or exhausted else {"retry-after": headers.get("retry-after", "")}
             self.retry_at = retry_time(wait_headers)
         # The generic not-authorized-for-resource problem can also indicate an account allowlist.
-        self.post_specific = (
+        self.full_post = (status == 403 and POST_FULL in self.messages
+                          and set(self.messages) <= {POST_FULL, "Forbidden"} and not self.codes
+                          and self.problem not in ACCOUNT_PROBLEMS and self.retry_at is None and not exhausted)
+        self.post_specific = self.full_post or (
             status == 403
             and POST_INELIGIBLE in self.messages
             and self.problem not in ACCOUNT_PROBLEMS

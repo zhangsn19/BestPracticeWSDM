@@ -10,7 +10,7 @@ import compete
 import public_quota
 import rsi
 from cnapi import legacy_auth, submit_note
-from cnapi.submission_error import POST_INELIGIBLE, SubmissionError, retry_time
+from cnapi.submission_error import POST_FULL, POST_INELIGIBLE, SubmissionError, retry_time
 from data_models import ProposedMisleadingNote
 
 
@@ -62,6 +62,34 @@ class SubmissionBackoffTests(TestCase):
         self.assertTrue(all(row[0] == self.now + 300 for row in retries))
         self.assertEqual([e["verdict"] for e in self.events("public_final_review")],
                          ["withhold", "retry", "retry", "approved"])
+
+    def test_full_post_does_not_block_the_next_eligible_original(self):
+        compete.save(self.db, "quota_driven_public", True)
+        self.ready("1", 10)
+        self.ready("2", 20)
+        problem = {"title": "Forbidden", "detail": POST_FULL}
+        self.assertFalse(SubmissionError(403, problem, {"Retry-After": "80"}).post_specific)
+        self.assertFalse(SubmissionError(403, problem, {"x-rate-limit-remaining": "0"}).post_specific)
+        with (patch("compete.time.time", return_value=self.now),
+              patch("public_quota.quota", return_value={"can_write_notes": True, "remaining_quota": 1}),
+              patch("compete.receipt_audit.run"),
+              patch("compete.submit_note", side_effect=[SubmissionError(403, problem), {"data":{"id":"9"}}])):
+            compete.flush(self.db, self.log, "public")
+        self.assertEqual(dict(self.db.execute("SELECT post,stage FROM submissions")), {"1":"rejected","2":"confirmed"})
+        self.assertIsNone(compete.setting(self.db, "submit_after_public"))
+
+    def test_reconcile_only_matching_local_cooldown_for_full_post(self):
+        self.ready("1", 10)
+        self.db.execute("UPDATE submissions SET retry_at=123,send_attempted=1")
+        compete.save(self.db, "submit_after_public", 123)
+        for server_wait, retry_at in [(True, 123), (False, 124), (False, 123)]:
+            compete.record(self.log, event="submission_error", mode="public", post_id="1",
+                           retry_scope="account", http_status=403, retry_at=retry_at, server_wait=server_wait,
+                           provider_codes=[], provider_messages=["Forbidden", POST_FULL])
+            compete.reconcile_post_limit(self.db, self.log)
+            self.assertEqual(compete.setting(self.db, "submit_after_public"),
+                             123 if server_wait or retry_at != 123 else None)
+        self.assertEqual(self.db.execute("SELECT withheld_reason FROM submissions").fetchone()[0], "post_full")
 
     def test_mismatched_saved_text_and_target_cannot_be_submitted(self):
         self.ready("1", 10)

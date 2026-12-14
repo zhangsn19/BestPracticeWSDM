@@ -170,9 +170,10 @@ def review_claims(original, note_text, records, images, audit, *, model=None, re
         schema = object_schema({**REVIEW_SCHEMA["properties"], "primary_source": STRING, "central_claim": STRING})
         primary_check = (
             "Independently challenge the need for the correction. Check the strongest reasonable reading "
-            "of the author's claim and any exceptions to the rule. In central_claim copy the exact "
-            "wording of the claim span that changes the material premise, excluding incidental "
-            "attribution or metadata. In primary_source return the exact "
+            "of the author's claim and any exceptions to the rule. First split the Note into spans. "
+            "For central_claim copy exactly one claims[i].wording value verbatim, including its punctuation. "
+            "Select the span that changes the premise, never the original post's words or your own summary. "
+            "In primary_source return the exact "
             "printed URL of a firsthand record that directly settles the central factual discrepancy "
             "in its text for this subject and date. Examples include an agency's eligibility rules, "
             "an original data table or the speaker's own transcript. Return an empty string if none "

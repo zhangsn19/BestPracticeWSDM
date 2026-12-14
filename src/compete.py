@@ -58,7 +58,7 @@ import score_retry
 import writer_lock
 from check_scores import _evaluation_outcomes, get_notes_written
 from cnapi.get_api_eligible_posts import get_eligible_page, get_public_page
-from cnapi.submission_error import SubmissionError
+from cnapi.submission_error import POST_FULL, SubmissionError
 from cnapi.submit_note import submit_note
 from cnapi.xurl_util import check_xurl_ready
 from data_models import ProposedMisleadingNote, normalize_abstention_reason
@@ -1164,7 +1164,12 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         if problem and status == 403:
             details.update(provider_messages=problem.messages, provider_codes=problem.codes)
         try_other_draft = False
-        if status in (401, 403, 429):
+        if problem and problem.full_post:
+            details.update(retry_scope="post", reason="post_full")
+            with db:
+                db.execute("""UPDATE submissions SET stage='rejected',body=NULL,withheld_reason='post_full'
+                              WHERE mode=? AND post=? AND stage='sending'""", key)
+        elif status in (401, 403, 429):
             limited_to_post = bool(problem and problem.post_specific)
             fallback = 900 if status == 429 else 1800
             retry_at = (problem.retry_at if problem else None)
@@ -2337,6 +2342,27 @@ def _public_feed(db, args):
     return posts
 
 
+def reconcile_post_limit(db, log):
+    """Scope a legacy local cooldown to its post only when its exact rejection is on record."""
+    until = setting(db, "submit_after_public", 0)
+    if not until or not log.is_file():
+        return
+    error = next((e for e in reversed(list(read_events(log))) if e.get("event") == "submission_error"
+                  and e.get("mode") == "public" and e.get("retry_scope") == "account"), None)
+    if not (error and error.get("http_status") == 403 and error.get("retry_at") == until
+            and error.get("server_wait") is False and not error.get("problem_type")
+            and error.get("provider_codes") == [] and error.get("provider_messages") == ["Forbidden", POST_FULL]):
+        return
+    with db:
+        changed = db.execute("""UPDATE submissions SET stage='rejected',body=NULL,withheld_reason='post_full'
+            WHERE mode='public' AND post=? AND stage='ready' AND retry_at=? AND note_id IS NULL
+            AND send_attempted=1""", (error.get("post_id"), until)).rowcount
+        if changed:
+            db.execute("DELETE FROM state WHERE key='submit_after_public' AND value=?", (json.dumps(until),))
+    if changed:
+        record(log, event="public_post_full_reconciled", count=changed)
+
+
 def run_public_session(db, args):
     """One public-only run. A later quota release must not extend its initial allowance."""
     save(db, "public_session_limit", 0)
@@ -2345,6 +2371,7 @@ def run_public_session(db, args):
         return
     if _public_counts(db)[1]:
         sync(db, args.log, "public")
+    reconcile_post_limit(db, args.log)
     baseline, pending = _public_counts(db)
     if pending or time.time() < setting(db, "submit_after_public", 0):
         record(args.log, event="public_session_end", reason="unconfirmed" if pending else "cooldown")
