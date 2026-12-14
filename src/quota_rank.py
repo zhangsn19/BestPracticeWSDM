@@ -122,6 +122,10 @@ def previous_scope(db, log):
 
 
 SECOND_PASS_LIMIT = 4
+RESEARCH_AGAIN = (
+    "nonpositive", "unverified", "DRAFT FAILED EVIDENCE CHECK", "DRAFT FAILED FORMAT CHECK",
+    "DRAFT CITATION OUTSIDE RESEARCH RECORD", "NOT ENOUGH EVIDENCE",
+)
 
 
 def _lead_key(item):
@@ -134,7 +138,7 @@ def _lead_key(item):
 
 
 def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead_keys, stats):
-    """Recheck only untouched posts. A successful review is a lead for normal research."""
+    """Recheck an unresolved original once. A successful review is a lead for normal research."""
     # The abstention review module also uses our ranking function.
     import abstention_review
 
@@ -142,22 +146,34 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
     started = time.monotonic()
     db.execute("""CREATE TABLE IF NOT EXISTS quota_second_pass(
         post TEXT PRIMARY KEY, checked REAL, reason TEXT, reviewer TEXT, judge TEXT, source_hash TEXT)""")
-    untouched = """NOT EXISTS (SELECT 1 FROM submissions WHERE mode='public' AND post=:post)
-        AND NOT EXISTS (SELECT 1 FROM public_quota_candidates WHERE post=:post
-            AND (attempts>0 OR last_attempt IS NOT NULL OR outcome IS NOT NULL OR drafted>0))"""
+    eligible = """NOT EXISTS (SELECT 1 FROM submissions WHERE mode='public' AND post=:post)
+        AND ((:attempts=0 AND NOT EXISTS (SELECT 1 FROM public_quota_candidates WHERE post=:post
+            AND (attempts>0 OR last_attempt IS NOT NULL OR outcome IS NOT NULL OR drafted>0)))
+        OR (:attempts BETWEEN 1 AND 2 AND EXISTS (SELECT 1 FROM public_quota_candidates WHERE post=:post
+            AND attempts=:attempts AND last_attempt=:last AND last_attempt<=:now-300
+            AND outcome=:outcome AND verified IS NULL)))"""
+
+    def params(pid):
+        _, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
+        return dict(post=pid, now=now, attempts=attempts, outcome=outcome, last=last)
+
     def available(pid):
-        return db.execute(f"""SELECT 1 WHERE {untouched}
-            AND NOT EXISTS (SELECT 1 FROM quota_second_pass WHERE post=:post)""", {"post": pid}).fetchone()
+        return db.execute(f"""SELECT 1 WHERE {eligible}
+            AND NOT EXISTS (SELECT 1 FROM quota_second_pass WHERE post=:post)""", params(pid)).fetchone()
 
     queue = []
     for pid, item in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
-        if (attempts or outcome is not None or last is not None or pid not in cached
-                or (cached[pid]["issue"] and cached[pid]["evidence"])
-                or not rising_posts.fresh(item, now, horizon)
-                or not quota_selection.intact(item)):
+        if not rising_posts.fresh(item, now, horizon) or not quota_selection.intact(item):
             continue
         velocity = pace[pid]
+        if attempts and outcome in RESEARCH_AGAIN and available(pid):
+            base = score(item, velocity, now, horizon, fit, 0, 0, 0)["score"]
+            queue.append(((False, False, False, False, base, pid), pid, "prior_draft"))
+            continue
+        if (attempts or outcome is not None or last is not None or pid not in cached
+                or (cached[pid]["issue"] and cached[pid]["evidence"])):
+            continue
         rising = velocity.state == "rising"
         gap = bool(cached[pid]["issue"] and not cached[pid]["evidence"])
         conflict = level > 0 or cached[pid]["evidence"] > 0 or gap
@@ -178,10 +194,9 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
             # Claim once across repeated polls and processes, before any search is dispatched.
             with db:
                 claimed = db.execute(f"""INSERT OR IGNORE INTO quota_second_pass(post,checked,reason)
-                    SELECT :post,:now,:reason WHERE {untouched}""",
-                                     {"post": pid, "now": now, "reason": reason}).rowcount
+                    SELECT :post,:now,:reason WHERE {eligible}""", dict(params(pid), reason=reason)).rowcount
             if claimed:
-                prior = "insufficient_evidence" if reason == "evidence_gap" else "screening_no_issue"
+                prior = "insufficient_evidence" if reason in {"evidence_gap", "prior_draft"} else "screening_no_issue"
                 jobs[pid] = workers.submit(abstention_review.review, visible[pid], prior, model)
                 if len(jobs) == SECOND_PASS_LIMIT:
                     break
@@ -198,7 +213,7 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
                 db.execute("UPDATE quota_second_pass SET reviewer=?,judge=?,source_hash=? WHERE post=?",
                            (review.reviewer, review.judge, digest, pid))
             if (not accepted or not rising_posts.fresh(visible[pid], now + time.monotonic() - started, horizon)
-                    or not db.execute(f"SELECT 1 WHERE {untouched}", {"post": pid}).fetchone()):
+                    or not db.execute(f"SELECT 1 WHERE {eligible}", params(pid)).fetchone()):
                 continue
             item = visible[pid]
             # Give the writer only the URL, with no reader votes or prior verdict attached.

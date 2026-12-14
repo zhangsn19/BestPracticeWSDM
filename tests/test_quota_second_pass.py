@@ -145,3 +145,53 @@ class SecondPassTests(TestCase):
         self.assertEqual(self.stats["unprobed"], 0)
         self.assertEqual(self.stats["attempted"], 1)
         self.assertEqual(self.db.execute("SELECT post,reason FROM quota_second_pass").fetchone(), ("0", "unseen_lead"))
+
+    def prior_draft(self, pid, outcome="unverified", *, attempts=1, delay=600, digest=None, verified=None):
+        self.add(pid, age=1800)
+        self.rows[pid] = (1, outcome, self.now-delay, attempts)
+        self.db.execute("""INSERT INTO public_quota_candidates
+            (post,level,outcome,last_attempt,attempts,drafted,scored_digest,verified)
+            VALUES(?,?,?,?,?,1,?,?)""", (pid, *self.rows[pid], digest, verified))
+
+    def test_unsent_prior_draft_can_reopen_once_with_a_new_verified_lead(self):
+        self.verdicts()
+        for i, outcome in enumerate(("unverified", "nonpositive", "DRAFT FAILED FORMAT CHECK",
+                                     "DRAFT FAILED EVIDENCE CHECK", "DRAFT CITATION OUTSIDE RESEARCH RECORD",
+                                     "NOT ENOUGH EVIDENCE")):
+            with self.subTest(outcome=outcome):
+                pid = str(i)
+                self.prior_draft(pid, outcome, attempts=1+i%2, delay=300, digest="a"*64 if i%2 else None)
+                self.assertFalse(self.run_pass(enabled=False))
+                results = self.run_pass()
+                self.assertEqual([r.post.post_id for r in results], [pid])
+                self.assertEqual(results[0].suggested_source_links_with_counts[0]["url"], "https://city.gov/report")
+                self.assertEqual(self.db.execute("SELECT reason FROM quota_second_pass WHERE post=?",
+                                                 (pid,)).fetchone(), ("prior_draft",))
+                self.assertFalse(self.run_pass())
+                self.assertEqual(self.search.call_count, 2*(i+1))
+        self.assertFalse(self.db.execute("SELECT 1 FROM submissions").fetchone())
+
+    def test_prior_draft_requires_both_reviewers_to_open_the_record(self):
+        for pid, first, second in (("1", False, True), ("2", True, False)):
+            self.prior_draft(pid)
+            self.verdicts(first=first, second=second)
+            self.assertFalse(self.run_pass())
+            self.assertEqual(self.stats["attempted"], 1)
+            self.assertFalse(self.run_pass())
+            self.assertEqual(self.stats["attempted"], 0)
+        self.assertEqual(self.search.call_count, 3)
+
+    def test_prior_draft_excludes_missing_record_cooldown_final_outcomes_and_submissions(self):
+        self.prior_draft("1", "NO NOTE NEEDED")
+        self.prior_draft("2", verified="review")
+        self.prior_draft("3", delay=240)
+        self.prior_draft("4", attempts=3)
+        self.prior_draft("5", "positive")
+        self.prior_draft("6")
+        self.db.execute("DELETE FROM public_quota_candidates WHERE post='6'")
+        for pid, stage in (("7", "ready"), ("8", "sending"), ("9", "confirmed")):
+            self.prior_draft(pid)
+            self.db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public',?,?)", (pid, stage))
+        self.assertFalse(self.run_pass())
+        self.search.assert_not_called()
+        self.assertEqual(self.stats["eligible"], 0)

@@ -92,6 +92,18 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(step.call_count, 1)
         self.send.assert_not_called()
 
+    def test_retry_excludes_prior_scored_text_from_database_log_and_current_round(self):
+        self.db.execute("""INSERT INTO public_quota_candidates(post,level,attempts,scored_digest)
+                          VALUES('1',1,1,'first')""")
+        self.args.log.write_text(
+            '{"event":"draft_attempt","mode":"public","post_id":"1","draft_hash":"second","score":0}\n'
+            '{"event":"draft_attempt","mode":"public","post_id":"2","draft_hash":"other","score":1}\n')
+        item = self.item("1", 600)
+        def check(post, **options):
+            return options["previously_scored_hashes"]
+        retry = compete.public_quota._fresh_assessor(self.db, self.args.log, [item], check)
+        self.assertEqual(retry(item, previously_scored_hashes=("third",)), ("first", "second", "third"))
+
     def test_lock_excludes_second_writer_then_releases_on_close(self):
         lock = self.root / "writer.lock"
         with lock.open("a") as first, lock.open("a") as second:

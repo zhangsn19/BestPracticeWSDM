@@ -27,6 +27,7 @@ from public_precheck_pilot import ARM as PILOT_ARM
 from public_source_review import verify_positive
 from public_vote_priority import MIN_RATERS, prefer_challenger
 from quality import rating_label, snowflake_timestamp
+from retry_yield import read_events
 
 ARM = "public_quota_research"
 HORIZON = 24 * 3600
@@ -777,6 +778,31 @@ def repair_withheld(db, args, post, parent, policy, assess, flush, end, model):
         flush(db, args.log, "public", selected_post=pid)
 
 
+def _fresh_assessor(db, log, selected, assess):
+    """An independent retry cannot recycle an earlier scored draft or its score."""
+    past = {}
+    for post in selected:
+        pid = post.post.post_id
+        row = db.execute("SELECT scored_digest FROM public_quota_candidates WHERE post=? AND attempts>0",
+                         (pid,)).fetchone()
+        if row:
+            past[pid] = {row[0]} if row[0] else set()
+    if not past:
+        return assess
+    if log and log.is_file():
+        for event in read_events(log):
+            pid = event.get("post_id")
+            if (pid in past and event.get("event") == "draft_attempt" and event.get("mode") == "public"
+                    and event.get("draft_hash") and event.get("score") is not None):
+                past[pid].add(event["draft_hash"])
+
+    def fresh(post, *args, previously_scored_hashes=(), **kwargs):
+        known = past.get(post.post.post_id, set()).union(previously_scored_hashes)
+        return assess(post, *args, previously_scored_hashes=tuple(sorted(known)), **kwargs)
+
+    return fresh
+
+
 def _research_rounds(db, args, workers, selected, listed, pace, wide, policy, assess, model, end, horizon):
     """Only start the second round if the caller still needs a verified draft."""
     hosts = getattr(args, "public_scope_publisher", ()) or ()
@@ -906,6 +932,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
         prepare_for=prepare_for,
     )
     researched = 0
+    if getattr(args, "public_multi_agent", False):
+        assess = _fresh_assessor(db, args.log, selected, assess)
     with ThreadPoolExecutor(max_workers=4 if wide else len(selected)) as workers:
         completed = _research_rounds(db, args, workers, selected, listed, pace, wide, policy, assess,
                                      research_model, end, horizon)
