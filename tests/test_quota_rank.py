@@ -60,7 +60,7 @@ class RankingTests(TestCase):
                 "1": rising_posts.Pace("unknown", 500, 0, 5000, .8)}
         self.assertEqual(quota.early_arrivals(self.db, self.posts, pace, self.now, 172800), self.posts[::-1])
         visible = {p.post.post_id: p for p in self.posts}
-        ratings = {pid: dict(issue=1, evidence=1, clarity=1, direct=True) for pid in pace}
+        ratings = {pid: {"issue": 1, "evidence": 1, "clarity": 1, "direct": True} for pid in pace}
         with patch.object(quota_rank, "probe", return_value=ratings):
             result = quota_rank.shortlist(self.db, visible, {}, pace, self.now, 172800, None, None, early=True)
         self.assertEqual(result, self.posts[::-1])
@@ -71,7 +71,7 @@ class RankingTests(TestCase):
             p.post.created_at = datetime.fromtimestamp(self.now-3600, UTC)
         visible = {p.post.post_id: p for p in self.posts}
         pace = {pid: rising_posts.Pace("unknown", 0, 0, 4000, .7) for pid in visible}
-        ratings = {pid: dict(issue=0, evidence=0, clarity=0) for pid in visible}
+        ratings = {pid: {"issue": 0, "evidence": 0, "clarity": 0} for pid in visible}
         with patch.object(quota_rank, "probe", return_value=ratings) as probe:
             quota_rank.shortlist(self.db, visible, {}, pace, self.now, 172800, None, None, early=True)
             rows = {"1": (2, "NO NOTE NEEDED", self.now, 1)}
@@ -91,7 +91,7 @@ class RankingTests(TestCase):
                                               misleading_tags=["factual_error"])
                 return Draft("positive", note, score=1), "review"
 
-            def send(db, log, mode, selected_post):
+            def send(db, log, mode, selected_post, stage=stage):
                 db.execute("""INSERT INTO submissions(mode,post,stage,send_attempted,withheld_reason)
                            VALUES(?,?,?,1,?)""", (mode, selected_post, stage, "post_full" if stage == "rejected" else None))
 
