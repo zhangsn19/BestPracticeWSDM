@@ -65,6 +65,20 @@ class PostWithContext(BaseModel):
     suggested_source_links_with_counts: List[Dict[str, Any]] = []
 
 
+ABSTENTION_REASONS = (
+    "no_checkable_claim",
+    "already_accurate",
+    "context_sufficient",
+    "opinion_or_satire",
+    "other",
+)
+
+
+def normalize_abstention_reason(value: object) -> str:
+    """Keep free text and invalid or missing gateway fields out of the audit log."""
+    return value if isinstance(value, str) and value in ABSTENTION_REASONS else "unspecified"
+
+
 class NoteResult(BaseModel):
     draft: Optional[str] = None
     note: Optional[ProposedMisleadingNote] = None
@@ -72,3 +86,4 @@ class NoteResult(BaseModel):
     error: Optional[str] = None
     post: Optional[PostWithContext] = None
     context_description: Optional[str] = None
+    abstention_reason: Optional[str] = None

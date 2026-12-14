@@ -72,12 +72,17 @@ class CitationRepairTests(TestCase):
 
     def test_only_approved_rewrite_reaches_submit(self):
         self.send.return_value = {"data": {"id": "456"}}
+        self.db.execute("""INSERT INTO public_quota_candidates(post,level,score,outcome)
+                           VALUES('123',3,-0.3,'nonpositive')""")
+        self.study.return_value = Draft("positive", self.new, 0.4), "direct_records"
         compete.save(self.db, "quota_driven_public", True)
         with patch.object(compete.public_source_review, "review_for_public_send", return_value="approved"):
             self.repair()
             self.repair()
         self.send.assert_called_once_with(self.new, test_mode=False)
         self.assertEqual(self.db.execute("SELECT stage FROM submissions").fetchone()[0], "confirmed")
+        self.assertEqual(tuple(self.db.execute("SELECT score,outcome,verified FROM public_quota_candidates").fetchone()),
+                         (0.4, "positive", "direct_records"))
 
     def test_incomplete_evidence_requires_a_new_verified_correction(self):
         self.db.execute("UPDATE submissions SET withheld_reason='incomplete_claim_evidence'")

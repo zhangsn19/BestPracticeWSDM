@@ -1,7 +1,6 @@
 """Run one competition writer, compare prompts, reconcile X receipts, and resume after restart."""
 
 import argparse
-import fcntl
 import json
 import math
 import os
@@ -34,6 +33,7 @@ import public_post_priority
 import public_precheck_pilot
 import public_priority_ties
 import public_quota
+import quota_selection
 import public_reach_monitor
 import public_reach_pace
 import rising_posts
@@ -55,18 +55,20 @@ import rsi
 import rsi_feedback
 import score_outcomes
 import score_retry
+import writer_lock
 from check_scores import _evaluation_outcomes, get_notes_written
 from cnapi.get_api_eligible_posts import get_eligible_page, get_public_page
 from cnapi.submission_error import SubmissionError
 from cnapi.submit_note import submit_note
 from cnapi.xurl_util import check_xurl_ready
-from data_models import ProposedMisleadingNote
+from data_models import ProposedMisleadingNote, normalize_abstention_reason
 from draft import Draft
 from funnel import public_intake, public_yield, remember_timed_gap_draft
 from iterate import evaluate, record
 from note_writer.llm_util import model_api_key
 from note_writer.source_records import citation_links
 from note_writer.write_note import (
+    NO_NOTE_NEEDED,
     attached_images,
     reader_suggestions,
     readable_draft,
@@ -604,6 +606,8 @@ def assess(
             "cited_urls_with_reported_page_action": len(cited & opened),
         }
     stage = trace_stage or ("rewrite" if rejected is not None else "initial")
+    reason = (normalize_abstention_reason(getattr(result, "abstention_reason", None))
+              if outcome == NO_NOTE_NEEDED else None)
     if verification_input and (result.note or result.refusal == "DRAFT FAILED EVIDENCE CHECK"):
         try:
             public_record_shadow.enroll(
@@ -629,6 +633,7 @@ def assess(
         **({"revision_source_scope": revision_source_scope} if revision_source_scope else {}),
         policy_id=sha256((revision_source_scope or revision_hint or hint).encode()).hexdigest()[:12],
         outcome=outcome,
+        **({"abstention_reason": reason} if reason else {}),
         draft_hash=sha256(text.encode()).hexdigest() if text else None,
         verified=result.note is not None,
         **({"draft_ranker_shadow": shadow} if shadow else {}),
@@ -648,6 +653,7 @@ def assess(
         text if outcome == "DRAFT FAILED EVIDENCE CHECK" else None,
         tuple(research_urls),
         all_citations_opened,
+        abstention_reason=reason,
     )
 
 
@@ -870,7 +876,14 @@ def remember(
                 time.time() + 900 if decision.outcome == "error" else None,
             ),
         )
-        if decision.outcome == "positive":
+        reviewed_quota = (
+            mode == "public" and trial.phase == arm == public_quota.ARM
+            and decision.outcome == "nonpositive" and decision.quota_review is not None
+            and decision.note is not None and decision.note.post_id == post_id
+            and quota_selection.eligible(decision, decision.quota_review.route,
+                                         wide=setting(db, "public_research_on_quota", False))
+        )
+        if decision.outcome == "positive" or reviewed_quota:
             policy = (
                 trial.challenger if arm.startswith("challenger") else trial.incumbent
             )
@@ -945,9 +958,31 @@ def next_ready_draft(db, mode, now, *, screening=False, release=0, selected_post
     ).fetchone()
 
 
+def _public_counts(db):
+    return tuple(db.execute("""SELECT count(*) FILTER (WHERE stage='confirmed'),
+        count(*) FILTER (WHERE stage='sending') FROM submissions WHERE mode='public'""").fetchone())
+
+
+def _account_posts():
+    posts = set()
+    for note in get_notes_written(test_mode=False):
+        post = (note.get("info") or {}).get("post_id") or note.get("post_id")
+        if not post:
+            raise ValueError("Account history missing post ID")
+        posts.add(str(post))
+    return posts
+
+
 def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
     """Return the remaining send budget when the public queue can continue."""
     now = time.time()
+    multi_agent = mode == "public" and setting(db, "public_multi_agent", False)
+    if multi_agent:
+        confirmed, pending = _public_counts(db)
+        session_left = setting(db, "public_session_limit", 0) - confirmed
+        if pending or session_left <= 0 or not setting(db, "quota_driven_public", False) or now < START:
+            return
+        budget = min(session_left, budget) if budget is not None else session_left
     if mode == "public":
         quota_horizon = public_quota.post_age_limit(db)
         regular_horizon = public_quota.post_age_limit(db, 8 * 3600)
@@ -1024,14 +1059,28 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
     digest = sha256(note.note_text.encode()).hexdigest()
     if mode == "public":
         audit = {}
+        blocked, primary = (public_quota.send_review(db, row["post"], digest,
+                            setting(db, "public_research_on_quota", False))
+                            if row["arm"] == public_quota.ARM else (None, False))
         if note.post_id != row["post"] or (row["draft_digest"] and row["draft_digest"] != digest):
             verdict = "withhold"
             audit["reason"] = "queued_identity_mismatch"
+        elif blocked:
+            verdict = "withhold"
+            audit["reason"] = blocked
         else:
             try:
                 verdict = public_source_review.review_for_public_send(
-                    note, setting(db, "public_review_publisher_hosts", []), audit
+                    note, setting(db, "public_review_publisher_hosts", []), audit,
+                    **({"require_primary": True} if primary else {}),
+                    **({"multi_agent": True} if multi_agent else {}),
                 )
+                if multi_agent and verdict == "approved":
+                    panel = audit.get("agent_panel") or {}
+                    if panel.get("decision") != "approved" or panel.get("draft_hash") != digest:
+                        verdict, audit["reason"] = "withhold", "missing_panel_approval"
+                    elif note.post_id in _account_posts():
+                        verdict, audit["reason"] = "withhold", "account_already_wrote"
             except Exception as exc:  # noqa: BLE001 -- the review failed before any POST
                 verdict = "retry"
                 audit["error"] = type(exc).__name__
@@ -1046,7 +1095,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         now = time.time()
         if verdict == "approved" and quota_driven and not screening:
             snapshot = setting(db, "public_quota_snapshot", {})
-            if now >= snapshot.get("next_check", 0):
+            if multi_agent or now >= snapshot.get("next_check", 0):
                 remaining = min(remaining, public_quota.refresh(db, log, now, reason="after_review"))
                 now = time.time()
         horizon = quota_horizon if row["arm"] == public_quota.ARM else regular_horizon
@@ -2248,6 +2297,96 @@ def batch(db, args):
     return (5 if candidates else 30) if cursor else 90
 
 
+def _public_feed(db, args):
+    """Fetch one bounded snapshot, deduplicated across pages and the shared account."""
+    visible, cursors, cursor = {}, set(), None
+    for _ in range(4):
+        page, cursor = get_public_page(args.public_page_size or 100, cursor)
+        visible.update((p.post.post_id, p) for p in page)
+        if not cursor or cursor in cursors:
+            break
+        cursors.add(cursor)
+    written = _account_posts()
+    now = time.time()
+    horizon = public_quota.post_age_limit(db)
+    fresh = [p for p in visible.values() if rising_posts.fresh(p, now, horizon)]
+    posts = [p for p in fresh if p.post.post_id not in written]
+    rising_posts.observe(db, posts, now)
+    capture_public_head(db, posts, now)
+    record(args.log, event="public_session_feed", unique=len(visible), fresh=len(fresh),
+           already_written=len(fresh) - len(posts), available=len(posts))
+    return posts
+
+
+def run_public_session(db, args):
+    """One public-only run. A later quota release must not extend its initial allowance."""
+    save(db, "public_session_limit", 0)
+    if not START <= time.time() < END:
+        record(args.log, event="public_session_end", reason="outside_competition")
+        return
+    if _public_counts(db)[1]:
+        sync(db, args.log, "public")
+    baseline, pending = _public_counts(db)
+    if pending or time.time() < setting(db, "submit_after_public", 0):
+        record(args.log, event="public_session_end", reason="unconfirmed" if pending else "cooldown")
+        return
+    initial = public_quota.refresh(db, args.log, time.time(), reason="session_start")
+    record(args.log, event="public_session_start", allowance=initial)
+    if not initial:
+        reason = "quota_unavailable" if setting(db, "public_quota_snapshot", {}).get("error") else "no_capacity"
+        record(args.log, event="public_session_end", confirmed=0, reason=reason)
+        return
+    if not rsi.latest_trial(db, args.model, "public"):
+        rsi.policy(db, args.model, mode="public")
+    save(db, "public_session_limit", baseline + initial)
+    reason = "pass_limit"
+    try:
+        for number in range(1, 21):
+            now = time.time()
+            if now >= END or now < setting(db, "submit_after_public", 0):
+                reason = "closed_or_cooldown"
+                break
+            available = initial if number == 1 else public_quota.refresh(db, args.log, now, reason="session_check")
+            if not available:
+                reason = "quota_unavailable" if setting(db, "public_quota_snapshot", {}).get("error") else "no_capacity"
+                break
+            confirmed, pending = _public_counts(db)
+            budget = min(available, baseline + initial - confirmed)
+            if pending or budget <= 0:
+                reason = "unconfirmed" if pending else "allowance_used"
+                break
+            posts = _public_feed(db, args)
+            stats = {}
+            args.quota_batch_slots = budget
+            done = public_quota.step(db, args, posts, assess, remember, flush, END, budget,
+                                     second_pass_stats=stats)
+            # Include deferred drafts still in the eligible feed. They require the same fresh panel.
+            for item in posts:
+                pid = item.post.post_id
+                if next_ready_draft(db, "public", time.time(), selected_post=pid):
+                    flush(db, args.log, "public", selected_post=pid)
+            confirmed, pending = _public_counts(db)
+            record(args.log, event="public_session_pass", number=number, studied=done,
+                   confirmed=confirmed - baseline, pending=pending, second_pass=stats)
+            if pending or confirmed >= baseline + initial:
+                reason = "unconfirmed" if pending else "allowance_used"
+                break
+            if not (done or stats.get("remaining") or stats.get("unprobed") or stats.get("more_abstentions")):
+                reason = "pool_exhausted"
+                break
+    except Exception:
+        reason = "error"
+        raise
+    finally:
+        save(db, "public_session_limit", 0)
+        final = public_quota.refresh(db, args.log, time.time(), reason="session_end")
+        count, pending = _public_counts(db)
+        snapshot = setting(db, "public_quota_snapshot", {})
+        record(args.log, event="public_session_end", confirmed=count - baseline, pending=pending,
+               reason=reason, remaining=snapshot.get("remaining_quota"), available=final,
+               quota_error=snapshot.get("error"))
+
+
 def run(args):
     args.log.parent.mkdir(parents=True, exist_ok=True)
     args.db.parent.mkdir(parents=True, exist_ok=True)
@@ -2262,11 +2401,15 @@ def run(args):
         args.record_shadow_pool = shadow_pool
         args.record_shadow_job = None
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            writer_lock.acquire(lock)
+            if getattr(args, "public_multi_agent", False) and lock.name != str(args.db.parent / "single.lock"):
+                writer_lock.acquire(services.enter_context((args.db.parent / "single.lock").open("a")))
         except BlockingIOError:
             raise SystemExit("Another competition writer already owns this database")
         db = rsi.connect(args.db)
+        services.callback(db.close)
         initialize(db)
+        save(db, "public_multi_agent", getattr(args, "public_multi_agent", False))
         save(db, "public_max_post_age_hours", getattr(args, "public_max_post_age_hours", None))
         save(db, "quota_driven_public", getattr(args, "public_quota_fill", False))
         save(db, "public_research_on_quota", getattr(args, "public_research_on_quota", False))
@@ -2354,6 +2497,7 @@ def run(args):
             args.log,
             event="started",
             model=args.model,
+            public_multi_agent=getattr(args, "public_multi_agent", False),
             live_enabled=args.publish_when_admitted,
             public_revision_criterion=args.public_revision_criterion,
             public_evidence_retry=getattr(args,"public_evidence_retry",False),
@@ -2388,6 +2532,8 @@ def run(args):
             compare_research=args.compare_research,
             learn_from_feedback=args.learn_from_feedback,
         )
+        if getattr(args, "public_multi_agent", False):
+            return run_public_session(db, args)
         delay = 15
         finish = RATINGS_END if args.publish_when_admitted else END
         while time.time() < finish:
@@ -2412,7 +2558,6 @@ def run(args):
             if args.once:
                 break
             time.sleep(min(wait, max(0, finish - time.time())))
-        db.close()
 
 
 if __name__ == "__main__":
@@ -2449,6 +2594,8 @@ if __name__ == "__main__":
                         help="Observe arrivals while full. Rank and research the current feed after X confirms capacity.")
     parser.add_argument("--public-quota-fill", action="store_true",
                         help="Use available writing quota for an additional ranked search on currently listed posts.")
+    parser.add_argument("--public-multi-agent", action="store_true",
+                        help="One automatic public-only session with independent reviews, capped at initial X quota.")
     parser.add_argument(
         "--workers", type=int, default=4, choices=range(1, 17), metavar="1..16"
     )
@@ -2540,6 +2687,9 @@ if __name__ == "__main__":
     parser.add_argument("--once", action="store_true")
     os.umask(0o077)
     args = parser.parse_args()
+    if args.public_multi_agent and (not args.public_research_on_quota or args.public_corpus
+                                    or args.public_max_post_age_hours > 24):
+        parser.error("--public-multi-agent requires --public-research-on-quota, --model and an age limit <= 24h")
     if args.public_research_on_quota and not (args.publish_when_admitted and args.public_quota_fill):
         parser.error("--public-research-on-quota requires --publish-when-admitted and --public-quota-fill")
     if args.public_reader_priority and not args.public_type_study:

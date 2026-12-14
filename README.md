@@ -19,6 +19,44 @@ For a live RSI deployment, start a single writer with `uv run --locked python sr
 
 Add `--learn-from-feedback` to design experiments from official receipts, paired results and blinded diagnoses of scored drafts. Add `--skill-memory PATH` to refresh the installed RSI skill's `references/feedback.md` at the end of each page. The research backend processes the post and draft for diagnosis. The strategy designer sees aggregate outcomes and can change a search procedure, writing instruction or research input. The writer tests the change before adopting it. [RSI skill](.agents/skills/note-writer-rsi/SKILL.md)
 
+### One fully automated public session
+
+Run only one writer for the account. Use the persistent database and publisher configuration from your deployment. The following command can publish real Notes and consume model credits.
+
+```sh
+uv run --locked python src/compete.py --model YOUR_TEAM_MODEL --publish-when-admitted \
+  --public-quota-fill --public-research-on-quota --public-multi-agent --public-max-post-age-hours 24 \
+  --db .run/competition.sqlite3 --log .run/competition.jsonl
+```
+
+The session checks live quota, fetches up to four public pages per pass, and skips originals the account already covered. If the ordinary ranking returns nothing, two independent searches can reopen previously skipped leads. A disagreement requires an opened source and a second check of the same record. Each pass can reconsider four untouched originals and three earlier writer abstentions.
+
+After the writer and source checks, three separate model requests evaluate the exact draft. A context reader sees the original without the draft. A critic checks the correction against the original and mapped excerpts. A judge resolves their findings. Any veto blocks that draft. The sender verifies the approved text hash, checks the account history and live quota again, then records the X Note ID. The receipt audit independently checks the published text and its references without editing or deleting it.
+
+The process exits after using its initial allowance, exhausting available candidates, reaching a cooldown or unresolved write, or completing 20 passes. Inspect aggregate `public_session_feed`, `public_session_pass` and `public_session_end` events locally. Keep credentials, SQLite files and logs out of Git. The file lock protects one local deployment. Avoid running other writers or the starter Action concurrently.
+
+### Choosing a draft when writing capacity is available
+
+The public writer in `src/compete.py` uses this policy with `--public-quota-fill --public-research-on-quota --publish-when-admitted`. [X describes ClaimOpinion](https://github.com/twitter/communitynotes/blob/main/documentation/api/overview.md) as a prediction of whether the Note addresses the claim without opinion. Keep its numeric value separate from the reader status on a confirmed Note.
+
+1. Keep the original and the focused revision during the current study. When two distinct drafts score at or below zero, at least one scores at least −0.5, and the context is complete, ask a fresh researcher to check the author's strongest case against a primary record. This request uses the same model without either draft or score. An exact repeat avoids another X evaluation. An explicit `NO NOTE NEEDED` returns to the separate review process below.
+2. Check distinct versions in descending X score order. A failed rewrite need not discard a verifiable original. Positive drafts keep their ordinary material review. Scores from −0.5 through 0 receive an additional review only with complete context. This provisional local range controls research cost. Missing, malformed or nonfinite scores cannot qualify.
+3. For that range, require direct evidence or a complete record, every citation checked, an identified firsthand URL with a matched passage, and a supported claim-by-claim audit. For different posts, prefer direct corrections, then higher scores, retaining shortlist order on ties. A reviewed draft still faces the normal fresh-original check, final citation review, duplicate prevention, expiry and live quota checks. A confirmed submission still triggers the receipt audit.
+
+`public_quota_decision` records the selected text hash, original X score, outcome, and basis. `primary_passage` identifies the extra review. The logs do not establish that a discarded draft would have earned CRH. Count historical screening decisions without sending requests or modifying the writer database with the following command.
+
+```sh
+python src/replay_quota_screen.py .run/live-20261212/run.jsonl --since 2026-12-13T00:00:00+08:00 --floor -0.5
+```
+
+### Reviewing a skipped post
+
+In `src/compete.py`, the public `--public-research-on-quota` path can reconsider a writer's `NO NOTE NEEDED` decision while writing capacity remains. Each pass considers up to three unsubmitted originals still in the feed and younger than 24 hours, subject to any shorter configured window. The usual topic prior, reach, recency and reader leads set their order. Earlier skips in the same database are eligible even when the original reason is missing.
+
+The second reviewer gets the original context and attachments without the first decision. A disagreement needs a concrete claim, material difference, passage and an opened HTTPS source. A third call considers both positions and must independently open the same page and uphold the correction. These roles use separate requests to the configured model. Only the URL goes back to the writer as an untrusted lead. Draft verification, X evaluation, final review, deduplication and quota checks still apply.
+
+Check `draft_attempt.abstention_reason` for the initial reason and `public_abstention_review` for the two verdicts and source hash. Each post is claimed once in `quota_abstention_reviews` before the extra requests. A timeout or interruption consumes that opportunity. A missing verdict or missing page-open record keeps the skip in place. The review itself cannot publish. This path is separate from the starter workflow that runs `src/main.py`.
+
 ## Contents
 
 - [Overview](#overview)
@@ -325,7 +363,7 @@ After admission, you can change `TEST_MODE=true` to `TEST_MODE=false` in `.env`.
 
 The starter is deliberately simple, with one Grok call per post and a single prompt. You can use different LLMs or design different note writing prompts, strategies, and pipelines.
 
-The API also offers features the starter does not use yet. For example, `POST /2/evaluate_note` returns the ClaimOpinion score for a note; `DELETE /2/notes/{id}` allows you to delete a community note.
+The competition writer requests the ClaimOpinion score with `POST /2/notes/evaluate` in `src/iterate.py`. The API also supports deleting a Community Note with `DELETE /2/notes/{id}`.
 
 Sensitive content: Eligible posts are not filtered for adult or graphic content. To skip these posts, add possibly_sensitive to tweet.fields and drop posts where it is true. This flag is set by the author or by X, and only on posts with identified sensitive media or links. It may not filter all sensitive content. If your writer sends post media to a model, check that provider’s content policy and consider your own filter.
 

@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from cnapi.get_api_eligible_posts import get_original_for_review
 from draft import Draft
+from note_writer import agent_panel
 from note_writer.citation_support import citation_page_key, review_claims
 from note_writer.cited_pdf import short_pdf_record
 from note_writer.reader_sources import status_id
@@ -146,7 +147,9 @@ def assign(db, model, parent, now, start):
         return arm
 
 
-def verify_positive(post, note, hosts, *, model=None, audit=None, final=False):
+def verify_positive(post, note, hosts, *, model=None, audit=None, final=False, require_primary=False):
+    if require_primary and not final:
+        raise ValueError("Primary source review needs claim-level verification")
     links = set(citation_links(note.note_text))
     x_links = {url for url in links if status_id(url)}
     # Local network retrieval is restricted to official X lookups and operator-specified publisher hosts.
@@ -195,9 +198,13 @@ def verify_positive(post, note, hosts, *, model=None, audit=None, final=False):
     if not supported or not all_checked:
         return None
     if final:
+        if require_primary and audit.get("relation") not in {"direct_evidence", "complete_record"}:
+            audit["reason"] = "indirect_evidence"
+            return None
         claim_verdict = review_claims(
             _get_post_with_context_description_for_prompt(post), note.note_text, records,
             (*attached_images(post), *images), audit, model=model,
+            **({"require_primary": True} if require_primary else {}),
         )
         audit["claim_verdict"] = claim_verdict
         if claim_verdict != "supported":
@@ -207,7 +214,7 @@ def verify_positive(post, note, hosts, *, model=None, audit=None, final=False):
     )
 
 
-def review_for_public_send(note, hosts, audit, *, expected_post=None):
+def review_for_public_send(note, hosts, audit, *, expected_post=None, require_primary=False, multi_agent=False):
     """Review the exact, already queued text without executing a write or using its precheck score."""
     if expected_post is not None and expected_post != note.post_id:
         audit["reason"] = "queued_identity_mismatch"
@@ -224,9 +231,12 @@ def review_for_public_send(note, hosts, audit, *, expected_post=None):
     ):
         audit["reason"] = "original_context_unavailable"
         return "retry"
-    route = verify_positive(post, note, hosts, audit=audit, final=True)
+    route = verify_positive(post, note, hosts, audit=audit, final=True,
+                            **({"require_primary": True} if require_primary else {}))
     if route:
         audit["evidence"] = route
+        if multi_agent:
+            return agent_panel.review(post, note, audit)
         return "approved"
     if audit.get("claim_verdict") == "insufficient":
         audit["reason"] = audit.get("citation_mismatch", "incomplete_claim_evidence")

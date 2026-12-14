@@ -7,6 +7,18 @@ from dataclasses import dataclass
 from data_models import ProposedMisleadingNote
 
 
+@dataclass(frozen=True)
+class QuotaReview:
+    """A publication candidate's review, bound to one exact draft and X evaluation."""
+
+    digest: str
+    score: float
+    route: str
+    relation: str | None
+    basis: str
+    policy: str
+
+
 @dataclass
 class Draft:
     outcome: str
@@ -17,3 +29,5 @@ class Draft:
     research_urls: tuple[str, ...] = ()
     all_citations_opened: bool = False
     scored_revision: Draft | None = None
+    abstention_reason: str | None = None
+    quota_review: QuotaReview | None = None

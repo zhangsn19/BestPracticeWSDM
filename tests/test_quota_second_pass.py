@@ -1,0 +1,132 @@
+import json
+import sqlite3
+import time
+from datetime import UTC, datetime
+from unittest import TestCase
+from unittest.mock import patch
+
+import abstention_review
+import compete
+import quota_rank
+from data_models import Post, PostWithContext
+from rising_posts import Pace
+
+
+class SecondPassTests(TestCase):
+    def setUp(self):
+        self.db = sqlite3.connect(":memory:")
+        self.addCleanup(self.db.close)
+        compete.initialize(self.db)
+        self.db.execute("CREATE TABLE quota_record_probe(post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
+        self.now = int(time.time())
+        self.visible, self.pace, self.rows, self.stats = {}, {}, {}, {}
+        self.log = self.enterContext(patch.object(quota_rank, "record"))
+        self.search = self.enterContext(patch.object(abstention_review, "get_grok_search_json_response"))
+        self.search.return_value = {"finding": "already_accurate"}
+        self.probe = self.enterContext(patch.object(quota_rank, "probe"))
+        self.probe.side_effect = lambda batch, model: {
+            item.post.post_id: dict(issue=0, evidence=0, clarity=0) for item in batch}
+
+    def add(self, pid, *, level=1, evidence=0, issue=0, state="flat", age=300, cached=True):
+        item = PostWithContext(post=Post(post_id=pid, author_id="a", text="The city recorded 512 cases.",
+                                         created_at=datetime.fromtimestamp(self.now-age, UTC), media=[]))
+        self.visible[pid] = item
+        self.pace[pid] = Pace(state, 100 if state == "rising" else 0, 0)
+        self.rows[pid] = (level, None, None, 0)
+        if cached:
+            rating = dict(evidence=evidence, issue=issue, clarity=1)
+            self.db.execute("INSERT INTO quota_record_probe VALUES(?,?,?)", (pid, self.now-300, json.dumps(rating)))
+        return item
+
+    def run_pass(self, enabled=True):
+        return quota_rank.shortlist(self.db, self.visible, self.rows, self.pace, self.now, 86400, "test", None,
+                                    public_multi_agent=enabled, second_pass_stats=self.stats)
+
+    def verdicts(self, *, url="https://city.gov/report", first=True, second=True, difference="The total was 152."):
+        def check(prompt, schema, *, page_actions, **kwargs):
+            if schema == abstention_review.REVIEW:
+                if first:
+                    page_actions.append(url)
+                return dict(finding="material_discrepancy", claim="512 cases", difference=difference,
+                            url=url, passage="The total was 152.")
+            if second:
+                page_actions.append(url)
+            return dict(finding="correction_supported", url=url)
+        self.search.side_effect = check
+
+    def test_opt_in_only_and_only_after_ordinary_queue_is_empty(self):
+        self.add("1")
+        self.assertFalse(self.run_pass(enabled=False))
+        ordinary = self.add("2", issue=1, evidence=1)
+        self.assertEqual(self.run_pass(), [ordinary])
+        self.search.assert_not_called()
+        self.assertFalse(self.stats)
+
+    def test_verified_lead_is_only_a_hint_and_original_cache_stays_negative(self):
+        original = self.add("1")
+        self.verdicts()
+        result, = self.run_pass()
+        self.assertEqual(self.search.call_count, 2)
+        self.assertEqual(result.post, original.post)
+        self.assertEqual(result.suggested_source_links_with_counts, [{"url": "https://city.gov/report", "count": "0"}])
+        self.assertFalse(original.suggested_source_links_with_counts)
+        self.assertEqual(self.stats["recovered"], 1)
+        self.assertFalse(self.db.execute("SELECT 1 FROM submissions").fetchone())
+        self.assertEqual(json.loads(self.db.execute("SELECT ratings FROM quota_record_probe").fetchone()[0])["issue"], 0)
+        self.assertFalse(self.run_pass())
+        self.assertEqual(self.search.call_count, 2)
+        self.probe.assert_not_called()
+
+    def test_neither_unopened_source_nor_blank_discrepancy_nor_self_reference_can_reopen(self):
+        for i, bad in enumerate([dict(first=False), dict(second=False), dict(difference=" "),
+                                 dict(url="https://x.com/author/status/3"), dict(url="http://city.gov/report")]):
+            with self.subTest(bad=bad):
+                self.add(str(i))
+                self.verdicts(**bad)
+                self.assertFalse(self.run_pass())
+                self.assertEqual(self.stats["attempted"], 1)
+                self.assertEqual(self.stats["recovered"], 0)
+
+    def test_never_touches_prior_drafts_submissions_abstentions_or_missing_context(self):
+        self.add("1")
+        self.db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public','1','confirmed')")
+        self.add("2")
+        self.rows["2"] = (1, "NO NOTE NEEDED", self.now-600, 1)
+        self.add("3")
+        self.rows["3"] = (1, "nonpositive", self.now-600, 1)
+        self.add("4")
+        self.db.execute("INSERT INTO public_quota_candidates(post,level,attempts) VALUES('4',1,1)")
+        self.add("5").post.attachment_count = 1
+        self.add("6", age=86400)
+        self.assertFalse(self.run_pass())
+        self.search.assert_not_called()
+        self.assertEqual(self.stats["eligible"], 0)
+
+    def test_growth_conflict_and_unseen_source_prioritized_and_attempts_persist(self):
+        self.add("1", state="rising")
+        self.add("2", level=0, state="rising", evidence=1)
+        self.add("3", level=0).suggested_source_links_with_counts = [{"url": "https://city.gov/report"}]
+        self.add("4", level=0, state="rising")
+        self.add("5", level=0, state="rising")
+        self.add("6", level=0)
+        self.assertFalse(self.run_pass())
+        self.assertEqual(self.stats, dict(eligible=5, attempted=4, remaining=1, recovered=0, unprobed=0))
+        tried = dict(self.db.execute("SELECT post,reason FROM quota_second_pass"))
+        self.assertEqual([tried[pid] for pid in ("1", "2", "3")], ["conflict", "conflict", "unseen_lead"])
+        self.search.side_effect = RuntimeError("transport")
+        self.assertFalse(self.run_pass())
+        self.assertEqual(self.stats["remaining"], 0)
+        self.assertFalse(self.run_pass())
+        self.assertEqual(self.search.call_count, 5)
+
+    def test_first_scan_tracks_unprobed_tail_and_notices_new_sources_without_waiting_for_expiry(self):
+        for i in range(22):
+            self.add(str(i), level=0, cached=False)
+        self.assertFalse(self.run_pass())
+        self.assertEqual(self.stats["unprobed"], 2)
+        self.search.assert_not_called()
+        self.visible["0"].suggested_source_links_with_counts = [{"url": "https://city.gov/report"}]
+        self.assertFalse(self.run_pass())
+        self.assertEqual(self.stats["unprobed"], 0)
+        self.assertEqual(self.stats["attempted"], 1)
+        self.assertEqual(self.db.execute("SELECT post,reason FROM quota_second_pass").fetchone(), ("0", "unseen_lead"))

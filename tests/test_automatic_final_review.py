@@ -1,0 +1,192 @@
+"""Exercise the real public queue and final review with all external calls stubbed."""
+
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+import compete
+import public_quota
+import public_source_review as review
+import rsi
+from data_models import Post, PostWithContext, ProposedMisleadingNote
+
+
+class AutomaticFinalReviewTests(TestCase):
+    def setUp(self):
+        self.db = rsi.connect(":memory:")
+        self.addCleanup(self.db.close)
+        compete.initialize(self.db)
+        self.log = Path(self.enterContext(TemporaryDirectory())) / "trace.jsonl"
+        self.now = compete.START + 2 * 86400
+        for key in ("public_multi_agent", "quota_driven_public", "public_research_on_quota"):
+            compete.save(self.db, key, True)
+        compete.save(self.db, "public_session_limit", 2)
+        self.enterContext(patch("compete.time.time", return_value=self.now))
+        self.quota = self.enterContext(patch.object(
+            public_quota, "quota", return_value={"can_write_notes": True, "remaining_quota": 2}
+        ))
+        self.history = self.enterContext(patch("compete.get_notes_written", return_value=[]))
+        self.submit = self.enterContext(patch("compete.submit_note", return_value={"data": {"id": "900"}}))
+        self.receipt = self.enterContext(patch("compete.receipt_audit.run", return_value=[]))
+        self.original = self.enterContext(patch.object(review, "get_original_for_review", side_effect=self.post))
+        self.verify = self.enterContext(patch.object(review, "verify_positive", return_value="direct_records"))
+        self.run_panel = review.agent_panel.review
+        self.panel = self.enterContext(patch.object(review.agent_panel, "review", side_effect=self.approve))
+        self.note = self.enqueue("10")
+
+    def post(self, pid):
+        return PostWithContext(post=Post(
+            post_id=pid, text="The museum is closed on Sundays.", author_id="7", media=[],
+            created_at=datetime.fromtimestamp(self.now - 600, UTC),
+        ))
+
+    def enqueue(self, pid):
+        note = ProposedMisleadingNote(
+            post_id=pid, misleading_tags=["factual_error"],
+            note_text="The museum opens at noon on Sundays. https://example.org/hours",
+        )
+        digest = sha256(note.note_text.encode()).hexdigest()
+        with self.db:
+            self.db.execute(
+                """INSERT INTO submissions(mode,post,arm,body,stage,at,created,draft_digest)
+                   VALUES('public',?,?,?,'ready',?,?,?)""",
+                (pid, public_quota.ARM, note.model_dump_json(), self.now, self.now - 600, digest),
+            )
+            self.db.execute(
+                "INSERT INTO public_quota_candidates(post,level,score,scored_digest) VALUES(?,1,0.4,?)",
+                (pid, digest),
+            )
+        return note
+
+    @staticmethod
+    def approve(post, note, audit):
+        audit["agent_panel"] = {
+            "decision": "approved", "draft_hash": sha256(note.note_text.encode()).hexdigest(),
+        }
+        return "approved"
+
+    def send(self, pid="10"):
+        compete.send_next_ready(self.db, self.log, "public", selected_post=pid)
+
+    def test_verified_original_and_exact_text_reach_panel_then_submit_and_audit(self):
+        def verified(post, note, hosts, *, audit, final):
+            audit.update(claim_verdict="supported", claim_review={
+                "verdict": "supported", "subject_match": "established",
+                "claims": [{"wording": "opens at noon on Sundays", "evidence": [{
+                    "source": "https://example.org/hours", "location": "Hours", "excerpt": "Sunday 12–5",
+                }]}],
+            })
+            return "direct_records"
+
+        self.verify.side_effect = verified
+        self.panel.side_effect = self.run_panel
+        replies = [
+            {"verdict": "potentially_misleading", "author_meaning": "Closed all Sunday", "reason": "Wrong hours"},
+            {"verdict": "supported", "decisive_evidence": "Sunday 12–5", "reason": "Same museum"},
+            {"verdict": "approve", "reason": "Corrects the published hours"},
+        ]
+        with patch.object(review.agent_panel, "get_grok_search_json_response", side_effect=replies) as ask:
+            self.send()
+        self.assertEqual(ask.call_count, 3)
+        self.original.assert_called_once_with("10")
+        self.verify.assert_called_once()
+        self.assertTrue(self.verify.call_args.kwargs["final"])
+        self.panel.assert_called_once()
+        self.assertEqual(self.panel.call_args.args[:2], (self.post("10"), self.note))
+        self.history.assert_called_with(test_mode=False)
+        self.submit.assert_called_once_with(self.note, test_mode=False)
+        self.receipt.assert_called_once()
+        self.assertEqual(self.receipt.call_args.kwargs["note_id"], "900")
+        row = self.db.execute(
+            "SELECT stage,note_id,send_attempted,draft_digest FROM submissions WHERE post='10'"
+        ).fetchone()
+        self.assertEqual(tuple(row), ("confirmed", "900", 1, sha256(self.note.note_text.encode()).hexdigest()))
+
+    def test_failed_evidence_check_cannot_be_overridden_by_panel(self):
+        self.verify.return_value = None
+        self.send()
+        self.verify.assert_called_once()
+        self.panel.assert_not_called()
+        self.submit.assert_not_called()
+
+    def test_panel_veto_blocks_verified_draft(self):
+        def veto(post, note, audit):
+            self.approve(post, note, audit)
+            audit["agent_panel"]["decision"] = "withhold"
+            return "withhold"
+
+        self.panel.side_effect = veto
+        self.send()
+        self.panel.assert_called_once()
+        self.submit.assert_not_called()
+
+    def test_approved_return_without_matching_panel_record_cannot_authorize_send(self):
+        for pid, decision, digest in (
+            ("10", "approved", "0" * 64),
+            ("11", "withhold", sha256(self.note.note_text.encode()).hexdigest()),
+        ):
+            with self.subTest(post=pid):
+                if pid != "10":
+                    self.enqueue(pid)
+
+                def contradictory(post, note, audit):
+                    audit["agent_panel"] = {"decision": decision, "draft_hash": digest}
+                    return "approved"
+
+                self.panel.side_effect = contradictory
+                self.send(pid)
+                self.submit.assert_not_called()
+        self.assertEqual(self.panel.call_count, 2)
+
+    def test_quota_is_refreshed_even_if_review_finishes_inside_cache_window(self):
+        self.quota.side_effect = [
+            {"can_write_notes": True, "remaining_quota": 1},
+            {"can_write_notes": False, "remaining_quota": 0},
+        ]
+        self.send()
+        self.panel.assert_called_once()
+        self.assertEqual(self.quota.call_count, 2)
+        self.submit.assert_not_called()
+
+    def test_teammate_wrote_on_same_post_during_review(self):
+        def teammate(post, note, audit):
+            self.history.return_value = [{"id": "901", "info": {"post_id": "10", "text": "Another note"}}]
+            return self.approve(post, note, audit)
+
+        self.panel.side_effect = teammate
+        self.send()
+        self.panel.assert_called_once()
+        self.history.assert_called_with(test_mode=False)
+        self.submit.assert_not_called()
+
+    def test_history_outage_preserves_draft_and_defers_submission(self):
+        self.history.side_effect = TimeoutError
+        self.send()
+        self.history.assert_called_with(test_mode=False)
+        self.submit.assert_not_called()
+        row = self.db.execute(
+            "SELECT stage,body,retry_at,send_attempted FROM submissions WHERE post='10'"
+        ).fetchone()
+        self.assertEqual((row["stage"], row["body"], row["send_attempted"]), ("ready", self.note.model_dump_json(), 0))
+        self.assertGreater(row["retry_at"], self.now)
+
+    def test_unresolved_submission_stops_other_posts_even_with_free_slots(self):
+        self.db.execute(
+            """INSERT INTO submissions(mode,post,stage,send_attempted,at)
+               VALUES('public','12','sending',1,?)""", (self.now - 30,)
+        )
+        self.send()
+        self.submit.assert_not_called()
+
+    def test_session_cap_includes_old_confirmations_even_if_quota_reopens(self):
+        self.db.execute(
+            """INSERT INTO submissions(mode,post,stage,note_id,at)
+               VALUES('public','12','confirmed','899',?)""", (self.now - 90000,)
+        )
+        self.enqueue("11")
+        self.send()
+        self.send("11")
+        self.submit.assert_called_once_with(self.note, test_mode=False)

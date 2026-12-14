@@ -53,6 +53,32 @@ class CitationSupportTests(TestCase):
         verdict, audit = self.check(result)
         self.assertEqual((verdict, audit["citation_mismatch"]), ("insufficient", "unmapped_wording"))
 
+    def test_linked_percentage_needs_support_for_its_own_denominator(self):
+        claims = [{"wording": "12 million accounts include 30% new visitors.",
+                   "evidence": [{"excerpt": "There are 12 million accounts."},
+                                {"excerpt": "30% of monthly visitors are new."}]}]
+        self.assertTrue(support.linked_percentage_missing(claims[0]["wording"], claims))
+        self.assertTrue(support.linked_percentage_missing("30% of the 12 million accounts are new.", claims))
+        self.assertFalse(support.linked_percentage_missing(
+            "There are 12 million accounts. Separately, 30% of site visitors are new.", claims))
+        claims[0]["evidence"].append({"excerpt": "Of 12 million accounts, 30.1% are new."})
+        self.assertFalse(support.linked_percentage_missing("30% of the 12 million accounts are new.", claims))
+
+    def test_primary_source_must_document_the_main_claim_in_its_body(self):
+        def check(source, wording, *, metadata=False):
+            claims = deepcopy(self.valid["claims"])
+            records = deepcopy(self.records)
+            if metadata:
+                records[0] = {"url": self.a, "type": "post", "author": "Player Ana | rank Master"}
+                claims[0]["evidence"][0]["location"] = "author"
+            self.model.return_value = dict(self.valid, primary_source=source, central_claim=wording, claims=claims)
+            return support.review_claims("Ana's rank", self.note, records, (), {}, require_primary=True)
+        main = self.valid["claims"][0]["wording"]
+        self.assertEqual(check(self.a, main), "supported")
+        self.assertEqual(check(self.b, main), "insufficient")
+        self.assertEqual(check(self.a, "A missing span."), "insufficient")
+        self.assertEqual(check(self.a, main, metadata=True), "insufficient")
+
     def test_an_exact_roster_quote_needs_a_match_to_the_disputed_subject(self):
         for match, expected in (("established", "supported"), ("unresolved", "insufficient"),
                                 ("different", "unsupported"), (None, "insufficient")):

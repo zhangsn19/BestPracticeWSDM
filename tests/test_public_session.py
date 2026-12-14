@@ -1,0 +1,93 @@
+import tempfile
+import unittest
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import compete
+import rsi
+import writer_lock
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.db = rsi.connect(":memory:")
+        self.addCleanup(self.db.close)
+        compete.initialize(self.db)
+        self.args = SimpleNamespace(log=self.root / "events.jsonl", model="mock", public_page_size=100,
+                                    workers=2, public_research_on_quota=True, public_multi_agent=True)
+        for key in ("quota_driven_public", "public_multi_agent", "public_research_on_quota"):
+            compete.save(self.db, key, True)
+        compete.save(self.db, "public_max_post_age_hours", 24)
+        self.now = compete.START + 90000
+        self.enterContext(patch("compete.time.time", return_value=self.now))
+        self.quota = self.enterContext(patch("public_quota.quota", return_value={
+            "can_write_notes": True, "remaining_quota": 1}))
+        self.pages = self.enterContext(patch("compete.get_public_page", return_value=([], None)))
+        self.history = self.enterContext(patch("compete.get_notes_written", return_value=[]))
+        self.send = self.enterContext(patch("compete.submit_note", side_effect=AssertionError("unexpected POST")))
+
+    def item(self, pid, age):
+        return SimpleNamespace(post=SimpleNamespace(post_id=pid, impression_count=400,
+                               created_at=datetime.fromtimestamp(self.now - age, UTC)))
+
+    def test_zero_or_unavailable_quota_stops_before_research(self):
+        self.quota.return_value["remaining_quota"] = 0
+        compete.run_public_session(self.db, self.args)
+        self.quota.side_effect = TimeoutError
+        compete.run_public_session(self.db, self.args)
+        self.pages.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_empty_feed_exits_without_fallback(self):
+        with patch("compete.batch") as other:
+            compete.run_public_session(self.db, self.args)
+            other.assert_not_called()
+        self.pages.assert_called_once_with(100, None)
+        self.send.assert_not_called()
+        self.assertEqual(compete.setting(self.db, "public_session_limit"), 0)
+
+    def test_unique_recent_feed_stops_on_cursor_loop_and_excludes_account_posts(self):
+        self.pages.side_effect = [
+            ([self.item("1", 180), self.item("2", 86400), self.item("3", -1)], "a"),
+            ([self.item("1", 180), self.item("4", 86399), self.item("5", 3600)], "a")]
+        self.history.return_value = [{"info": {"post_id": "1"}}, {"post_id": 5}]
+        pool = compete._public_feed(self.db, self.args)
+        self.assertEqual([p.post.post_id for p in pool], ["4"])
+        self.assertEqual(self.pages.call_count, 2)
+
+    def test_more_searches_but_no_additional_quota_release_consumed(self):
+        def study(db, args, posts, assess, remember, flush, end, budget, *, second_pass_stats):
+            self.assertEqual(budget, 1)
+            if self.pages.call_count == 1:
+                second_pass_stats["remaining"] = 1
+                self.quota.return_value["remaining_quota"] = 6
+                return 0
+            with db:
+                db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public','2','confirmed')")
+            return 1
+        with patch("public_quota.step", side_effect=study) as step:
+            compete.run_public_session(self.db, self.args)
+        self.assertEqual(step.call_count, 2)
+        self.assertEqual(compete.setting(self.db, "public_session_limit"), 0)
+
+    def test_uncertain_write_halts_session(self):
+        def study(db, *args, **kwargs):
+            with db:
+                db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public','1','sending')")
+            return 1
+        with patch("public_quota.step", side_effect=study) as step:
+            compete.run_public_session(self.db, self.args)
+        self.assertEqual(step.call_count, 1)
+        self.send.assert_not_called()
+
+    def test_lock_excludes_second_writer_then_releases_on_close(self):
+        lock = self.root / "writer.lock"
+        with lock.open("a") as first, lock.open("a") as second:
+            writer_lock.acquire(first)
+            with self.assertRaises(BlockingIOError):
+                writer_lock.acquire(second)
+        with lock.open("a") as next_writer:
+            writer_lock.acquire(next_writer)

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from itertools import count
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -39,14 +40,18 @@ def record(path, **event):
 def claim_opinion_score(post_id, text):
     payload = json.dumps({"post_id": post_id, "note_text": text})
     response = run_xurl(["xurl", "-X", "POST", "/2/notes/evaluate", "-d", payload])
-    return response["data"]["claim_opinion_score"]
+    data = response.get("data") if isinstance(response, dict) else None
+    score = data.get("claim_opinion_score") if isinstance(data, dict) else None
+    if type(score) not in (int, float) or not math.isfinite(score):
+        raise ValueError("Expected a finite numeric claim_opinion_score")
+    return score
 
 
 def evaluate(log, note):
     try:
         score = claim_opinion_score(note.post_id, note.note_text)
     except Exception as exc:
-        record(log, event="evaluation_error", post_id=note.post_id, reason=str(exc))
+        record(log, event="evaluation_error", post_id=note.post_id, reason=type(exc).__name__)
         return None
     else:
         record(log, event="evaluation", post_id=note.post_id, claim_opinion_score=score)

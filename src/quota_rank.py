@@ -4,12 +4,16 @@ import math
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from urllib.parse import urlsplit
 
 import post_cohorts
+import quota_selection
+import rising_posts
 from iterate import record
 from note_writer.llm_util import get_grok_search_json_response
-from note_writer.write_note import attached_images, reader_suggestions
+from note_writer.reader_sources import status_id
+from note_writer.write_note import NO_NOTE_NEEDED, attached_images, reader_suggestions
 from retry_yield import read_events
 
 
@@ -117,17 +121,113 @@ def previous_scope(db, log):
     return dict(db.execute("SELECT post,attempts FROM narrow_revisions"))
 
 
-def shortlist(db, visible, rows, pace, now, horizon, model, log):
+SECOND_PASS_LIMIT = 4
+
+
+def _lead_key(item):
+    # A source added during the two-hour probe cache lifetime can change what is knowable.
+    urls = [s["url"] for s in item.suggested_source_links_with_counts if isinstance(s.get("url"), str)]
+    hints = reader_suggestions(item)
+    if urls or hints:
+        return sha256(json.dumps([sorted(urls), sorted(hints)]).encode()).hexdigest()
+    return None
+
+
+def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead_keys, stats):
+    """Recheck only untouched posts. A successful review is a lead for normal research."""
+    # The abstention review module also uses our ranking function.
+    import abstention_review
+
+    horizon = min(86400, horizon)
+    started = time.monotonic()
+    db.execute("""CREATE TABLE IF NOT EXISTS quota_second_pass(
+        post TEXT PRIMARY KEY, checked REAL, reason TEXT, reviewer TEXT, judge TEXT, source_hash TEXT)""")
+    untouched = """NOT EXISTS (SELECT 1 FROM submissions WHERE mode='public' AND post=:post)
+        AND NOT EXISTS (SELECT 1 FROM public_quota_candidates WHERE post=:post
+            AND (attempts>0 OR last_attempt IS NOT NULL OR outcome IS NOT NULL OR drafted>0))"""
+    def available(pid):
+        return db.execute(f"""SELECT 1 WHERE {untouched}
+            AND NOT EXISTS (SELECT 1 FROM quota_second_pass WHERE post=:post)""", {"post": pid}).fetchone()
+
+    queue = []
+    for pid, item in visible.items():
+        level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
+        if (attempts or outcome is not None or last is not None or pid not in cached
+                or cached[pid]["issue"] or not rising_posts.fresh(item, now, horizon)
+                or not quota_selection.intact(item)):
+            continue
+        velocity = pace[pid]
+        rising = velocity.state == "rising"
+        conflict = level > 0 or cached[pid]["evidence"] > 0
+        key = _lead_key(item)
+        unseen = bool(key and key != lead_keys.get(pid))
+        if not (conflict or key or rising or (velocity.state == "unknown" and velocity.per_hour >= 1000)):
+            continue
+        if not available(pid):
+            continue
+        reason = "unseen_lead" if unseen else "conflict" if conflict else "lead" if key else "reach"
+        base = score(item, velocity, now, horizon, fit, 0, 0, 0)["score"]
+        queue.append(((rising and conflict, unseen, conflict, rising, base, pid), pid, reason))
+
+    jobs = {}
+    recovered = []
+    with ThreadPoolExecutor(max_workers=SECOND_PASS_LIMIT) as workers:
+        for _, pid, reason in sorted(queue, reverse=True):
+            # Claim once across repeated polls and processes, before any search is dispatched.
+            with db:
+                claimed = db.execute(f"""INSERT OR IGNORE INTO quota_second_pass(post,checked,reason)
+                    SELECT :post,:now,:reason WHERE {untouched}""",
+                                     {"post": pid, "now": now, "reason": reason}).rowcount
+            if claimed:
+                jobs[pid] = workers.submit(abstention_review.review, visible[pid], "screening_no_issue", model)
+                if len(jobs) == SECOND_PASS_LIMIT:
+                    break
+        for pid, job in jobs.items():
+            try:
+                review = job.result()
+            except Exception as exc:
+                review = abstention_review.Review("error_" + type(exc).__name__)
+            url = review.lead
+            accepted = (review.reviewer == abstention_review.DISAGREE and review.judge == abstention_review.REOPEN
+                        and url and status_id(url) != pid)
+            digest = sha256(url.encode()).hexdigest() if accepted else None
+            with db:
+                db.execute("UPDATE quota_second_pass SET reviewer=?,judge=?,source_hash=? WHERE post=?",
+                           (review.reviewer, review.judge, digest, pid))
+            if (not accepted or not rising_posts.fresh(visible[pid], now + time.monotonic() - started, horizon)
+                    or not db.execute(f"SELECT 1 WHERE {untouched}", {"post": pid}).fetchone()):
+                continue
+            item = visible[pid]
+            # Give the writer only the URL, with no reader votes or prior verdict attached.
+            links = item.suggested_source_links_with_counts
+            first = next((s for s in links if s.get("url") == url), {"url": url, "count": "0"})
+            recovered.append(item.model_copy(update={"suggested_source_links_with_counts": [
+                first, *(s for s in links if s.get("url") != url)]}))
+    finished = now + time.monotonic() - started
+    remaining = sum(1 for _, pid, _ in queue if pid not in jobs and available(pid)
+                    and rising_posts.fresh(visible[pid], finished, horizon))
+    stats.update(eligible=len(queue), attempted=len(jobs), recovered=len(recovered), remaining=remaining)
+    return recovered
+
+
+def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi_agent=False, second_pass_stats=None):
+    started = time.monotonic()
+    if second_pass_stats is not None:
+        second_pass_stats.clear()
     fit = post_cohorts.monthly_fit()
     db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe (post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
     cached = {pid: json.loads(data) for pid, data in db.execute(
         "SELECT post,ratings FROM quota_record_probe WHERE checked>?", (now - 7200,))}
+    lead_keys = {pid: rating.pop("_lead_key", None) for pid, rating in cached.items()}
     restricted = previous_scope(db, log)
     revisits = set()
     gaps = []
     pool = []
     for pid, item in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
+        if outcome == NO_NOTE_NEEDED:
+            # Even an old revision marker cannot bypass the dedicated second opinion.
+            continue
         if attempts:
             if restricted.get(pid) == attempts:
                 revisits.add(pid)
@@ -194,9 +294,12 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log):
                 record(log, event="quota_probe_error", error=type(exc).__name__)
                 continue
             cached.update(ratings)
+            if public_multi_agent:
+                lead_keys.update({pid: _lead_key(visible[pid]) for pid in ratings})
             with db:
                 db.executemany("INSERT OR REPLACE INTO quota_record_probe VALUES(?,?,?)",
-                               [(pid, now, json.dumps(v)) for pid, v in ratings.items()])
+                               [(pid, now, json.dumps(dict(v, _lead_key=lead_keys[pid]) if public_multi_agent else v))
+                                for pid, v in ratings.items()])
     ranked = []
     for row in top:
         pid = row["post"]
@@ -210,4 +313,11 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log):
     ranked.sort(key=priority, reverse=True)
     record(log, event="quota_crh_ranking", visible=len(visible), eligible=len(pool),
            shortlisted=len(top), ranked=ranked)
+    if public_multi_agent and not ranked:
+        stats = second_pass_stats if second_pass_stats is not None else {}
+        stats["unprobed"] = len(pool) - len(top)
+        recovered = _second_pass(db, visible, rows, pace, now + time.monotonic() - started,
+                                 horizon, model, fit, cached, lead_keys, stats)
+        record(log, event="quota_second_pass", **stats)
+        return recovered
     return [visible[r["post"]] for r in ranked]

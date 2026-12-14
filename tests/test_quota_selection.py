@@ -1,0 +1,196 @@
+"""Exercise the public writer with synthetic text, offline evidence and no X requests."""
+
+import json
+import sqlite3
+import time
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+import compete
+import public_quota as quota
+import quota_selection as selection
+from data_models import Post, PostWithContext, ProposedMisleadingNote
+from draft import Draft
+from note_writer import citation_support as support
+from note_writer.write_note import NO_NOTE_NEEDED
+
+
+URL = "https://agency.example/eligibility"
+RULE = "A pass requires a mobility award."
+# Only the two X scores are from the December 13 case. The missing drafts are not reconstructed.
+SCORES = (-0.3225686252117157, -0.35488182306289673)
+
+
+def draft(score, text=RULE):
+    note = ProposedMisleadingNote(post_id="123", note_text=f"{text} {URL}", misleading_tags=["factual_error"])
+    return Draft("positive" if score > 0 else "nonpositive", note, score, generated=True)
+
+
+class SelectionTests(TestCase):
+    def setUp(self):
+        self.log = Path(self.enterContext(TemporaryDirectory())) / "mock.jsonl"
+        self.now = time.time()
+        self.post = PostWithContext(post=Post(
+            post_id="123", text="All residents get a pass.", author_id="a", media=[],
+            created_at=datetime.fromtimestamp(self.now - 600, UTC)))
+        self.policy = quota.rsi.ResearchStrategy("base", separate_research=True, open_citations=True).encode()
+        self.relation = "direct_evidence"
+        self.excerpt = RULE
+        self.primary = URL
+        self.readable = True
+        self.verifier = self.enterContext(patch("note_writer.write_note.get_grok_search_json_response",
+                                                side_effect=self.material))
+        self.auditor = self.enterContext(patch.object(support, "get_grok_search_json_response",
+                                                     side_effect=self.check_claims))
+        self.assess = Mock()
+
+    def material(self, prompt, schema, *, page_actions, **kwargs):
+        page_actions.append(URL)
+        return dict(supported=True, relation=self.relation, target_claim="All residents qualify",
+                    cited_finding=RULE)
+
+    def check_claims(self, prompt, schema, **kwargs):
+        if schema == support.EXTRACT_SCHEMA:
+            if self.readable:
+                kwargs["page_actions"].append(URL)
+            return {"passages": [RULE]}
+        self.assertFalse(kwargs["search"])
+        self.assertIn("primary_source", schema["required"])
+        return dict(verdict="supported", subject_match="established", material_correction=RULE,
+                    primary_source=self.primary, central_claim=RULE, explanation="Direct rule", claims=[
+                        dict(wording=RULE, evidence=[dict(source=URL, location="passage 1", excerpt=self.excerpt)])
+                    ])
+
+    def study(self, *attempts):
+        self.assess.side_effect = attempts
+        return quota._study_claimed(self.post, self.log, self.policy, self.assess, (), None, wide=True)
+
+    def test_two_nonpositive_drafts_prompt_a_blind_search_and_keep_exact_earlier_evidence(self):
+        first, second = draft(SCORES[0], "Other words."), draft(SCORES[1])
+        chosen, route = self.study(first, second, Draft("PREVIOUSLY SCORED DRAFT"))
+        self.assertEqual(self.assess.call_count, 3)
+        blind = self.assess.call_args
+        self.assertNotIn("rejected", blind.kwargs)
+        self.assertNotIn(first.note.note_text, blind.args[2])
+        self.assertIn(selection.BLIND_GUIDE, quota.rsi.ResearchStrategy.decode(blind.args[2]).instruction)
+        self.assertEqual(blind.kwargs["previously_scored_hashes"],
+                         (selection.digest(first), selection.digest(second)))
+        self.assertEqual((chosen.note, chosen.outcome, chosen.score), (second.note, "nonpositive", SCORES[1]))
+        self.assertEqual(route, "gateway_pages")
+        self.assertTrue(selection.eligible(chosen, route, wide=True))
+        for changed in (replace(chosen, note=first.note), replace(chosen, score=0), replace(chosen, quota_review=None)):
+            self.assertFalse(selection.eligible(changed, route, wide=True))
+        self.assertFalse(selection.eligible(chosen, "mixed", wide=True))
+
+    def test_new_primary_draft_with_positive_score_takes_ordinary_path(self):
+        third = draft(0.4)
+        chosen, route = self.study(draft(SCORES[0], "First."), draft(SCORES[1], "Second."), third)
+        self.assertEqual(chosen.note, third.note)
+        self.assertEqual(chosen.quota_review.policy, self.assess.call_args.args[2])
+        self.assertTrue(selection.eligible(chosen, route, wide=True))
+        self.auditor.assert_not_called()
+
+    def test_inclusive_edges_keep_original_when_rewrite_cannot_find_a_new_source(self):
+        for score in (0, -0.5):
+            with self.subTest(score=score):
+                chosen, route = self.study(draft(score), Draft("NOT ENOUGH EVIDENCE"))
+                self.assertTrue(selection.eligible(chosen, route, wide=True))
+                self.assertEqual(chosen.score, score)
+
+    def test_no_need_finding_still_goes_to_the_abstention_path(self):
+        chosen, route = self.study(draft(-0.2), Draft(NO_NOTE_NEEDED))
+        self.assertEqual((chosen.outcome, route), (NO_NOTE_NEEDED, None))
+        self.verifier.assert_not_called()
+
+    def test_unqualified_evidence_cannot_be_promoted(self):
+        for field, value in (("relation", "documented_limitation"), ("primary", ""),
+                             ("primary", "https://unrelated.example/"), ("excerpt", "Wrong passage"),
+                             ("readable", False)):
+            with self.subTest(field=field), patch.object(self, field, value):
+                chosen, route = self.study(draft(-0.2), Draft("NOT ENOUGH EVIDENCE"))
+                self.assertIsNone(route)
+                self.assertEqual(chosen.outcome, "unverified")
+
+    def test_below_band_invalid_scores_and_missing_context_do_not_trigger_expensive_checks(self):
+        for score in (-0.5001, None, False, "0", float("nan"), float("-inf"), float("inf"), 2):
+            with self.subTest(score=score):
+                bad = replace(draft(-0.1), score=score)
+                self.assertIsNone(self.study(bad, bad)[1])
+        self.post.post.attachment_count = 1
+        self.assertIsNone(self.study(draft(-0.2), draft(-0.1, "Alternative."))[1])
+        self.verifier.assert_not_called()
+        self.auditor.assert_not_called()
+
+    def test_direct_record_ranks_before_indirect_context_then_score_breaks_ties(self):
+        direct = self.study(draft(-0.2), Draft("NOT ENOUGH EVIDENCE"))
+        better = self.study(draft(0.1))
+        self.relation = "documented_limitation"
+        indirect = self.study(draft(1.0))
+        self.assertGreater(selection.preference(*better), selection.preference(*direct))
+        self.assertGreater(selection.preference(*direct), selection.preference(*indirect))
+
+    def run_queue(self, verdict, quota_values=None):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        compete.initialize(db)
+        compete.save(db, "quota_driven_public", True)
+        compete.save(db, "public_research_on_quota", True)
+        args = SimpleNamespace(log=self.log, model="mock", workers=1, public_research_on_quota=True)
+        self.assess.side_effect = [draft(SCORES[0]), Draft("NOT ENOUGH EVIDENCE")]
+        self.send = self.enterContext(patch.object(compete, "submit_note", return_value={"data": {"id": "456"}}))
+        self.receipt = self.enterContext(patch.object(compete.receipt_audit, "run"))
+        self.final = self.enterContext(patch.object(compete.public_source_review, "review_for_public_send",
+                                                  return_value=verdict))
+        self.enterContext(patch.object(compete, "END", self.now+3600))
+        self.enterContext(patch.object(quota, "refresh", return_value=1, side_effect=quota_values))
+        self.enterContext(patch.object(quota, "candidates", return_value=[self.post]))
+        self.enterContext(patch.object(quota, "reserve_vote_slot", side_effect=AssertionError("No vote trial")))
+        self.enterContext(patch.object(quota.rsi, "latest_trial",
+                                       return_value=SimpleNamespace(generation=1, serving_policy=self.policy)))
+        quota.step(db, args, [self.post], self.assess, compete.remember, compete.flush, self.now+3600, 1)
+        return db
+
+    def test_queue_keeps_original_score_and_requires_final_approval_and_receipt(self):
+        db = self.run_queue("approved")
+        self.final.assert_called_once()
+        self.assertTrue(self.final.call_args.kwargs["require_primary"])
+        self.send.assert_called_once_with(draft(SCORES[0]).note, test_mode=False)
+        self.receipt.assert_called_once()
+        self.assertEqual(tuple(db.execute("SELECT outcome,score,verified FROM public_quota_candidates").fetchone()),
+                         ("nonpositive", SCORES[0], "gateway_pages"))
+        self.assertEqual(tuple(db.execute("SELECT stage,note_id,draft_digest FROM submissions").fetchone()),
+                         ("confirmed", "456", selection.digest(draft(SCORES[0]))))
+        decision = next(e for e in map(json.loads, self.log.read_text().splitlines())
+                        if e["event"] == "public_quota_decision")
+        self.assertEqual(decision["basis"], "primary_passage")
+        self.assertEqual(decision["draft_hash"], selection.digest(draft(SCORES[0])))
+        self.assertEqual(tuple(db.execute("SELECT attempts,scored_digest,review_basis FROM public_quota_candidates")
+                               .fetchone()), (1, decision["draft_hash"], selection.PRIMARY))
+
+    def test_restart_checks_digest_and_keeps_strict_review_when_switching_modes(self):
+        db = self.run_queue("approved", [1, 0])
+        digest = selection.digest(draft(SCORES[0]))
+        self.assertEqual(quota.send_review(db, "123", digest, False), (None, True))
+        self.assertEqual(quota.send_review(db, "123", "different", True)[0], "quota_score_identity_mismatch")
+        db.execute("UPDATE public_quota_candidates SET score=-3, review_basis='quota_fill'")
+        self.assertEqual(quota.send_review(db, "123", digest, True)[0], "below_review_band")
+        db.execute("UPDATE public_quota_candidates SET score=NULL")
+        self.assertEqual(quota.send_review(db, "123", digest, True)[0], "missing_quota_score")
+
+    def test_final_withhold_blocks_even_after_full_primary_check(self):
+        db = self.run_queue("withhold")
+        self.final.assert_called_once()
+        self.send.assert_not_called()
+        self.assertEqual(db.execute("SELECT stage FROM submissions").fetchone()[0], "rejected")
+
+    def test_lost_quota_blocks_send(self):
+        db = self.run_queue("approved", [1, 0])
+        self.final.assert_not_called()
+        self.send.assert_not_called()
+        self.assertEqual(db.execute("SELECT stage FROM submissions").fetchone()[0], "ready")
