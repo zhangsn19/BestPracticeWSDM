@@ -14,11 +14,11 @@ class QuotaPostAgeTests(TestCase):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         compete.initialize(db)
-        for hours in (48, 60, 72, 80):
+        for hours in (48, 60, 72, 80, 96, 100):
             compete.save(db, "public_max_post_age_hours", hours)
-            self.assertEqual(public_quota.post_age_limit(db), min(hours, 72)*3600)
+            self.assertEqual(public_quota.post_age_limit(db), min(hours, 96)*3600)
             self.assertEqual(public_quota.post_age_limit(db, 8*3600), 8*3600)
-            self.assertEqual(public_quota.quota_rank.review_horizon(hours*3600), min(hours, 72)*3600)
+            self.assertEqual(public_quota.quota_rank.review_horizon(hours*3600), min(hours, 96)*3600)
 
     def test_tier_boundaries_and_unmeasured_lifetime_reach(self):
         from rising_posts import Pace

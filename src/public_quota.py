@@ -33,7 +33,7 @@ from retry_yield import read_events
 ARM = "public_quota_research"
 HORIZON = 24 * 3600
 LATE = 36 * 3600
-MAX_AGE = 72 * 3600
+MAX_AGE = 96 * 3600
 FAST_GROWTH = 1000
 LEVEL = {"skip": 0, "checkable": 1, "specific_record": 2, "apparent_discrepancy": 3}
 # Approximate median of the local positive prechecks. Only budgets a second draft.
@@ -1091,7 +1091,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 bands = Counter(int((now - p.post.created_at.timestamp()) // (12 * 3600)) for p in listed
                                 if rising_posts.fresh(p, now, horizon))
                 late = [pace[p.post.post_id] for p in listed if LATE <= now - p.post.created_at.timestamp() < horizon]
-                record(args.log, event="public_age_tiers", counts=[bands[i] for i in range(6 if horizon > 48*3600 else 4)],
+                record(args.log, event="public_age_tiers", counts=[bands[i] for i in range(8 if horizon > 72*3600 else 6 if horizon > 48*3600 else 4)],
                        late_fast=sum(map(fast_growth, late)), late_unknown=sum(v.state == "unknown" for v in late))
             if not expand:
                 listed = [p for p in listed if within_tier(p, pace[p.post.post_id], now, horizon)]

@@ -60,7 +60,7 @@ def age_prior(age, acceptance):
 
 def review_horizon(horizon):
     """Legacy 36h mode restricted second opinions to the first day."""
-    return min(horizon, (72 if horizon > 36*HOUR else 24) * HOUR)
+    return min(horizon, (96 if horizon > 36*HOUR else 24) * HOUR)
 
 
 def _needs_direct(item, now, horizon):

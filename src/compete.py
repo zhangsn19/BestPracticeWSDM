@@ -2661,7 +2661,7 @@ if __name__ == "__main__":
         metavar="1..100",
         help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
-    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 73), metavar="1..72",
+    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 97), metavar="1..96",
                         help="Public horizon. Default 48h for multi-agent sessions and 24h otherwise.")
     parser.add_argument("--public-session-cap", type=int, choices=range(1, 66), metavar="1..65",
                         help="Limit confirmed submissions in this multi-agent session, even if X allows more.")
