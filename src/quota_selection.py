@@ -135,8 +135,11 @@ def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expa
         if "pair_review" in audit:
             return Draft("pair_withheld", generated=True, score=draft.score,
                          revision_focus=pair_review.focus_for_revision(audit)), None
-        return Draft("unverified", generated=True, score=draft.score,
-                     source_gap=source_gap(audit) if rank_pairs else None), None
+        gap = source_gap(audit) if rank_pairs else None
+        target = audit.get("target_claim")
+        return Draft("unverified", generated=True, score=draft.score, source_gap=gap,
+                     source_target=target if gap and isinstance(target, str) and target.strip()
+                     and target in post.post.text else None), None
     review = QuotaReview(digest(draft), draft.score, route, relation, basis, policy, quality)
     return replace(draft, quota_review=review), route
 

@@ -79,7 +79,8 @@ def draft_from_sources(research_input, images, research_model=None):
         "If a dynamic page cannot be read, seek a dated issuer snapshot, report or accessible table "
         "before abstaining. Treat snippets only as leads. Never backdate a live value. "
         "For each of up to three cited pages, open it and record the direct URL and a short exact "
-        "passage with its date, source and limits in support. Record the author's language in post_claim. "
+        "passage with its date, source and limits in support. Copy the full opened URL exactly, never "
+        "reconstruct or shorten a path. Record the author's language in post_claim. "
         "Do not mix incidents from different dates even if a single article covers both. Choose WRITE NOTE only if that comparison "
         "is supported and useful. Otherwise return NO NOTE NEEDED or NOT ENOUGH EVIDENCE. "
         + ABSTENTION_GUIDANCE

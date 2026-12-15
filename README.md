@@ -74,6 +74,14 @@ If an original lacks a preliminary search lead, an unreadable or unresolved cita
 
 Inspect `public_quota_material_review` for the component grades and counterexample review, and `public_pair_ranking` for order and draft hashes. With X and model credentials configured and `NOTE_MODEL_NAME` set, `python src/replay_pair_review.py` reads resolved public receipts and repeats the evidence and pair checks using current originals. It can incur model/API costs but never submits. Missing originals and unverified citations remain distinct from graded rejections. NMR and unknown labels are excluded. Treat this as a regression diagnostic on known cases, not an estimate of future performance.
 
+### Independent verification questions
+
+For a source gap the retry researcher gets a neutral question and a description of the record to seek. Its planner receives the original text and, when available, an exact disputed span. A planning failure falls back to ordinary independent research. The replacement still needs the usual source and draft checks.
+
+For mixed findings or successful sufficiency appeals on text posts, a second step answers the question from mapped passages. The question planner sees no evidence. Neither request receives draft prose, reviewer conclusions or ratings. An accepted answer must identify a material correction and quote an actual excerpt. This check can withhold a draft but cannot override an earlier rejection. Image inputs retain the existing multimodal review. The added cost is up to two model calls per affected draft and one planning call for an evidence retry. Inspect blind_question and blind_answer in review logs and replays.
+
+The design adapts independent verification from [CoVe](https://aclanthology.org/2024.findings-acl.212/), question-based fact checking from [HerO](https://aclanthology.org/2024.fever-1.15/), and the separation of research, triage and drafting in [Li and Bakker](https://arxiv.org/abs/2604.02592). These papers do not validate this implementation's effect on CRH.
+
 ### Discovery weights
 
 The search agent grades evidence, discrepancy and clarity on a continuous 0–2 scale. After normalization to 0–1, the ranking multiplier is `(1 + evidence + discrepancy + clarity + 2 * sqrt(evidence * discrepancy)) / 6`. Incomplete context halves this weight. Recency decays gradually and the estimated submission acceptance rate varies linearly between the centers of 12-hour age bands. The estimate uses 30 days of confirmed sends and explicit full-post refusals, with ten observations of shrinkage toward the pooled rate. It cannot tell whether a particular post still has space. Growth over at least 90 seconds and acceleration between separate intervals affect rank only. The normal five-minute measurement stays separate. The writer still needs evidence for the specific claim and approval from the review panel before sending.

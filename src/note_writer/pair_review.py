@@ -3,6 +3,7 @@
 import json
 import math
 
+from note_writer import blind_check
 from note_writer.citation_support import STRING, object_schema
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.write_note import attached_images
@@ -212,6 +213,14 @@ def grade(post, note, audit, model):
             if passed:
                 points = round(points * .9, 3)
                 passed = points >= MIN_QUALITY
+        # Extra verification is reserved for appeals and mixed findings. Do not
+        # send the draft, prior verdicts or claim paraphrases to either reader.
+        disputed = "implication_review" in audit or any(c["finding"] == "compatible" for c in comparisons)
+        if passed and disputed and not options["images"]:
+            targets = [c["original_span"].strip() for c in comparisons if c["finding"] != "compatible"]
+            if not targets:
+                targets = [audit["implication_review"]["specific_claim"]]
+            passed = blind_check.check(post.post.text, targets, review["claims"], model, audit)
     audit["pair_review"] = dict(report, points=points, passed=passed)
     return points if passed else None
 

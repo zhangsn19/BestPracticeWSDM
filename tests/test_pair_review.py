@@ -44,6 +44,39 @@ def verified(*args, audit, final, **kwargs):
 
 
 class PairReviewTests(TestCase):
+    def test_blind_check_has_no_access_to_draft_or_scores_and_requires_verbatim_evidence(self):
+        plan = dict(span="Every resident qualifies", question="Is residence sufficient?",
+                    required_record="Admission requirements")
+        proof = dict(source="https://example.org/rules", location="passage 2",
+                     excerpt="Admission is limited to permit holders.")
+        claims = [dict(wording="SECRET DRAFT", evidence=[proof])]
+        answer = dict(answer="No", quote="limited to permit holders", finding="missing_condition")
+        for change in ({}, {"quote": "Invented"}, {"finding": "consistent"}, {"finding": "insufficient"}):
+            with patch.object(pairs.blind_check, "get_grok_search_json_response",
+                              side_effect=[plan, dict(answer, **change)]) as ask:
+                audit = {}
+                self.assertEqual(pairs.blind_check.check(post().post.text, [plan["span"]], claims,
+                                                       None, audit), not change)
+                self.assertNotIn(proof["excerpt"], ask.call_args_list[0].args[0])
+                self.assertIn(proof["excerpt"], ask.call_args_list[1].args[0])
+                for call in ask.call_args_list:
+                    self.assertNotIn("SECRET DRAFT", call.args[0])
+                    self.assertFalse(call.kwargs["search"])
+        with patch.object(pairs.blind_check, "get_grok_search_json_response", return_value=plan):
+            for target in ("resident", "invented"):
+                with self.assertRaises(ValueError):
+                    pairs.blind_check.question(post().post.text, [target], None)
+
+    def test_mixed_claim_must_pass_independent_check_even_at_full_score(self):
+        mixed = dict(CHALLENGE, comparisons=[dict(COMPARISON, finding="compatible"), COMPARISON])
+        for outcome in (False, True):
+            with patch.object(pairs, "get_grok_search_json_response", side_effect=[REPORT, mixed]), patch.object(
+                    pairs.blind_check, "check", return_value=outcome) as verify:
+                audit = {}
+                verified(audit=audit, final=True)
+                self.assertEqual(pairs.grade(post(), proposal().note, audit, None), 100 if outcome else None)
+                self.assertEqual(verify.call_args.args[1], [COMPARISON["original_span"]])
+
     def test_vetoes_and_invalid_output_do_not_pass(self):
         self.assertEqual(pairs.score(REPORT), (100, True))
         for risk in pairs.RISKS[1:]:
@@ -75,7 +108,8 @@ class PairReviewTests(TestCase):
                       finding="misleading_sufficiency")
         for change, accepted in (({}, True), ({"framing": "Invented"}, False), ({"counterexample": ""}, False),
                                  ({"finding": "unresolved"}, False)):
-            with patch.object(pairs, "get_grok_search_json_response",
+            with patch.object(pairs.blind_check, "check", return_value=True), patch.object(
+                    pairs, "get_grok_search_json_response",
                               side_effect=[REPORT, challenge, dict(appeal, **change)]):
                 draft, route = selection.choose(post(), None, [(proposal(), "base")], (), None,
                                                 verified, wide=True, rank_pairs=True)
@@ -93,7 +127,8 @@ class PairReviewTests(TestCase):
                       finding="misleading_sufficiency")
         for change in ({}, {"claim_type": "prevalence"}, {"claim_type": "possibility"},
                        {"required_condition_excerpt": "A permit is recommended."}, {"finding": "unresolved"}):
-            with self.subTest(change=change), patch.object(pairs, "get_grok_search_json_response",
+            with self.subTest(change=change), patch.object(pairs.blind_check, "check", return_value=True), patch.object(
+                    pairs, "get_grok_search_json_response",
                     side_effect=[REPORT, challenge, dict(reader, **change)]) as ask:
                 audit = {}
                 verified(audit=audit, final=True)
@@ -113,11 +148,12 @@ class PairReviewTests(TestCase):
                 ("silence_only", second, 1, False), ("background_only", second, 1, False)):
             def verify(post, note, hosts, *, audit, final):
                 if note == first.note:
-                    audit.update(relation=failure, all_citations_checked=True)
+                    audit.update(relation=failure, all_citations_checked=True, target_claim="Every resident")
                     return None
                 return verified(audit=audit, final=final)
             assess = Mock(side_effect=[first, replacement])
-            with patch.object(quota, "verify_positive", side_effect=verify) as check, patch.object(
+            with patch.object(quota.blind_check, "question", return_value={"question": "Check opening date"}) as plan, patch.object(
+                    quota, "verify_positive", side_effect=verify) as check, patch.object(
                     pairs, "grade", return_value=85) as grade:
                 result, route = quota._study_claimed(post(), None, policy, assess, (), None,
                                                       wide=True, rank_pairs=True)
@@ -127,6 +163,8 @@ class PairReviewTests(TestCase):
                 self.assertEqual(grade.call_count, int(accepted))
                 if accepted:
                     self.assertEqual(result.note, second.note)
+                    self.assertIn("Check opening date", assess.call_args.args[2])
+                    plan.assert_called_once_with(post().post.text, ["Every resident"], None)
                     self.assertNotIn(first.note.note_text, assess.call_args.args[2])
         self.assertEqual(selection.source_gap({"citation_capture": {"page": "unreadable"}}),
                          "unreadable_citation")

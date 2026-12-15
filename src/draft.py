@@ -34,3 +34,4 @@ class Draft:
     quota_review: QuotaReview | None = None
     revision_focus: str | None = None
     source_gap: str | None = None
+    source_target: str | None = None

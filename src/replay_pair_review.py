@@ -28,6 +28,7 @@ def replay(info, model):
                     "all_citations_checked", "citation_capture", "supported") if k in audit}}
     pair_review.grade(post, note, audit, model)
     return {"result": "graded", "challenge": audit.get("counterexample_review"),
+            "blind_question": audit.get("blind_question"), "blind_answer": audit.get("blind_answer"),
             "implication": audit.get("implication_review"), **audit["pair_review"]}
 
 
