@@ -105,6 +105,7 @@ if log.exists():
             screened.update(event.get("screened_context_digests", {}))
 last_empty_scan = 0.0
 last_complete_scan = None
+resume_cursor = None
 while time.time() < compete.END:
     phase = "quota"
     try:
@@ -144,14 +145,22 @@ while time.time() < compete.END:
             try:
                 posts, cursor = get_eligible_page(100, cursor, test_mode=False, include_link_entities=True)
             except Exception as exc:
-                if not retried_page and compete.http_status(exc) in (None, 502, 503, 504):
+                status = compete.http_status(exc)
+                transient = status in (None, 502, 503, 504)
+                if not retried_page and transient:
                     retried_page = True
                     time.sleep(2)
                     continue
+                if full_scan and cursor:
+                    if transient and (pages_read >= 2 or resume_cursor is None):
+                        resume_cursor = cursor
+                    elif not transient and (pages_read >= 2 or cursor == resume_cursor):
+                        resume_cursor = None
                 if not pool:
                     raise
                 compete.record(log, event="public_refill_partial_feed", candidates=len(pool),
-                               error=type(exc).__name__)
+                               pages_read=pages_read, resume_pending=resume_cursor is not None,
+                               error=type(exc).__name__, http_status=status)
                 break
             retried_page = False
             pages_read += 1
@@ -178,11 +187,17 @@ while time.time() < compete.END:
                             "reply_to": ctx.in_reply_to_post.text[:1200] if ctx.in_reply_to_post else "",
                         }
             if not cursor or cursor in visited_cursors:
+                if full_scan:
+                    resume_cursor = None
                 if not cursor:
                     last_complete_scan = time.monotonic()
                 break
-            if not full_scan and pages_read >= 2:
-                break
+            if pages_read == 2:
+                if not full_scan:
+                    break
+                if resume_cursor is not None and resume_cursor not in visited_cursors:
+                    cursor = resume_cursor
+                    compete.record(log, event="public_refill_resume_feed", head_pages=pages_read)
             visited_cursors.add(cursor)
         screening_keys = {
             pid: sha256(json.dumps((

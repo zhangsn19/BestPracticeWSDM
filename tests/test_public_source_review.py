@@ -343,6 +343,30 @@ class SourceReviewTests(TestCase):
                 event, = (e for e in events if e["event"] == "public_refill_review" and e["post_id"] == pid)
                 self.assertEqual(event["verdict"], "approved" if hosts else "retry")
 
+    def test_refill_resumes_failed_deep_page_after_refreshing_feed_head(self):
+        runtime = self.folder / ".run"
+        runtime.mkdir()
+        (runtime / "competition.sqlite3").symlink_to(self.folder / "writer.db")
+        post = self.insert("12")
+        sleeps = [None, None, SystemExit]
+        pages = [
+            ([post], "second"), ([], "third"), ([], "fourth"),
+            ConnectionError, ConnectionError,
+            ([post], "new-second"), ([], "new-third"), ([], None),
+        ]
+        with (chdir(self.folder),
+              patch("time.time", return_value=self.now),
+              patch("time.sleep", side_effect=sleeps),
+              patch("public_quota.quota", return_value={"remaining_quota": 13, "can_write_notes": True}),
+              patch("cnapi.get_api_eligible_posts.get_eligible_page", side_effect=pages) as feed,
+              patch("note_writer.llm_util.get_grok_search_json_response", return_value={"ids": []}),
+              self.assertRaises(SystemExit)):
+            runpy.run_module("refill_until_full", run_name="__main__")
+        self.assertEqual(
+            [call.args[1] for call in feed.call_args_list],
+            [None, "second", "third", "fourth", "fourth", None, "new-second", "fourth"],
+        )
+
     def test_material_review_requires_evidence_addressing_the_same_claim(self):
         post = self.insert("10")
         url = "https://example.org/meeting"
