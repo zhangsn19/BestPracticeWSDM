@@ -147,6 +147,34 @@ class SelectionTests(TestCase):
         self.post.post.attachment_count = 1
         self.assertIsNone(review()[1])
 
+    def test_focused_review_keeps_real_x_score_and_requires_primary_evidence_and_panel_mode(self):
+        self.post.post.text = "People on a student grant get free services.\n• City Rail passes\n• Tuition"
+        original = draft(-1.88)
+
+        def research():
+            return quota._study_claimed(self.post, self.log, self.policy, Mock(return_value=original),
+                                        (), None, wide=True, multi_agent=True, allow_revision=False)
+
+        checked, route = research()
+        self.assertTrue(selection.eligible(checked, route, wide=True))
+        self.assertEqual(checked.score, -1.88)
+        self.assertEqual(checked.quota_review.basis, selection.FOCUSED)
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        digest = selection.digest(checked)
+        db.execute("""INSERT INTO public_quota_candidates(post,level,score,scored_digest,review_basis)
+                      VALUES('123',1,?,?,?)""", (checked.score, digest, selection.FOCUSED))
+        self.assertEqual(quota.send_review(db, "123", digest, True, multi_agent=True), (None, True))
+        self.assertTrue(quota.send_review(db, "123", digest, True)[0])
+        self.assertTrue(quota.send_review(db, "123", "wrong", True, multi_agent=True)[0])
+        self.relation = "documented_limitation"
+        self.assertIsNone(research()[1])
+        self.relation = "direct_evidence"
+        self.primary = ""
+        self.assertIsNone(research()[1])
+        self.assertIsNone(self.study(original, original)[1])
+
     def test_expand_only_once_never_reopens_vetoes_or_abstentions(self):
         from rising_posts import Pace
         db = sqlite3.connect(":memory:")

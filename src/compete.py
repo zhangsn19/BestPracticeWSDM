@@ -1063,7 +1063,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         expand = multi_agent and setting(db, "public_expand_review", False)
         late = tiered and time.time() >= row["created"] + public_quota.LATE
         blocked, primary = (public_quota.send_review(db, row["post"], digest,
-                            setting(db, "public_research_on_quota", False), **({"expand": True} if expand else {}))
+                            setting(db, "public_research_on_quota", False), expand=expand, multi_agent=multi_agent)
                             if row["arm"] == public_quota.ARM else (None, False))
         if note.post_id != row["post"] or (row["draft_digest"] and row["draft_digest"] != digest):
             verdict = "withhold"

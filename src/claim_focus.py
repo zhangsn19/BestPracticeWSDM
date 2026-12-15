@@ -17,6 +17,21 @@ _ABSENCE = re.compile(
     r"(?:ningun[oa]?|nada)\s+para\b|no (?:existe|tenemos|hay|tiene)\b|(?:cannot|can't) translate\b)"
 )
 
+_MATCH = re.compile(r"\b(?:against|versus|vs|beat|lost|defeated|won|contra|venció|derrotó|ganó|perdió)\b", re.IGNORECASE)
+_ENTITY = re.compile(r"\b(?:[A-ZÁÉÍÓÚÑ]{2,}|[A-ZÁÉÍÓÚÑ]\w+\s+[A-ZÁÉÍÓÚÑ]\w+)\b|@\w{2,}")
+_GROUP_RULE = re.compile(
+    r"\b(?:people (?:on|receiving)|recipients of|claimants of|beneficiarios de|quienes reciben)\s+\w+"
+    r"|\b\w+\s+(?:recipients|claimants|beneficiaries)\b", re.IGNORECASE
+)
+_TERM = re.compile(r"""["'“‘«]([\w-]+(?: [\w-]+){0,3})["'”’»]""")
+_LANG_SCOPE = re.compile(
+    r"\b(?:english|spanish|french|german|italian|portuguese|japanese|chinese|inglés|español|francés|"
+    r"alemán|italiano|portugués|japonés|chino|idioma|language)\b", re.IGNORECASE
+)
+
+# Research priority only. A topic match by itself cannot reach this threshold.
+HIGH_PRIORITY = 85
+
 TASKS = {
     "roster": (
         "Isolate the headcount and competitive status from the taunt. Identify the event from the "
@@ -51,6 +66,30 @@ def detect(text):
 
 def task(text):
     return TASKS.get(detect(text), "")
+
+
+def precheck(text, age_seconds, *, complete):
+    """Score the cost-effectiveness of checking a concrete premise, never its truth or X verdict."""
+    kind = detect(text)
+    if not kind or not complete or not 0 <= age_seconds < 86400:
+        return None
+    clean = re.sub(r"https?://\S+", "", text[:4000], flags=re.IGNORECASE)
+    if kind == "roster":
+        target = _ENTITY.search(clean)
+        scope = _MATCH.search(clean)
+    elif kind == "eligibility":
+        heading = clean[:_LIST.search(clean).start()]
+        target = _GROUP_RULE.search(heading)
+        scope = any(_ENTITY.search(line) or re.search(r"\d+\s*%|[$£€]\d", line)
+                    for line in list_checks(clean).values())
+    else:
+        target = _TERM.search(clean)
+        scope = _LANG_SCOPE.search(clean)
+    # The first 25 points require a supported search task; complete context contributes 15.
+    freshness = 15 * (1 - age_seconds / 86400)
+    score = round(25 + 15 + 25 * bool(target) + 20 * bool(scope) + freshness, 2)
+    return {"kind": kind, "score": score, "target": bool(target), "scope": bool(scope),
+            "freshness": round(freshness, 2)}
 
 
 def list_checks(text):

@@ -1,5 +1,6 @@
 """Offline selection and draft comparison with synthetic claims and stubbed X scores."""
 
+import json
 import sqlite3
 from datetime import UTC, datetime
 from unittest import TestCase
@@ -20,6 +21,12 @@ CASES = {
     "language": "Tenemos miles de palabras pero no hay una para ‘dawn’.",
 }
 NOW = 1700000000
+
+SPECIFIC = {
+    "roster": "Team ABC lost against the visitors with five champions. What a game!",
+    "eligibility": "Recipients of a student grant get free services.\n• City Rail passes\n• Tuition",
+    "language": "El francés no tiene palabra para «madrugada».",
+}
 
 
 def item(pid, text, hours=3):
@@ -49,6 +56,63 @@ class ClaimTests(TestCase):
                      "Nobody gets a free lunch.", "Top 4 cities\n• A\n• B", "No hay nada mejor.",
                      "We have a translation for this term.", "https://example.org/team/4"):
             self.assertIsNone(claim_focus.detect(text))
+
+    def test_priority_requires_a_target_scope_freshness_and_full_context(self):
+        for kind, text in SPECIFIC.items():
+            p = item(kind, text)
+            result = quota_rank.high_priority(p, NOW)
+            self.assertEqual(result["kind"], kind)
+            self.assertGreater(result["score"], quota_rank.local_precheck(p, NOW+3600)["score"])
+            self.assertIsNone(quota_rank.high_priority(item(kind, text, 24), NOW))
+            self.assertIsNone(quota_rank.high_priority(item(kind, text, -1), NOW))
+            p.post.attachment_count = 1
+            self.assertIsNone(quota_rank.high_priority(p, NOW))
+        for text in [*CASES.values(), "Team champions! https://example.org/ABC",
+                     "The team has two champions against us. https://example.org/ABC",
+                     "Spanish has no word for this."]:
+            self.assertIsNone(quota_rank.high_priority(item("1", text), NOW))
+
+    def test_three_checks_reach_workers_in_a_busy_feed_even_with_a_cached_zero(self):
+        posts = [item(str(i), "A very popular report.", .1) for i in range(65)]
+        posts.extend(item(k, v, 11.9) for k, v in SPECIFIC.items())
+        fast = rising_posts.Pace("rising", 50000, 1, 50000, .9)
+        pace = {p.post.post_id: rising_posts.Pace("unknown", 0, 0) if p.post.post_id in SPECIFIC else fast
+                for p in posts}
+        fresh = quota.early_arrivals(self.db, posts, pace, NOW, 172800)
+        self.assertEqual([p.post.post_id for p in fresh], [*SPECIFIC, "0"])
+        zero = {"issue": 0, "evidence": 0, "clarity": 0, "direct": False}
+        self.db.execute("INSERT INTO quota_record_probe VALUES(?,?,?)", ("roster", NOW-60, json.dumps(zero)))
+
+        def probe(batch, model):
+            return {p.post.post_id: zero if p.post.post_id in SPECIFIC else
+                    {"issue": 1, "evidence": 1, "clarity": 1, "direct": True} for p in batch}
+
+        with patch.object(quota, "classify", side_effect=lambda batch, model: [0] * len(batch)), \
+                patch.object(quota_rank, "probe", side_effect=probe):
+            for delay in (0, 10):
+                result = quota.candidates(self.db, posts, "model", NOW+delay, None, wide=True,
+                                          pace=pace, public_multi_agent=True, early=True)
+                ids = [p.post.post_id for p in result]
+                if delay:
+                    self.assertTrue(set(SPECIFIC).isdisjoint(ids))
+                else:
+                    self.assertCountEqual(ids[:3], SPECIFIC)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM quota_focus_checks").fetchone()[0], 3)
+
+    def test_missing_and_negative_prechecks_get_one_retry_before_high_traffic_posts(self):
+        posts = [item(str(i), "Report", .1) for i in range(8)]
+        posts.extend(item(k, v, 11) for k, v in SPECIFIC.items())
+        pace = dict.fromkeys((p.post.post_id for p in posts), rising_posts.Pace("rising", 50000, 1))
+        for p in posts:
+            pid = p.post.post_id
+            score = {"roster": None, "language": .3, "eligibility": -2.2}.get(pid, 2.5)
+            self.db.execute("""INSERT INTO public_quota_candidates(post,level,attempts,outcome,score)
+                               VALUES(?,?,1,?,?)""", (pid, 1 if pid in SPECIFIC else 3,
+                                                       "unverified" if score is None else "nonpositive", score))
+        results = quota.expanded_candidates(self.db, posts, pace, NOW, 172800)
+        self.assertEqual({p.post.post_id for p in results[:3]}, set(SPECIFIC))
+        self.assertEqual(dict(self.db.execute("SELECT post,prior_score FROM public_expanded_research"))["eligibility"], -2.2)
+        self.assertFalse(quota.expanded_candidates(self.db, posts[-3:], pace, NOW, 172800))
 
     def test_list_checks_are_bounded_and_unselected_details_do_not_reach_composer(self):
         text = CASES["eligibility"] + "\n• Food\n• Lodging"

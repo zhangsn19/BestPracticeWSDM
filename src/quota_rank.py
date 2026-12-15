@@ -55,8 +55,34 @@ def _needs_direct(item, now, horizon):
     return horizon > 36*HOUR and now - item.post.created_at.timestamp() >= 36*HOUR
 
 
+def local_precheck(item, now):
+    return claim_focus.precheck(item.post.text, now - item.post.created_at.timestamp(),
+                                complete=quota_selection.intact(item))
+
+
+def high_priority(item, now):
+    check = local_precheck(item, now)
+    return check if check and check["score"] >= claim_focus.HIGH_PRIORITY else None
+
+
+def prioritize(ordered, now, get_post):
+    """Lead with one strong representative per check and retain the other posts' relative order."""
+    winners = {}
+    for index, row in enumerate(ordered):
+        check = high_priority(get_post(row), now)
+        if check:
+            kind = check["kind"]
+            if kind not in winners or check["score"] > winners[kind][0]:
+                winners[kind] = (check["score"], index)
+    if not winners:
+        return ordered
+    first = [i for _, i in sorted(winners.values(), key=lambda pair: (-pair[0], pair[1]))]
+    return [ordered[i] for i in first] + [row for i, row in enumerate(ordered) if i not in first]
+
+
 def _research_sample(ordered, visible, now, horizon):
     """Reserve probe capacity, never publication slots. Fill unused places by overall score."""
+    ordered = prioritize(ordered, now, lambda row: visible[row["post"]])
     if horizon <= 36*HOUR or len(ordered) <= 20:
         return ordered[:20]
     places = {2: 3, 3: 2}  # 24–36h and 36–48h respectively, in twelve-hour bands.
@@ -347,6 +373,11 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
     revisits = set()
     gaps = []
     pool = []
+    protected = {}
+    seen = set()
+    if public_multi_agent:
+        db.execute("CREATE TABLE IF NOT EXISTS quota_focus_checks(post TEXT PRIMARY KEY, checked REAL)")
+        seen = {row[0] for row in db.execute("SELECT post FROM quota_focus_checks")}
     for pid, item in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
         if outcome == NO_NOTE_NEEDED:
@@ -369,12 +400,16 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                 revisits.add(pid)
             else:
                 continue
+        if public_multi_agent and pid not in seen and not attempts and last is None and outcome is None:
+            check = high_priority(item, now)
+            if check:
+                protected[pid] = check
         if pid in cached:
             if _needs_direct(item, now, horizon) and not cached[pid].get("direct"):
                 # Cached positive scores without a concrete discrepancy and URL need a fresh review.
                 continue
-            if (cached[pid]["issue"] and cached[pid]["evidence"]
-                    and (pid not in revisits or cached[pid].get("direct"))):
+            if pid in protected or (cached[pid]["issue"] and cached[pid]["evidence"]
+                                   and (pid not in revisits or cached[pid].get("direct"))):
                 pool.append(rank(item, **cached[pid]))
             elif not attempts and cached[pid]["issue"] and not cached[pid]["evidence"]:
                 gaps.append(pid)
@@ -442,12 +477,22 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
         pid = row["post"]
         if (pid in revisits or _needs_direct(visible[pid], checked_at, horizon)) and not cached.get(pid, {}).get("direct"):
             continue
+        if (pid in protected and rising_posts.fresh(visible[pid], checked_at, min(horizon, 24*HOUR))
+                and not (cached.get(pid, {}).get("issue") and cached.get(pid, {}).get("evidence"))):
+            kind = protected[pid]["kind"]
+            if kind not in explore:
+                with db:
+                    claimed = db.execute("INSERT OR IGNORE INTO quota_focus_checks VALUES(?,?)",
+                                         (pid, checked_at)).rowcount
+                if claimed:
+                    explore[kind] = pid
+            continue
         if pid not in cached:
             if pid not in times and rows.get(pid, (0,))[0] > 0:
                 ranked.append(row)
         elif cached[pid]["issue"] and cached[pid]["evidence"]:
             ranked.append(rank(visible[pid], **cached[pid]))
-        elif (early and public_multi_agent and pid in newly_probed and pid not in times
+        elif (early and public_multi_agent and pid in newly_probed and pid not in times and pid not in seen
               and rows.get(pid, (0, None, None, 0))[1:] == (None, None, 0)
               and rising_posts.fresh(visible[pid], checked_at, 24*HOUR) and quota_selection.intact(visible[pid])):
             # One new, complete original per premise type may go to the full researcher even
@@ -481,4 +526,8 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
         if lead and claim_focus.detect(item.post.text):
             item = item.model_copy(update={"probe_record_url": lead})
         selected.append(item)
+    selected = prioritize(selected, checked_at, lambda item: item)
+    checks = {item.post.post_id: check for item in selected if (check := local_precheck(item, checked_at))}
+    if checks:
+        record(log, event="quota_local_precheck", checks=checks, threshold=claim_focus.HIGH_PRIORITY)
     return selected

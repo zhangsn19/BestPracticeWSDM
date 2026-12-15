@@ -184,14 +184,15 @@ def initialize(db):
         baseline TEXT NOT NULL, PRIMARY KEY(post,digest))""")
 
 
-def send_review(db, pid, digest, wide, *, expand=False):
+def send_review(db, pid, digest, wide, *, expand=False, multi_agent=False):
     """Reapply the primary-source standard to the queued text even after a restart."""
     row = db.execute("SELECT score,scored_digest,review_basis FROM public_quota_candidates WHERE post=?",
                      (pid,)).fetchone()
     if row and row[1] and row[1] != digest:
         return "quota_score_identity_mismatch", False
-    if row and row[2] == quota_selection.EXPANDED:
-        if (not wide or not expand or row[1] != digest or not quota_selection.valid_score(row[0])
+    if row and row[2] in {quota_selection.EXPANDED, quota_selection.FOCUSED}:
+        enabled = expand if row[2] == quota_selection.EXPANDED else multi_agent
+        if (not wide or not enabled or not row[1] or row[1] != digest or not quota_selection.valid_score(row[0])
                 or row[0] >= quota_selection.REVIEW_FLOOR):
             return "expanded_review_required", False
         return None, True
@@ -633,6 +634,8 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     unrated = [p for pid, p in visible.items() if pid not in rows]
     # Classify the newest arrivals first. Continue with older visible posts on the next poll.
     unrated.sort(key=lambda c: c.post.created_at, reverse=True)
+    if wide and public_multi_agent:
+        unrated = quota_rank.prioritize(unrated, now, lambda item: item)
     for offset in range(0, min(48, len(unrated)), 16):
         batch = unrated[offset : offset + 16]
         try:
@@ -719,7 +722,8 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     return [visible[item[-1]] for item in ordered]
 
 
-def study(post, log, policy, assess, hosts, model=None, wide=False, *, allow_revision=True, expand=False):
+def study(post, log, policy, assess, hosts, model=None, wide=False, *, allow_revision=True, expand=False,
+          multi_agent=False):
     claims = Path(log).parent / "quota-research-claims"
     claims.mkdir(parents=True, exist_ok=True)
     key = sha256(str(post.post.post_id).encode()).hexdigest()
@@ -744,7 +748,7 @@ def study(post, log, policy, assess, hosts, model=None, wide=False, *, allow_rev
         }
         try:
             draft, route = _study_claimed(post, log, policy, assess, hosts, model, wide=wide,
-                                          allow_revision=allow_revision, expand=expand)
+                                          allow_revision=allow_revision, expand=expand, multi_agent=multi_agent)
         except Exception as exc:
             record(log, **result, outcome="error", error=type(exc).__name__)
             raise
@@ -753,7 +757,8 @@ def study(post, log, policy, assess, hosts, model=None, wide=False, *, allow_rev
         return draft, route
 
 
-def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow_revision=True, expand=False):
+def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow_revision=True, expand=False,
+                   multi_agent=False):
     model_args = {"research_model": model, "verification_model": model} if model else {}
     strategy = rsi.ResearchStrategy.decode(policy)
     task = claim_focus.task(post.post.text) if wide and strategy.separate_research else ""
@@ -817,10 +822,12 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow
     retried = can_retry and (near_miss or stalled)
     if retried:
         variants.append(independent())
-    chosen, route = quota_selection.choose(post, log, variants, hosts, model, verify_positive, wide=wide, expand=expand)
+    focused = wide and multi_agent and not expand and bool(quota_rank.high_priority(post, time.time()))
+    review = {"wide": wide, "expand": expand, "focused": focused}
+    chosen, route = quota_selection.choose(post, log, variants, hosts, model, verify_positive, **review)
     if can_retry and task and not retried and chosen.outcome == "unverified":
         # An inaccessible citation cannot be rescued by a high score. Research a fresh, verifiable draft.
-        return quota_selection.choose(post, log, [independent()], hosts, model, verify_positive, wide=wide, expand=expand)
+        return quota_selection.choose(post, log, [independent()], hosts, model, verify_positive, **review)
     return chosen, route
 
 
@@ -942,15 +949,25 @@ def _research_rounds(db, args, workers, selected, listed, pace, wide, policy, as
     hosts = getattr(args, "public_scope_publisher", ()) or ()
     expand = getattr(args, "public_expand_review", False)
 
-    def preference(job):
-        if job.exception():
-            return (0, float("-inf"))
-        return quota_selection.preference(*job.result())
-
     def run(batch):
+        options = {}
+        if expand:
+            options["expand"] = True
+        elif wide and getattr(args, "public_multi_agent", False):
+            options["multi_agent"] = True
         jobs = {workers.submit(study, p, args.log, hint, assess, hosts, model, wide,
-                               **({"expand": True} if expand else {})): (p, hint)
+                               **options): (p, hint)
                 for p, hint in batch}
+        started = time.time()
+
+        def preference(job):
+            if job.exception():
+                return (0, float("-inf"))
+            eligible, direct, score = quota_selection.preference(*job.result())
+            # Only separate already reviewed direct corrections. X remains the tie-breaker.
+            focus = direct and options.get("multi_agent") and quota_rank.high_priority(jobs[job][0], started)
+            return eligible, direct, bool(focus), score
+
         ordered = sorted(jobs, key=preference, reverse=True) if wide and not expand else as_completed(jobs)
         for job in ordered:
             yield job, *jobs[job]
@@ -992,6 +1009,7 @@ def early_arrivals(db, listed, pace, now, horizon):
              and rising_posts.fresh(p, now, min(horizon, 12*3600)) and quota_selection.intact(p)]
     ordered = sorted(fresh, key=lambda p: quota_rank.early_signal(
         now - p.post.created_at.timestamp(), pace[p.post.post_id]), reverse=True)
+    ordered = quota_rank.prioritize(ordered, now, lambda p: p)
     return claim_focus.reserve(ordered, 4, 1, lambda p: p)
 
 
@@ -1012,12 +1030,14 @@ def expanded_candidates(db, listed, pace, now, horizon):
         if pid not in unresolved or not rising_posts.fresh(p, now, horizon) or not quota_selection.intact(p):
             continue
         outcome, precheck, level = unresolved[pid]
-        prior = max(-3, min(3, precheck)) if quota_selection.valid_score(precheck) else -3
+        # Missing X evaluations say nothing about whether the original deserves a second search.
+        prior = max(-3, min(3, precheck)) if quota_selection.valid_score(precheck) else 0
         rank = quota_rank.score(p, pace[pid], now, horizon, fit, 0, level/3, 0)["score"]
         ranked.append((rank + prior + 6 * (outcome == "nonpositive"), pid, p))
     with db:
         chosen = []
-        for _, pid, post in sorted(ranked, key=lambda row: row[:2], reverse=True)[:4]:
+        ordered = sorted(ranked, key=lambda row: row[:2], reverse=True)
+        for _, pid, post in quota_rank.prioritize(ordered, now, lambda row: row[2])[:4]:
             outcome, precheck, _ = unresolved[pid]
             if db.execute("""INSERT OR IGNORE INTO public_expanded_research
                     SELECT ?,?,?,? WHERE NOT EXISTS (
@@ -1232,6 +1252,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 args.log,
                 event="public_quota_decision",
                 post_id=p.post.post_id,
+                local_precheck=quota_rank.local_precheck(p, done),
                 outcome=draft.outcome,
                 verified=route,
                 score=draft.score,

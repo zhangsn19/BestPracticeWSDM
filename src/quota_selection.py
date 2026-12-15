@@ -15,6 +15,7 @@ REVIEW_FLOOR = -0.5
 DIRECT = {"direct_evidence", "complete_record"}
 PRIMARY = "primary_passage"
 EXPANDED = "expanded_primary"
+FOCUSED = "focused_primary"
 BLIND_GUIDE = (
     "Start from the original post alone. Look for the strongest evidence that the author is right. "
     "Find the issuing authority's actual rule, dated data table, transcript or original record. "
@@ -56,7 +57,7 @@ def eligible(draft, route, *, wide):
         return False
     if review.basis == PRIMARY:
         return draft.score >= REVIEW_FLOOR and review.relation in DIRECT
-    if review.basis == EXPANDED:
+    if review.basis in {EXPANDED, FOCUSED}:
         return wide and draft.score < REVIEW_FLOOR and review.relation in DIRECT
     return not wide and review.basis == "quota_fill"
 
@@ -70,7 +71,7 @@ def preference(draft, route):
     return (1, int(bool(draft.quota_review and draft.quota_review.relation in DIRECT)), draft.score)
 
 
-def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expand=False):
+def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expand=False, focused=False):
     if draft.outcome not in ("positive", "nonpositive"):
         return draft, None
     if not scored(draft):
@@ -81,7 +82,7 @@ def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expa
             or not 0 < len(URL_PATTERN.sub("", note.note_text).strip()) <= 280):
         return Draft("invalid", generated=True), None
     extra = wide and draft.outcome == "nonpositive"
-    if extra and ((not expand and draft.score < REVIEW_FLOOR) or not intact(post)):
+    if extra and ((not (expand or focused) and draft.score < REVIEW_FLOOR) or not intact(post)):
         record(log, event="public_quota_screen", post_id=note.post_id, draft_hash=digest(draft),
                score=draft.score, reason="missing_context" if not intact(post) else "below_review_band")
         return draft, None
@@ -98,8 +99,8 @@ def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expa
     ):
         route = None
     basis = PRIMARY if extra else ("positive" if draft.score > 0 else "quota_fill")
-    if extra and expand and draft.score < REVIEW_FLOOR:
-        basis = EXPANDED
+    if extra and draft.score < REVIEW_FLOOR:
+        basis = EXPANDED if expand else FOCUSED
     if log is not None:
         record(log, event="public_quota_material_review", post_id=note.post_id, draft_hash=digest(draft),
                score=draft.score, basis=basis, evidence=route, **audit)
@@ -109,7 +110,7 @@ def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expa
     return replace(draft, quota_review=review), route
 
 
-def choose(post, log, variants, hosts, model, verify, *, wide, expand=False):
+def choose(post, log, variants, hosts, model, verify, *, wide, expand=False, focused=False):
     """Try better scores first. An explicit finding of no need follows the abstention path."""
     last, _ = variants[-1]
     if last.outcome == NO_NOTE_NEEDED:
@@ -122,10 +123,11 @@ def choose(post, log, variants, hosts, model, verify, *, wide, expand=False):
         if scored(draft):
             unique.setdefault(digest(draft), (draft, policy))
     if not unique:
-        return verify_variant(post, log, *variants[-1], hosts, model, verify, wide=wide, expand=expand)
+        return verify_variant(post, log, *variants[-1], hosts, model, verify, wide=wide, expand=expand, focused=focused)
     rejected = None
     for draft, policy in sorted(unique.values(), key=lambda pair: pair[0].score, reverse=True):
-        checked, route = verify_variant(post, log, draft, policy, hosts, model, verify, wide=wide, expand=expand)
+        checked, route = verify_variant(post, log, draft, policy, hosts, model, verify,
+                                        wide=wide, expand=expand, focused=focused)
         if route:
             return checked, route
         if rejected is None:
