@@ -1094,24 +1094,18 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 listed = [p for p in listed if within_tier(p, pace[p.post.post_id], now, horizon)]
         else:
             listed = [p for p in listed if rising_posts.fresh(p, now, HORIZON)]
-    pool = []
-    if expand:
-        arrivals = early_arrivals(db, listed, pace, now, horizon)
-        if arrivals:
-            pool = candidates(db, arrivals, research_model or args.model, now, args.log,
-                              wide=True, pace=pace, public_multi_agent=True, early=True)
-            record(args.log, event="public_early_arrivals", checked=len(arrivals), selected=len(pool))
-        if not pool:
-            pool = expanded_candidates(db, listed, pace, now, horizon)
-            if pool:
-                record(args.log, event="public_expanded_research", selected=len(pool))
-    pool = pool or candidates(
+    # Rank the whole visible feed. A single early arrival must not starve other workers.
+    pool = candidates(
         db, listed, research_model or args.model, now, args.log,
         prepare_for=prepare_for, pace=pace, wide=wide,
         open_quota_fallback=remaining > 0 and getattr(args, "public_research_on_quota", False),
         **({"public_multi_agent": True, "second_pass_stats": second_pass_stats, "early": expand}
            if getattr(args, "public_multi_agent", False) else {}),
     )
+    if expand and not pool:
+        pool = expanded_candidates(db, listed, pace, now, horizon)
+        if pool:
+            record(args.log, event="public_expanded_research", selected=len(pool))
     fit = getattr(args, "public_type_fit", None) if getattr(args, "public_reader_priority", False) else None
     research_at = time.time()
     if horizon > LATE and wide and not expand:
@@ -1154,7 +1148,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     researched = 0
     if getattr(args, "public_multi_agent", False):
         assess = _fresh_assessor(db, args.log, selected, assess)
-    with ThreadPoolExecutor(max_workers=4 if wide else len(selected)) as workers:
+    with ThreadPoolExecutor(max_workers=min(args.workers, 10) if wide else len(selected)) as workers:
         completed = _research_rounds(db, args, workers, selected, listed, pace, wide, policy, assess,
                                      research_model, end, horizon)
         for job, p, used_policy in completed:

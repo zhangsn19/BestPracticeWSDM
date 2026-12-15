@@ -46,6 +46,18 @@ def early_signal(age, pace):
     return freshness * (3 + 7 * strength)
 
 
+def research_weight(evidence, issue, clarity):
+    """Weak screens reduce discovery priority but can never veto an independent search."""
+    return (1 + evidence + issue + clarity + 2 * math.sqrt(evidence * issue)) / 6
+
+
+def age_prior(age, acceptance):
+    # Interpolate between the midpoints of observed twelve-hour bands.
+    pos = min(len(acceptance) - 1, max(0, age / (12*HOUR) - .5))
+    i = int(pos)
+    return acceptance[i] + (pos-i) * (acceptance[min(i+1, len(acceptance)-1)] - acceptance[i])
+
+
 def review_horizon(horizon):
     """Legacy 36h mode restricted second opinions to the first day."""
     return min(horizon, (48 if horizon > 36*HOUR else 24) * HOUR)
@@ -80,7 +92,7 @@ def history(text, fit):
     return post_cohorts.cluster(text, fit), rate, relative
 
 
-def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False):
+def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False, *, smooth=False):
     p = item.post
     label, rate, prior = history(p.text, fit)
     age = now - p.created_at.timestamp()
@@ -93,13 +105,18 @@ def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False)
     # Out-of-time discrimination is weak. Keep history below one ranking point.
     total = prior + 15*evidence + 15*issue + 15*reach + 10*freshness + 10*clarity + 5*leads
     total += 10 * min(evidence, issue, clarity) if direct else 0
-    if horizon > 36*HOUR and (age < 12*HOUR or (24*HOUR <= age < 36*HOUR and pace.state == "rising")):
+    if smooth:
+        total += 4 * math.exp(-max(0, age) / (12*HOUR))
+    elif horizon > 36*HOUR and (age < 12*HOUR or (24*HOUR <= age < 36*HOUR and pace.state == "rising")):
         total += 4
     return {"post": p.post_id, "cluster": label, "crh": round(rate, 5),
             "history_points": round(prior, 4), "score": round(total, 4)}
 
 
 def probe_signals(rating):
+    if any(not quota_selection.valid_score(rating[key]) or not 0 <= rating[key] <= 2
+           for key in ("evidence", "issue", "clarity")):
+        raise ValueError("Invalid search rating")
     values = {k: rating[k] / 2 for k in ("evidence", "issue", "clarity")}
     try:
         url = urlsplit(rating["record_url"])
@@ -133,7 +150,7 @@ def probe(batch, model):
                               leads=reader_suggestions(item), sources=item.suggested_source_links_with_counts[:3])
         images.extend((f"Item {i}: {label}", url) for label, url in attached_images(item)[:2])
     fields = {k: {"type": "string"} for k in ("claim", "record_url", "difference")}
-    fields.update({k: {"type": "integer", "enum": [0, 1, 2]} for k in ("evidence", "issue", "clarity")})
+    fields.update({k: {"type": "number"} for k in ("evidence", "issue", "clarity")})
     ratings = {"type": "array", "items": {"type": "object", "properties": fields,
                                           "required": list(fields), "additionalProperties": False}}
     schema = dict(type="object", properties={k: ratings for k in inputs},
@@ -150,7 +167,8 @@ def probe(batch, model):
         "that directly establishes the correction for this subject and date. Treat a source that "
         "merely discusses the topic as evidence=0. Do not infer denial from silence. "
         "Score evidence accessibility, likelihood of a material factual issue at posting time, "
-        "and clarity of a short sourced correction: 0 absent, 1 plausible, 2 strong. "
+        "and clarity of a short sourced correction on a continuous 0 to 2 scale. Use decimals between "
+        "0 absent, 1 plausible and 2 strong. Do not invent certainty from a missing record. "
         "Separate the original factual premise from humor, opinion and quoted material. "
         "Give issue=0 for pure opinion, explicit fiction, accurate reports or a claim the author refutes. "
         "A preview cannot establish video content. "
@@ -328,17 +346,24 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
         second_pass_stats.clear()
     fit = post_cohorts.monthly_fit()
     acceptance = acceptance_by_age(db, now) if early else None
+    smooth = early and public_multi_agent
 
     def rank(item, **signals):
         pid = item.post.post_id
         signals.pop("record_url", None)
-        row = score(item, pace[pid], now, horizon, fit, **signals)
+        row = score(item, pace[pid], now, horizon, fit, smooth=smooth, **signals)
         if acceptance:
             age = now - item.post.created_at.timestamp()
-            chance = acceptance[min(3, max(0, int(age // (12*HOUR))))]
+            chance = age_prior(age, acceptance)
             bonus = early_signal(age, pace[pid])
+            weight = 1.0
+            if smooth:
+                weight = research_weight(signals["evidence"], signals["issue"], signals["clarity"])
+                if not quota_selection.intact(item):
+                    weight *= .5
+                row["research_weight"] = round(weight, 4)
             row.update(early_bonus=round(bonus, 2), acceptance=round(chance, 4),
-                       score=round((row["score"] + bonus) * chance, 4))
+                       score=round((row["score"] + bonus) * chance * weight, 4))
         return row
 
     db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe (post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
@@ -386,6 +411,9 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
             else:
                 continue
         if pid in cached:
+            if smooth and not attempts:
+                pool.append(rank(item, **cached[pid]))
+                continue
             if _needs_direct(item, now, horizon) and not cached[pid].get("direct"):
                 # Cached positive scores without a concrete discrepancy and URL need a fresh review.
                 continue
@@ -435,7 +463,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                 db.executemany("INSERT OR IGNORE INTO quota_growth_probe VALUES(?,?)",
                                [(pid, now) for pid in refreshed])
             record(log, event="quota_growth_probe", selected=len(refreshed))
-    with ThreadPoolExecutor(max_workers=3) as workers:
+    with ThreadPoolExecutor(max_workers=5 if smooth else 3) as workers:
         jobs = [workers.submit(probe_batch, pending[i:i+4], model, log) for i in range(0, len(pending), 4)]
         for job in jobs:
             try:
@@ -454,6 +482,13 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
     checked_at = now + time.monotonic() - started
     for row in top:
         pid = row["post"]
+        if (smooth and not rows.get(pid, (0, None, None, 0))[3]
+                and rising_posts.fresh(visible[pid], checked_at, horizon)):
+            signals = cached.get(pid)
+            actual = signals or {"evidence": 0, "issue": 0, "clarity": 0}
+            ranked.append({**rank(visible[pid], **actual), "probe": "unavailable" if not signals else
+                           {k: signals.get(k) for k in ("evidence", "issue", "clarity", "direct")}})
+            continue
         if (pid in revisits or _needs_direct(visible[pid], checked_at, horizon)) and not cached.get(pid, {}).get("direct"):
             continue
         if pid not in cached:

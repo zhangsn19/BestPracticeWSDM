@@ -63,7 +63,7 @@ class ClaimTests(TestCase):
         rows = [{"post": pid} for pid in visible]
         self.assertEqual(quota_rank._research_sample(rows, visible, NOW, 172800), rows[:20])
 
-    def test_evidence_can_put_any_topic_above_or_below_the_research_cut(self):
+    def test_evidence_reorders_any_topic_without_removing_weaker_candidates(self):
         texts = ["Team ABC lost against five champions.",
                  "Recipients of a grant get free things.\n• City Rail\n• Tuition",
                  "English has no word for ‘dawn’.", "A bridge closed for three days."]
@@ -78,7 +78,33 @@ class ClaimTests(TestCase):
                     patch.object(quota_rank, "probe", return_value=ratings):
                 result = quota.candidates(self.db, posts, "mock", NOW, None, wide=True, pace=pace,
                                           public_multi_agent=True, early=True)
-            self.assertEqual([p.post.post_id for p in result], [strong])
+            self.assertEqual(result[0].post.post_id, strong)
+            self.assertCountEqual([p.post.post_id for p in result], pace)
+
+    def test_soft_ranking_is_monotone_and_keeps_zeroes_across_cache_hits(self):
+        posts = [item(str(i), "A public notice was issued.") for i in range(5)]
+        pace = {p.post.post_id: rising_posts.Pace("unknown", 0, 0) for p in posts}
+        ratings = {pid: {"issue": int(pid)/4, "evidence": int(pid)/4, "clarity": int(pid)/4}
+                   for pid in pace}
+        with patch.object(quota, "classify", return_value=[0] * len(posts)), \
+                patch.object(quota_rank, "probe", return_value=ratings) as probe:
+            for delta in (0, 5):
+                result = quota.candidates(self.db, posts, "mock", NOW+delta, None, wide=True, pace=pace,
+                                          public_multi_agent=True, early=True)
+                self.assertEqual(result, posts[::-1])
+            self.assertEqual(probe.call_count, 2)
+        self.assertGreater(quota_rank.research_weight(0, 0, 0), 0)
+        self.assertAlmostEqual(quota_rank.age_prior(12*3600, [.2, .6, .3, .1]), .4)
+
+    def test_soft_ranking_never_reopens_confirmed_or_explicit_abstentions(self):
+        posts = [item(str(i), "A public notice was issued.") for i in range(3)]
+        self.db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public','0','confirmed')")
+        self.db.execute("INSERT INTO public_quota_candidates(post,level,outcome,attempts) VALUES('1',1,'NO NOTE NEEDED',1)")
+        pace = {p.post.post_id: rising_posts.Pace("unknown", 0, 0) for p in posts}
+        with patch.object(quota, "classify", return_value=[0]), patch.object(quota_rank, "probe", return_value={}):
+            result = quota.candidates(self.db, posts, "mock", NOW, None, wide=True, pace=pace,
+                                      public_multi_agent=True, early=True)
+            self.assertEqual(result, [posts[2]])
 
     def test_history_is_bounded_and_does_not_replace_source_quality(self):
         pace = rising_posts.Pace("unknown", 0, 0)
