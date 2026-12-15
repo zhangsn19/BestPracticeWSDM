@@ -2372,6 +2372,26 @@ def reconcile_post_limit(db, log):
         record(log, event="public_post_full_reconciled", count=changed)
 
 
+def _ineligible_since(log, offset):
+    """Only an explicit X eligibility rejection ends research on a post for this session."""
+    blocked = set()
+    if not log.is_file():
+        return blocked
+    with log.open("rb") as stream:
+        stream.seek(offset)
+        for line in stream:
+            if b"IneligibleEvaluationError" not in line:
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if (isinstance(event, dict) and event.get("event") == "evaluation_error"
+                    and event.get("reason") == "IneligibleEvaluationError" and event.get("post_id")):
+                blocked.add(str(event["post_id"]))
+    return blocked
+
+
 def run_public_session(db, args):
     """One public-only run. A later quota release must not extend its initial allowance."""
     save(db, "public_session_limit", 0)
@@ -2397,6 +2417,7 @@ def run_public_session(db, args):
     save(db, "public_session_limit", baseline + initial)
     reason = "pass_limit"
     feed_at = growth_due = None
+    ineligible = set()
     try:
         for number in range(1, 21):
             now = time.time()
@@ -2422,11 +2443,16 @@ def run_public_session(db, args):
                     growth_due = None
             stats = {}
             args.quota_batch_slots = budget
+            posts = [p for p in posts if p.post.post_id not in ineligible]
+            offset = args.log.stat().st_size if args.log.is_file() else 0
             done = public_quota.step(db, args, posts, assess, remember, flush, END, budget,
                                      second_pass_stats=stats)
+            ineligible.update(_ineligible_since(args.log, offset))
             # Include deferred drafts still in the eligible feed. They require the same fresh panel.
             for item in posts:
                 pid = item.post.post_id
+                if pid in ineligible:
+                    continue
                 row = next_ready_draft(db, "public", time.time(), selected_post=pid)
                 if row:
                     flush(db, args.log, "public", selected_post=pid)

@@ -41,6 +41,22 @@ class SessionTests(unittest.TestCase):
         self.pages.assert_not_called()
         self.send.assert_not_called()
 
+    def test_ineligible_post_is_not_researched_again_in_same_session(self):
+        self.pages.return_value = ([self.item("1", 50), self.item("2", 60)], None)
+        batches = []
+        def study(db, args, posts, *rest, **options):
+            batches.append([item.post.post_id for item in posts])
+            if len(batches) == 1:
+                compete.record(args.log, event="evaluation_error", post_id="1", reason="IneligibleEvaluationError")
+                compete.record(args.log, event="evaluation_error", post_id="2", reason="TimeoutError")
+                return 2
+            return 0
+        with patch("public_quota.step", side_effect=study):
+            compete.run_public_session(self.db, self.args)
+            compete.run_public_session(self.db, self.args)
+        self.assertEqual(batches, [["1", "2"], ["2"], ["1", "2"]])
+        self.send.assert_not_called()
+
     def test_empty_feed_exits_without_fallback(self):
         with patch("compete.batch") as other:
             compete.run_public_session(self.db, self.args)
