@@ -67,10 +67,10 @@ def _needs_direct(item, now, horizon):
     return horizon > 36*HOUR and now - item.post.created_at.timestamp() >= 36*HOUR
 
 
-def _research_sample(ordered, visible, now, horizon):
+def _research_sample(ordered, visible, now, horizon, limit=20):
     """Reserve probe capacity, never publication slots. Fill unused places by overall score."""
-    if horizon <= 36*HOUR or len(ordered) <= 20:
-        return ordered[:20]
+    if horizon <= 36*HOUR or len(ordered) <= limit:
+        return ordered[:limit]
     places = {2: 3, 3: 2}  # 24–36h and 36–48h respectively, in twelve-hour bands.
     reserved, others = [], []
     for row in ordered:
@@ -81,7 +81,7 @@ def _research_sample(ordered, visible, now, horizon):
             places[band] -= 1
         else:
             others.append(row)
-    return reserved + others[:20-len(reserved)]
+    return reserved + others[:limit-len(reserved)]
 
 
 def history(text, fit):
@@ -340,7 +340,7 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
 
 
 def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi_agent=False, second_pass_stats=None,
-              check_missing_pages=False, early=False):
+              check_missing_pages=False, early=False, research_width=10):
     started = time.monotonic()
     if second_pass_stats is not None:
         second_pass_stats.clear()
@@ -454,7 +454,8 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                 pool.append(rank(visible[pid], **rating))
         record(log, event="quota_solo_search", researched=len(gaps), recovered=len(pool))
 
-    top = _research_sample(sorted(pool, key=priority, reverse=True), visible, now, horizon)
+    limit = 2 * min(16, max(10, research_width)) if smooth else 20
+    top = _research_sample(sorted(pool, key=priority, reverse=True), visible, now, horizon, limit)
     pending = [visible[r["post"]] for r in top if r["post"] not in cached]
     if early:
         refreshed = [p.post.post_id for p in pending if p.post.post_id in times]
@@ -463,7 +464,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                 db.executemany("INSERT OR IGNORE INTO quota_growth_probe VALUES(?,?)",
                                [(pid, now) for pid in refreshed])
             record(log, event="quota_growth_probe", selected=len(refreshed))
-    with ThreadPoolExecutor(max_workers=5 if smooth else 3) as workers:
+    with ThreadPoolExecutor(max_workers=math.ceil(limit / 4) if smooth else 3) as workers:
         jobs = [workers.submit(probe_batch, pending[i:i+4], model, log) for i in range(0, len(pending), 4)]
         for job in jobs:
             try:

@@ -67,6 +67,24 @@ class CitationSupportTests(TestCase):
         verdict, audit = self.check(result)
         self.assertEqual((verdict, audit["citation_mismatch"]), ("insufficient", "unmapped_wording"))
 
+    def test_single_fresh_extraction_must_match_the_same_records(self):
+        bad = deepcopy(self.valid)
+        bad["claims"][1]["evidence"][0]["excerpt"] = "Paraphrased result"
+        for second, verdict in ((self.valid, "supported"), (bad, "insufficient"),
+                                (dict(self.valid, verdict="unsupported"), "unsupported")):
+            self.model.reset_mock()
+            self.model.side_effect = [bad, second]
+            actual, audit = self.check(bad)
+            self.assertEqual(actual, verdict)
+            self.assertEqual(audit["first_extraction"]["reason"], "excerpt_mismatch")
+            self.assertEqual(self.model.call_count, 2)
+            self.assertNotIn("Paraphrased result", self.model.call_args.args[0])
+            self.assertTrue(self.model.call_args.args[0].endswith(self.model.call_args_list[0].args[0]))
+        self.model.reset_mock()
+        self.model.side_effect = [dict(bad, verdict="unsupported")]
+        self.assertEqual(self.check(bad)[0], "unsupported")
+        self.model.assert_called_once()
+
     def test_linked_percentage_needs_support_for_its_own_denominator(self):
         claims = [{"wording": "12 million accounts include 30% new visitors.",
                    "evidence": [{"excerpt": "There are 12 million accounts."},

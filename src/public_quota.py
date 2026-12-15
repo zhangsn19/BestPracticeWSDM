@@ -602,7 +602,7 @@ def next_page_candidates(db, args, cursor, now):
 
 
 def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallback=False, pace=None, wide=False,
-               public_multi_agent=False, second_pass_stats=None, early=False):
+               public_multi_agent=False, second_pass_stats=None, early=False, research_width=10):
     horizon = post_age_limit(db)
     visible = {
         p.post.post_id: p
@@ -649,6 +649,7 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
                    if public_multi_agent else {})
         if early:
             options["early"] = True
+            options["research_width"] = research_width
         return quota_rank.shortlist(db, visible, rows, pace, now, horizon, model, log, **options)
     impression_rates = {}
     if open_quota_fallback:
@@ -1095,11 +1096,13 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
         else:
             listed = [p for p in listed if rising_posts.fresh(p, now, HORIZON)]
     # Rank the whole visible feed. A single early arrival must not starve other workers.
+    width = min(16, max(10, args.workers)) if expand else 10
     pool = candidates(
         db, listed, research_model or args.model, now, args.log,
         prepare_for=prepare_for, pace=pace, wide=wide,
         open_quota_fallback=remaining > 0 and getattr(args, "public_research_on_quota", False),
-        **({"public_multi_agent": True, "second_pass_stats": second_pass_stats, "early": expand}
+        **({"public_multi_agent": True, "second_pass_stats": second_pass_stats, "early": expand,
+            "research_width": width}
            if getattr(args, "public_multi_agent", False) else {}),
     )
     if expand and not pool:
@@ -1116,7 +1119,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     if wide:
         if slots < 1:
             return 0
-        selected = pool[:10]
+        selected = pool[:width]
     else:
         selected = pool[:1] if prepare_for else reserve_vote_slot(db, pool, budget, fit, now, pace=pace)
     if pace and selected:
@@ -1148,7 +1151,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
     researched = 0
     if getattr(args, "public_multi_agent", False):
         assess = _fresh_assessor(db, args.log, selected, assess)
-    with ThreadPoolExecutor(max_workers=min(args.workers, 10) if wide else len(selected)) as workers:
+    with ThreadPoolExecutor(max_workers=min(args.workers, width) if wide else len(selected)) as workers:
         completed = _research_rounds(db, args, workers, selected, listed, pace, wide, policy, assess,
                                      research_model, end, horizon)
         for job, p, used_policy in completed:

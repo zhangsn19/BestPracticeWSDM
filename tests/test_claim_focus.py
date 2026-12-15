@@ -63,6 +63,17 @@ class ClaimTests(TestCase):
         rows = [{"post": pid} for pid in visible]
         self.assertEqual(quota_rank._research_sample(rows, visible, NOW, 172800), rows[:20])
 
+    def test_expanded_research_scales_but_keeps_a_hard_concurrency_ceiling(self):
+        posts = [item(str(i), "Local budget announcement") for i in range(40)]
+        pace = {p.post.post_id: rising_posts.Pace("unknown", 0, 0) for p in posts}
+        for width, expected in ((10, 20), (16, 32), (50, 32)):
+            with patch.object(quota, "classify", side_effect=lambda batch, model: [1]*len(batch)), \
+                    patch.object(quota_rank, "probe_batch", return_value={}):
+                result = quota.candidates(self.db, posts, "mock", NOW, None, wide=True, pace=pace,
+                                          public_multi_agent=True, early=True, research_width=width)
+            self.assertEqual(len(result), expected)
+            self.assertEqual(len({p.post.post_id for p in result}), expected)
+
     def test_evidence_reorders_any_topic_without_removing_weaker_candidates(self):
         texts = ["Team ABC lost against five champions.",
                  "Recipients of a grant get free things.\n• City Rail\n• Tuition",

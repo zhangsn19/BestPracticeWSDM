@@ -243,8 +243,24 @@ def review_claims(original, note_text, records, images, audit, *, model=None, re
         + json.dumps({"original": original, "note_prose": prose_only(note_text),
                       "sources": material, "image_sources": visuals}, ensure_ascii=False)
     )
-    result = get_grok_search_json_response(prompt, schema, search=False, images=images,
-                                           model_override=model)
+    for attempt in range(2):
+        result = get_grok_search_json_response(prompt, schema, search=False, images=images,
+                                               model_override=model)
+        verdict = _check_review(note_text, urls, material, visuals, audit, result, require_primary)
+        if attempt or verdict != "insufficient" or audit.get("citation_mismatch") != "excerpt_mismatch":
+            return verdict
+        # Re-extract from the identical snapshot, without the previous model's answer.
+        # Do not retry a substantive rejection or relax any quotation checks.
+        audit["first_extraction"] = {"reason": audit.pop("citation_mismatch"), "review": result}
+        prompt = (
+            "Check exact quotations carefully. For short passages copy the entire relevant passage "
+            "verbatim from the numbered location, preserving punctuation, spelling and case. "
+            "Do not combine locations into a single excerpt. If the source does not establish the "
+            "specific claim, return insufficient or unsupported.\n" + prompt
+        )
+
+
+def _check_review(note_text, urls, material, visuals, audit, result, require_primary):
     audit["claim_review"] = result
     verdict = result.get("verdict")
     if verdict not in {"supported", "unsupported", "insufficient"}:
