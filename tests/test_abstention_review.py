@@ -199,6 +199,27 @@ class ReviewIntegrationTests(TestCase):
         self.assess.assert_called_once()
         self.flush.assert_not_called()
 
+    def test_recheck_only_unresolved_sources_once_and_never_posted_or_judged(self):
+        posts = [item(str(i)) for i in range(6)]
+        for post, reason in zip(posts, ("unverified_source", "insufficient_evidence", "already_accurate",
+                                       "opinion_or_satire", "unverified_source", "unverified_source")):
+            self.seed(post)
+            self.db.execute("INSERT INTO quota_abstention_reviews(post,checked,reviewer) VALUES(?,?,?)",
+                            (post.post.post_id, time.time()-60, reason))
+        self.db.execute("UPDATE quota_abstention_reviews SET judge='already_accurate' WHERE post='4'")
+        self.db.execute("INSERT INTO submissions(post,mode,stage) VALUES('5','public','rejected')")
+        pace = {p.post.post_id: rising_posts.Pace("rising", 2000, 1) for p in posts}
+        def check():
+            return quota.candidates(self.db, posts, "fixture", time.time(), self.args.log,
+                                    wide=True, pace=pace, public_multi_agent=True, early=True)
+        with patch.object(reviews, "page_capture", return_value={"url": URL, "passages": [OPINION["passage"]]}):
+            selected = check()
+            self.assertEqual({p.post.post_id for p in selected}, {"0", "1"})
+            self.assertTrue(all(p.probe_record_url == URL for p in selected))
+            self.assertFalse(check())
+            self.assertEqual(self.ask.call_count, 4)
+        self.submit.assert_not_called()
+
     def test_only_recent_unsubmitted_posts_with_a_bounded_budget(self):
         posts = [item(str(i)) for i in range(8)] + [item("old", 90000)]
         for post in posts:

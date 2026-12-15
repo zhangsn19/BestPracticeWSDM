@@ -236,7 +236,7 @@ def _lead_key(item):
 
 
 def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead_keys, stats, *,
-                 failed_probes=(), page_check=False):
+                 failed_probes=(), page_check=False, unresolved_width=0):
     """Recheck an unresolved original once. A successful review is a lead for normal research."""
     # The abstention review module also uses our ranking function.
     import abstention_review
@@ -244,6 +244,9 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
     horizon = review_horizon(horizon)
     started = time.monotonic()
     table = "quota_page_checks" if page_check else "quota_second_pass"
+    if unresolved_width:
+        table = "quota_abstention_page_checks"
+        abstention_review.initialize(db)
     db.execute(f"""CREATE TABLE IF NOT EXISTS {table}(
         post TEXT PRIMARY KEY, checked REAL, reason TEXT, reviewer TEXT, judge TEXT, source_hash TEXT)""")
     eligible = """NOT EXISTS (SELECT 1 FROM submissions WHERE mode='public' AND post=:post)
@@ -255,6 +258,14 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
     if page_check:
         eligible += """ AND EXISTS (SELECT 1 FROM quota_second_pass WHERE post=:post
             AND reviewer='unverified_source' AND judge IS NULL AND source_hash IS NULL)"""
+    if unresolved_width:
+        eligible = """NOT EXISTS (SELECT 1 FROM submissions WHERE mode='public' AND post=:post)
+            AND EXISTS (SELECT 1 FROM public_quota_candidates c
+                JOIN quota_abstention_reviews r ON r.post=c.post
+                WHERE c.post=:post AND c.attempts=:attempts AND c.attempts>0
+                AND c.outcome=:outcome AND c.verified IS NULL AND r.checked IS NOT NULL
+                AND r.reviewer IN ('unverified_source','insufficient_evidence')
+                AND r.judge IS NULL AND r.source_hash IS NULL)"""
 
     def params(pid):
         _, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
@@ -270,6 +281,11 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
         if not rising_posts.fresh(item, now, horizon) or not quota_selection.intact(item):
             continue
         velocity = pace[pid]
+        if unresolved_width:
+            if outcome == NO_NOTE_NEEDED and available(pid):
+                base = score(item, velocity, now, horizon, fit, 0, 0, 0, smooth=True)["score"]
+                queue.append(((base, pid), pid, "missing_page_open"))
+            continue
         if page_check:
             if (not attempts or outcome in RESEARCH_AGAIN) and available(pid):
                 base = score(item, velocity, now, horizon, fit, 0, 0, 0)["score"]
@@ -300,7 +316,8 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
 
     jobs = {}
     recovered = []
-    with ThreadPoolExecutor(max_workers=SECOND_PASS_LIMIT) as workers:
+    width = min(16, unresolved_width) if unresolved_width else SECOND_PASS_LIMIT
+    with ThreadPoolExecutor(max_workers=width) as workers:
         for _, pid, reason in sorted(queue, reverse=True):
             # Claim once across repeated polls and processes, before any search is dispatched.
             with db:
@@ -308,8 +325,9 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
                     SELECT :post,:now,:reason WHERE {eligible}""", dict(params(pid), reason=reason)).rowcount
             if claimed:
                 prior = "insufficient_evidence" if reason in {"evidence_gap", "prior_draft"} else "screening_no_issue"
-                jobs[pid] = workers.submit(abstention_review.review, visible[pid], reason if page_check else prior, model)
-                if len(jobs) == SECOND_PASS_LIMIT:
+                jobs[pid] = workers.submit(abstention_review.review, visible[pid],
+                                           reason if page_check or unresolved_width else prior, model)
+                if len(jobs) == width:
                     break
         for pid, job in jobs.items():
             try:
@@ -330,8 +348,10 @@ def _second_pass(db, visible, rows, pace, now, horizon, model, fit, cached, lead
             # Give the writer only the URL, with no reader votes or prior verdict attached.
             links = item.suggested_source_links_with_counts
             first = next((s for s in links if s.get("url") == url), {"url": url, "count": "0"})
-            recovered.append(item.model_copy(update={"suggested_source_links_with_counts": [
-                first, *(s for s in links if s.get("url") != url)]}))
+            update = {"suggested_source_links_with_counts": [first, *(s for s in links if s.get("url") != url)]}
+            if unresolved_width:
+                update["probe_record_url"] = url
+            recovered.append(item.model_copy(update=update))
     finished = now + time.monotonic() - started
     remaining = sum(1 for _, pid, _ in queue if pid not in jobs and available(pid)
                     and rising_posts.fresh(visible[pid], finished, horizon))
@@ -514,6 +534,11 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
             recovered = _second_pass(db, visible, rows, pace, now + time.monotonic() - started,
                                      horizon, model, fit, cached, lead_keys, stats, page_check=True)
             record(log, event="quota_page_checks", **stats)
+            if smooth and not (recovered or stats["remaining"]):
+                recovered = _second_pass(db, visible, rows, pace, now + time.monotonic() - started,
+                                         horizon, model, fit, cached, lead_keys, stats,
+                                         unresolved_width=research_width)
+                record(log, event="quota_abstention_page_checks", **stats)
         return recovered
     ids = [row["post"] for row in ranked]
     selected = []
