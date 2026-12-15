@@ -99,6 +99,20 @@ class CitationSupportTests(TestCase):
             with self.subTest(match=match):
                 self.assertEqual(self.check(dict(self.valid, subject_match=match))[0], expected)
 
+    def test_image_keys_are_locations_and_each_source_pair_is_still_checked(self):
+        images = (("Original post attachment (photo).", "https://pbs.twimg.com/x"),)
+        result = deepcopy(self.valid)
+        visual = {"source": "original", "location": "image 1", "excerpt": "Ana's name on the roster"}
+        result["claims"][0]["evidence"].append(visual)
+        self.assertEqual(self.check(result, images=images)[0], "supported")
+        schema = self.model.call_args.args[1]
+        claim = schema["properties"]["claims"]["items"]
+        fields = claim["properties"]["evidence"]["items"]["properties"]
+        self.assertCountEqual(fields["source"]["enum"], [self.a, self.b, "original"])
+        self.assertCountEqual(fields["location"]["enum"], ["page 3", "passage 1", "image 1"])
+        visual["source"] = self.b
+        self.assertEqual(self.check(result, images=images)[1]["citation_mismatch"], "source_or_location_mismatch")
+
     def test_uninspected_media_and_irrelevant_open_page_do_not_pass(self):
         result = deepcopy(self.valid)
         result["claims"][1]["evidence"][0]["location"] = "image 2"

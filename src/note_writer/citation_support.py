@@ -18,14 +18,27 @@ def object_schema(properties):
 
 STRING = {"type": "string"}
 EXTRACT_SCHEMA = object_schema({"passages": {"type": "array", "items": STRING}})
-EVIDENCE = object_schema({"source": STRING, "location": STRING, "excerpt": STRING})
-CLAIM = object_schema({"wording": STRING, "evidence": {"type": "array", "items": EVIDENCE}})
-REVIEW_SCHEMA = object_schema({
-    "verdict": {"type": "string", "enum": ["supported", "unsupported", "insufficient"]},
-    "subject_match": {"type": "string", "enum": ["established", "unresolved", "different"]},
-    "material_correction": STRING, "explanation": STRING,
-    "claims": {"type": "array", "items": CLAIM},
-})
+
+
+def review_schema(material, visuals, require_primary):
+    """Offer the captured source and location names. match_claims still checks each pair."""
+    sources = sorted(set(material).union(visuals.values()))
+    locations = sorted(set(visuals).union(*material.values()))
+    evidence = object_schema({
+        "source": {"type": "string", "enum": sources} if sources else STRING,
+        "location": {"type": "string", "enum": locations} if locations else STRING,
+        "excerpt": STRING,
+    })
+    claim = object_schema({"wording": STRING, "evidence": {"type": "array", "items": evidence}})
+    fields = {
+        "verdict": {"type": "string", "enum": ["supported", "unsupported", "insufficient"]},
+        "subject_match": {"type": "string", "enum": ["established", "unresolved", "different"]},
+        "material_correction": STRING, "explanation": STRING,
+        "claims": {"type": "array", "items": claim},
+    }
+    if require_primary:
+        fields.update(primary_source=STRING, central_claim=STRING)
+    return object_schema(fields)
 
 
 def citation_page_key(url):
@@ -168,10 +181,9 @@ def review_claims(original, note_text, records, images, audit, *, model=None, re
                            if label.startswith(prefix)), None)
         if source:
             visuals[f"image {i}"] = source
-    schema = REVIEW_SCHEMA
+    schema = review_schema(material, visuals, require_primary)
     primary_check = ""
     if require_primary:
-        schema = object_schema({**REVIEW_SCHEMA["properties"], "primary_source": STRING, "central_claim": STRING})
         primary_check = (
             "Independently challenge the need for the correction. Check the strongest reasonable reading "
             "of the author's claim and any exceptions to the rule. First split the Note into spans. "
@@ -200,8 +212,10 @@ def review_claims(original, note_text, records, images, audit, *, model=None, re
         "verbatim claim spans in its original language, including "
         "connective words, attribution and qualifiers. For EACH span use only its printed citation(s). "
         "Give exact source URL, exact location key and a continuous verbatim excerpt in the source language "
-        "which establishes the assertion in context. For a visual detail present in a supplied image give "
-        "its source and image key plus precisely what you see. The original's own image establishes only "
+        "which establishes the assertion in context. Copy punctuation exactly. Use separate evidence "
+        "entries for separate passages. For a visible detail, copy the image_sources KEY to location "
+        "and its VALUE to source. Describe only what is visible. If there is no matching evidence, "
+        "return insufficient with an empty evidence array. The original's own image establishes only "
         "what the post displays. A preview frame cannot prove a sequence. Never supply missing facts. "
         "For subject_match, determine whether the evidence applies to the subject of the disputed claim. "
         "Explain the identifying detail in the original and the corresponding detail in the record. "
