@@ -2,7 +2,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ProposedNote(BaseModel):
@@ -55,6 +55,8 @@ class UnavailableReference(BaseModel):
 
 class PostWithContext(BaseModel):
     post: Post
+    # Transient search lead for the researcher only. Never part of a receipt or evidence digest.
+    probe_record_url: str | None = Field(default=None, exclude=True)
     quoted_post: Optional[Post] = None
     in_reply_to_post: Optional[Post] = None
     unavailable_references: list[UnavailableReference] = []

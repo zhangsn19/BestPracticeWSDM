@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from urllib.parse import urlsplit
 
+import claim_focus
 import post_cohorts
 import quota_selection
 import rising_posts
@@ -68,7 +69,7 @@ def _research_sample(ordered, visible, now, horizon):
             places[band] -= 1
         else:
             others.append(row)
-    return reserved + others[:20-len(reserved)]
+    return reserved + claim_focus.reserve(others, 20-len(reserved), 3, lambda row: visible[row["post"]])
 
 
 def history(text, fit):
@@ -106,6 +107,9 @@ def probe_signals(rating):
     except ValueError:
         direct = False
     # This is a search lead, never accepted as proof by the writer.
+    if (direct and url.scheme == "https" and url.username is None and rating["record_url"].isprintable()
+            and re.fullmatch(r"https://[^\s<>\\]{1,1024}", rating["record_url"])):
+        values["record_url"] = rating["record_url"]
     return dict(values, direct=direct)
 
 
@@ -113,6 +117,7 @@ def probe(batch, model):
     inputs, images = {}, []
     for i, item in enumerate(batch):
         inputs[str(i)] = dict(text=item.post.text[:1600], at=item.post.created_at.isoformat(),
+                              possible_check=claim_focus.task(item.post.text),
                               quote=item.quoted_post.text[:650] if item.quoted_post else None,
                               reply=item.in_reply_to_post.text[:500] if item.in_reply_to_post else None,
                               leads=reader_suggestions(item), sources=item.suggested_source_links_with_counts[:3])
@@ -130,7 +135,9 @@ def probe(batch, model):
         "merely discusses the topic as evidence=0. Do not infer denial from silence. "
         "Score evidence accessibility, likelihood of a material factual issue at posting time, "
         "and clarity of a short sourced correction: 0 absent, 1 plausible, 2 strong. "
-        "Give issue=0 for clear opinion, humor or accurate reports. A preview cannot establish video content. "
+        "Check the factual premise separately from the author's reaction or humor. Treat possible_check as "
+        "a hypothesis, not evidence. For a list, search the strongest individual claim before judging the whole "
+        "post. Give issue=0 for pure opinion, obvious fiction or accurate reports. A preview cannot establish video content. "
         "Identify the strongest primary record URL and the exact discrepancy in one sentence per item. "
         "Use empty strings when unknown. Avoid inferring what happened from a missing mention. "
         "Resolve the original author's stance, including sarcasm, before scoring the need for context. "
@@ -308,6 +315,7 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
 
     def rank(item, **signals):
         pid = item.post.post_id
+        signals.pop("record_url", None)
         row = score(item, pace[pid], now, horizon, fit, **signals)
         if acceptance:
             age = now - item.post.created_at.timestamp()
@@ -427,6 +435,8 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                                [(pid, now, json.dumps(dict(v, _lead_key=lead_keys[pid]) if public_multi_agent else v))
                                 for pid, v in ratings.items()])
     ranked = []
+    explore = {}
+    newly_probed = {p.post.post_id for p in pending}
     checked_at = now + time.monotonic() - started
     for row in top:
         pid = row["post"]
@@ -437,10 +447,18 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                 ranked.append(row)
         elif cached[pid]["issue"] and cached[pid]["evidence"]:
             ranked.append(rank(visible[pid], **cached[pid]))
+        elif (early and public_multi_agent and pid in newly_probed and pid not in times
+              and rows.get(pid, (0, None, None, 0))[1:] == (None, None, 0)
+              and rising_posts.fresh(visible[pid], checked_at, 24*HOUR) and quota_selection.intact(visible[pid])):
+            # One new, complete original per premise type may go to the full researcher even
+            # when a short discovery search finds nothing. Never upgrade its evidence score.
+            kind = claim_focus.detect(visible[pid].post.text)
+            if kind:
+                explore.setdefault(kind, pid)
     ranked.sort(key=priority, reverse=True)
     record(log, event="quota_crh_ranking", visible=len(visible), eligible=len(pool),
            shortlisted=len(top), ranked=ranked)
-    if public_multi_agent and not ranked:
+    if public_multi_agent and not ranked and not explore:
         stats = second_pass_stats if second_pass_stats is not None else {}
         stats["unprobed"] = len(pool) - len(top)
         recovered = _second_pass(db, visible, rows, pace, now + time.monotonic() - started,
@@ -452,4 +470,15 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                                      horizon, model, fit, cached, lead_keys, stats, page_check=True)
             record(log, event="quota_page_checks", **stats)
         return recovered
-    return [visible[r["post"]] for r in ranked]
+    ids = [row["post"] for row in ranked]
+    if explore:
+        record(log, event="quota_premise_research", checks=explore)
+        ids.extend(explore.values())
+    selected = []
+    for pid in ids:
+        item = visible[pid]
+        lead = cached.get(pid, {}).get("record_url")
+        if lead and claim_focus.detect(item.post.text):
+            item = item.model_copy(update={"probe_record_url": lead})
+        selected.append(item)
+    return selected
