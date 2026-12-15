@@ -152,7 +152,9 @@ class RankingTests(TestCase):
         self.assertTrue(direct["direct"])
         self.assertFalse(quota_rank.probe_signals(dict(rating, record_url=""))["direct"])
         with patch.object(quota_rank, "probe", return_value={"0": direct}) as probe:
-            self.assertEqual(quota_rank.shortlist(self.db, visible, rows, pace, self.now, 86400, None, None), self.posts[:1])
+            result = quota_rank.shortlist(self.db, visible, rows, pace, self.now, 86400, None, None)
+            self.assertEqual([p.model_dump() for p in result], [self.posts[0].model_dump()])
+            self.assertEqual(result[0].probe_record_url, rating["record_url"])
             self.assertEqual(probe.call_args.args[0], self.posts[:1])
             rows["0"] = (2, "nonpositive", self.now+1, 2)
             self.assertFalse(quota_rank.shortlist(self.db, visible, rows, pace, self.now+301, 86400, None, None))

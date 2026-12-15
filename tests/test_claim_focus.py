@@ -1,32 +1,19 @@
 """Offline selection and draft comparison with synthetic claims and stubbed X scores."""
 
-import json
 import sqlite3
 from datetime import UTC, datetime
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-import claim_focus
 import compete
+import post_prior
 import public_quota as quota
 import quota_rank
 import rising_posts
 from data_models import Post, PostWithContext, ProposedMisleadingNote
 from draft import Draft
-from note_writer import write_note
 
-CASES = {
-    "roster": "Vaya nivel, el equipo de tres campeones perdió otra vez.",
-    "eligibility": "Students get free services. Is that fair?\n• Rail pass\n• Tuition",
-    "language": "Tenemos miles de palabras pero no hay una para ‘dawn’.",
-}
 NOW = 1700000000
-
-SPECIFIC = {
-    "roster": "Team ABC lost against the visitors with five champions. What a game!",
-    "eligibility": "Recipients of a student grant get free services.\n• City Rail passes\n• Tuition",
-    "language": "El francés no tiene palabra para «madrugada».",
-}
 
 
 def item(pid, text, hours=3):
@@ -49,132 +36,104 @@ class ClaimTests(TestCase):
         self.enterContext(patch.object(quota_rank, "record"))
         self.enterContext(patch.object(quota, "record"))
 
-    def test_mixed_claims_and_controls(self):
-        for kind, text in CASES.items():
-            self.assertEqual(claim_focus.detect(text), kind)
-        for text in ("Such a great team, 4 goals!", "No words for that!", "So unfair!",
-                     "Nobody gets a free lunch.", "Top 4 cities\n• A\n• B", "No hay nada mejor.",
-                     "We have a translation for this term.", "https://example.org/team/4"):
-            self.assertIsNone(claim_focus.detect(text))
+    def test_archive_features_use_structure_not_entities_or_bullet_style(self):
+        def estimate(text):
+            return post_prior.estimate(text, post_prior.load())
 
-    def test_priority_requires_a_target_scope_freshness_and_full_context(self):
-        for kind, text in SPECIFIC.items():
-            p = item(kind, text)
-            result = quota_rank.high_priority(p, NOW)
-            self.assertEqual(result["kind"], kind)
-            self.assertGreater(result["score"], quota_rank.local_precheck(p, NOW+3600)["score"])
-            self.assertIsNone(quota_rank.high_priority(item(kind, text, 24), NOW))
-            self.assertIsNone(quota_rank.high_priority(item(kind, text, -1), NOW))
-            p.post.attachment_count = 1
-            self.assertIsNone(quota_rank.high_priority(p, NOW))
-        for text in [*CASES.values(), "Team champions! https://example.org/ABC",
-                     "The team has two champions against us. https://example.org/ABC",
-                     "Spanish has no word for this."]:
-            self.assertIsNone(quota_rank.high_priority(item("1", text), NOW))
+        self.assertEqual(estimate("Town ABC reported 40 cases."), estimate("Town XYZ reported 83 cases."))
+        self.assertEqual(estimate("No term for ‘word’"), estimate("No term for “word”"))
+        self.assertEqual(estimate("A record https://example.org/1"), estimate("A record https://other.org/42"))
+        self.assertEqual(estimate(""), post_prior.load()["baseline"])
+        self.assertEqual(post_prior.estimate("Another original", {"active": False, "baseline": .1}), .1)
+        self.assertNotIn("text", post_prior.load())
 
-    def test_three_checks_reach_workers_in_a_busy_feed_even_with_a_cached_zero(self):
-        posts = [item(str(i), "A very popular report.", .1) for i in range(65)]
-        posts.extend(item(k, v, 11.9) for k, v in SPECIFIC.items())
-        fast = rising_posts.Pace("rising", 50000, 1, 50000, .9)
-        pace = {p.post.post_id: rising_posts.Pace("unknown", 0, 0) if p.post.post_id in SPECIFIC else fast
-                for p in posts}
-        fresh = quota.early_arrivals(self.db, posts, pace, NOW, 172800)
-        self.assertEqual([p.post.post_id for p in fresh], [*SPECIFIC, "0"])
-        zero = {"issue": 0, "evidence": 0, "clarity": 0, "direct": False}
-        self.db.execute("INSERT INTO quota_record_probe VALUES(?,?,?)", ("roster", NOW-60, json.dumps(zero)))
-
-        def probe(batch, model):
-            return {p.post.post_id: zero if p.post.post_id in SPECIFIC else
-                    {"issue": 1, "evidence": 1, "clarity": 1, "direct": True} for p in batch}
-
-        with patch.object(quota, "classify", side_effect=lambda batch, model: [0] * len(batch)), \
-                patch.object(quota_rank, "probe", side_effect=probe):
-            for delay in (0, 10):
-                result = quota.candidates(self.db, posts, "model", NOW+delay, None, wide=True,
-                                          pace=pace, public_multi_agent=True, early=True)
-                ids = [p.post.post_id for p in result]
-                if delay:
-                    self.assertTrue(set(SPECIFIC).isdisjoint(ids))
-                else:
-                    self.assertCountEqual(ids[:3], SPECIFIC)
-        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM quota_focus_checks").fetchone()[0], 3)
-
-    def test_missing_and_negative_prechecks_get_one_retry_before_high_traffic_posts(self):
-        posts = [item(str(i), "Report", .1) for i in range(8)]
-        posts.extend(item(k, v, 11) for k, v in SPECIFIC.items())
-        pace = dict.fromkeys((p.post.post_id for p in posts), rising_posts.Pace("rising", 50000, 1))
-        for p in posts:
-            pid = p.post.post_id
-            score = {"roster": None, "language": .3, "eligibility": -2.2}.get(pid, 2.5)
-            self.db.execute("""INSERT INTO public_quota_candidates(post,level,attempts,outcome,score)
-                               VALUES(?,?,1,?,?)""", (pid, 1 if pid in SPECIFIC else 3,
-                                                       "unverified" if score is None else "nonpositive", score))
-        results = quota.expanded_candidates(self.db, posts, pace, NOW, 172800)
-        self.assertEqual({p.post.post_id for p in results[:3]}, set(SPECIFIC))
-        self.assertEqual(dict(self.db.execute("SELECT post,prior_score FROM public_expanded_research"))["eligibility"], -2.2)
-        self.assertFalse(quota.expanded_candidates(self.db, posts[-3:], pace, NOW, 172800))
-
-    def test_list_checks_are_bounded_and_unselected_details_do_not_reach_composer(self):
-        text = CASES["eligibility"] + "\n• Food\n• Lodging"
-        self.assertEqual(len(claim_focus.list_checks(text)), 3)
-        self.assertEqual(claim_focus.list_checks(CASES["roster"]), {})
-        research = {"item_1": "An award is required.", "item_2": "Unrelated detail", "item_3": "unknown",
-                    "decision": "WRITE NOTE", "post_claim": "Students get a pass.", "material_difference": "Award",
-                    "sources": [{"url": "https://agency.example/pass", "support": "Award required."}]}
-        with patch.object(write_note, "get_grok_search_json_response",
-                          side_effect=[research, {"decision": "NO NOTE NEEDED"}]) as model:
-            write_note.draft_from_sources(text, (), original_text=text)
-        first, second = model.call_args_list
-        self.assertEqual(first.args[1]["required"][:3], ["item_1", "item_2", "item_3"])
-        self.assertIn("Lodging", first.args[0])
-        self.assertNotIn("Unrelated detail", second.args[0])
-        self.assertNotIn("item_1", write_note.SOURCE_RECORD_SCHEMA["properties"])
-
-    def test_checkable_floor_is_only_a_search_request(self):
-        posts = [item(str(i), t) for i, t in enumerate([*CASES.values(), "LOL"])]
+    def test_no_keyword_floor_or_reserved_position(self):
+        posts = [item(str(i), text) for i, text in enumerate([
+            "Team ABC lost against five champions.",
+            "Recipients of a grant get free things.\n• City Rail\n• Tuition",
+            "French has no word for ‘dawn’.",
+            "A survey reported 12 responses.",
+        ])]
         with patch.object(quota, "get_grok_search_json_response", return_value=dict.fromkeys("0123", "skip")):
-            self.assertEqual(quota.classify(posts, "model"), [1, 1, 1, 0])
-        with patch.object(quota_rank, "probe", return_value={
-            str(i): {"issue": 0, "evidence": 0, "clarity": 0} for i in range(4)
-        }):
-            result = quota_rank.shortlist(self.db, {p.post.post_id: p for p in posts}, {},
-                                          dict.fromkeys("0123", rising_posts.Pace("unknown", 0, 0)),
-                                          NOW, 172800, None, None)
-        self.assertFalse(result)
-
-    def test_crowded_pool_preserves_age_slots_and_three_distinct_checks(self):
-        posts = [item(str(i), "A verified record.") for i in range(30)]
-        posts.extend([item("old", "Record", 40), item("mid", "Record", 30)])
-        posts.extend(item(k, v) for k, v in CASES.items())
-        visible = {p.post.post_id: p for p in posts}
-        rows = [{"post": pid} for pid in visible]
-        sample = quota_rank._research_sample(rows, visible, NOW, 172800)
-        self.assertEqual(len(sample), 20)
-        self.assertTrue({"mid", "old", *CASES} <= {r["post"] for r in sample})
+            self.assertEqual(quota.classify(posts, "mock"), [0] * len(posts))
+        ahead = [item(str(i), "Other arrivals.", .1) for i in range(4, 34)]
+        visible = {p.post.post_id: p for p in [*ahead, *posts]}
         pace = dict.fromkeys(visible, rising_posts.Pace("unknown", 0, 0))
-        self.assertEqual(quota.early_arrivals(self.db, posts, pace, NOW, 172800),
-                         [*posts[:3], visible["roster"]])
+        self.assertEqual(quota.early_arrivals(self.db, list(visible.values()), pace, NOW, 172800), ahead[:4])
+        rows = [{"post": pid} for pid in visible]
+        self.assertEqual(quota_rank._research_sample(rows, visible, NOW, 172800), rows[:20])
 
-    def test_fresh_multi_agent_gets_one_independent_search_without_forging_evidence(self):
-        posts = [item(k, t) for k, t in CASES.items()]
-        posts.extend([item("old", CASES["roster"], 27), item("repeat", CASES["language"]),
-                      item("joke", "LOL"), item("incomplete", CASES["roster"])])
-        posts[-1].post.attachment_count = 1
+    def test_evidence_can_put_any_topic_above_or_below_the_research_cut(self):
+        texts = ["Team ABC lost against five champions.",
+                 "Recipients of a grant get free things.\n• City Rail\n• Tuition",
+                 "English has no word for ‘dawn’.", "A bridge closed for three days."]
+        posts = [item(str(i), t) for i, t in enumerate(texts)]
         pace = {p.post.post_id: rising_posts.Pace("unknown", 0, 0) for p in posts}
-        ratings = {pid: {"issue": 0, "evidence": 0, "clarity": 0} for pid in pace}
-        ratings["repeat"] = {"issue": 1, "evidence": 1, "clarity": 1}
-        with patch.object(quota, "classify", return_value=[0] * len(posts)), \
-                patch.object(quota_rank, "probe", return_value=ratings):
-            for delay, expected in [(0, {"repeat", *CASES}), (10, {"repeat"})]:
-                picks = quota.candidates(self.db, posts, "model", NOW+delay, None, wide=True,
-                                         pace=pace, public_multi_agent=True, early=True)
-                self.assertEqual({p.post.post_id for p in picks}, expected)
-        self.assertEqual(self.db.execute(
-            "SELECT json_extract(ratings, '$.evidence') FROM quota_record_probe WHERE post='roster'"
-        ).fetchone()[0], 0)
+        for strong in pace:
+            self.db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe(post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
+            self.db.execute("DELETE FROM quota_record_probe")
+            ratings = {pid: {"evidence": int(pid == strong), "issue": 1, "clarity": 1,
+                             "direct": pid == strong} for pid in pace}
+            with patch.object(quota, "classify", return_value=[1] * len(posts)), \
+                    patch.object(quota_rank, "probe", return_value=ratings):
+                result = quota.candidates(self.db, posts, "mock", NOW, None, wide=True, pace=pace,
+                                          public_multi_agent=True, early=True)
+            self.assertEqual([p.post.post_id for p in result], [strong])
+
+    def test_history_is_bounded_and_does_not_replace_source_quality(self):
+        pace = rising_posts.Pace("unknown", 0, 0)
+        fit = quota_rank.post_cohorts.monthly_fit()
+        p = item("1", "The facility registered 32 visits.")
+        with patch.object(post_prior, "estimate", return_value=.999):
+            weak = quota_rank.score(p, pace, NOW, 172800, fit, .5, .5, .5)
+        with patch.object(post_prior, "estimate", return_value=.001):
+            strong = quota_rank.score(p, pace, NOW, 172800, fit, 1, 1, 1, direct=True)
+        self.assertLess(weak["history_points"], 1)
+        self.assertGreater(strong["score"], weak["score"])
+
+    def test_each_claim_must_have_its_own_discrepancy_and_evidence(self):
+        first = {"claim": "The road closed", "issue": 0, "evidence": 2, "clarity": 2,
+                 "difference": "", "record_url": "https://city.example/traffic"}
+        second = {"claim": "The fare doubled", "issue": 2, "evidence": 0, "clarity": 2,
+                  "difference": "The fare may have changed", "record_url": ""}
+        third = {"claim": "The bridge opened", "issue": 1, "evidence": 2, "clarity": 1,
+                 "difference": "Opening postponed", "record_url": "https://city.example/bridge"}
+        for rows in ([], [first, second], [second, first]):
+            result = quota_rank.strongest_claim(rows)
+            self.assertFalse(result["issue"] and result["evidence"])
+            self.assertFalse(result["direct"])
+        with patch.object(quota_rank, "get_grok_search_json_response",
+                          return_value={"0": [first, second, third], "1": []}):
+            results = quota_rank.probe([item("x", "Several announcements"), item("y", "Opinion")], "model")
+        self.assertEqual(results["x"], quota_rank.probe_signals(third))
+        self.assertEqual(results["y"]["issue"], 0)
+
+    def test_local_priority_never_depends_on_a_known_post_id(self):
+        text = "Travel costs fell by half according to a public bulletin."
+        pace = rising_posts.Pace("unknown", 0, 0)
+        fit = quota_rank.post_cohorts.monthly_fit()
+        rows = [quota_rank.score(item(pid, text), pace, NOW, 172800, fit, 1, 1, 1, True)
+                for pid in ("one", "two")]
+        self.assertEqual(rows[0]["score"], rows[1]["score"])
+        self.assertEqual(rows[0]["history_points"], rows[1]["history_points"])
+
+    def test_missing_evaluation_does_not_automatically_lose_a_retry(self):
+        posts = [item(str(i), "The facility closed on Tuesday.") for i in range(5)]
+        pace = {p.post.post_id: rising_posts.Pace("unknown", 0, 0) for p in posts}
+        self.db.executemany("""INSERT INTO public_quota_candidates(post,level,attempts,outcome,score)
+                               VALUES(?,1,1,'unverified',?)""",
+                            [(pid, None if pid == "0" else -1) for pid in pace])
+        first = quota.expanded_candidates(self.db, posts, pace, NOW, 172800)
+        self.assertIn(posts[0], first)
+        self.assertTrue({p.post.post_id for p in first}.isdisjoint(
+            p.post.post_id for p in quota.expanded_candidates(self.db, posts, pace, NOW, 172800)))
+
+    def sourced(self):
+        return item("1", "The site closed last week.").model_copy(
+            update={"probe_record_url": "https://agency.example/record"})
 
     def test_untrusted_lead_only_reaches_first_researcher(self):
-        post = item("1", CASES["language"])
+        post = item("1", "The facility closed in May.")
         url = "https://example.org/lexicon"
         rating = quota_rank.probe_signals({"issue": 2, "evidence": 2, "clarity": 2,
                                            "record_url": url, "difference": "A documented equivalent."})
@@ -194,7 +153,7 @@ class ClaimTests(TestCase):
     def test_high_score_cannot_override_missing_source_check(self):
         assess = Mock(side_effect=[scored(1.4, "First."), scored(.8, "Other record.")])
         with patch.object(quota, "verify_positive", side_effect=[None, "gateway_pages"]):
-            chosen, route = quota._study_claimed(item("1", CASES["roster"]), None,
+            chosen, route = quota._study_claimed(self.sourced(), None,
                                                 quota.research_policy("", wide=True, expand=True),
                                                 assess, (), None, wide=True)
         self.assertEqual(chosen.score, .8)
@@ -206,7 +165,7 @@ class ClaimTests(TestCase):
         assess = Mock(side_effect=[Draft("DRAFT FAILED EVIDENCE CHECK", failed_evidence=previous),
                                    scored(.9, "A travel pass requires an award.")])
         with patch.object(quota, "verify_positive", return_value="gateway_pages"):
-            chosen, _ = quota._study_claimed(item("1", CASES["eligibility"]), None,
+            chosen, _ = quota._study_claimed(self.sourced(), None,
                                             quota.research_policy("", wide=True, expand=True),
                                             assess, (), None, wide=True)
         self.assertEqual(assess.call_args.kwargs["failed_evidence"], previous)
@@ -214,7 +173,7 @@ class ClaimTests(TestCase):
         self.assertEqual(chosen.score, .9)
 
     def test_compare_distinct_prechecks_and_verify_winner(self):
-        post = item("1", CASES["eligibility"])
+        post = self.sourced()
         policy = quota.research_policy("", wide=True, expand=True)
         for first, second, best in [(.1, .9, .9), (.3, -.4, .3), (1.2, .4, 1.2)]:
             assess = Mock(side_effect=[scored(first, "An award is required."), scored(second, "A pass requires proof.")])
@@ -226,11 +185,11 @@ class ClaimTests(TestCase):
             self.assertEqual(assess.call_count, 2 if first < quota.REVISION_TARGET else 1)
             if assess.call_count == 2:
                 self.assertTrue(assess.call_args.kwargs["require_changed_text"])
-                self.assertIn("eligibility rule", assess.call_args.kwargs["revision_hint"])
+                self.assertIn("decisive value", assess.call_args.kwargs["revision_hint"])
 
     def test_positive_comparison_honors_abstention(self):
         assess = Mock(side_effect=[scored(.2, "An award is required."), Draft("NO NOTE NEEDED")])
-        chosen, route = quota._study_claimed(item("1", CASES["eligibility"]), None,
+        chosen, route = quota._study_claimed(self.sourced(), None,
                                             quota.research_policy("", wide=True, expand=True),
                                             assess, (), None, wide=True)
         self.assertEqual(chosen.outcome, "NO NOTE NEEDED")

@@ -139,12 +139,10 @@ def pending(db, posts, pace, now, horizon):
 
     def priority(row):
         pid = row[0]
-        # Rank only on the topic prior, current reach, age and leads. Do not reuse the disputed verdict.
+        # Use the historical prior, current reach, age and leads independently of the disputed verdict.
         return quota_rank.score(visible[pid], pace[pid], now, horizon, fit, 0, 0, 0)["score"], pid
 
-    ordered = sorted(rows, key=priority, reverse=True)
-    checks = quota_rank.prioritize(ordered, now, lambda row: visible[row[0]])
-    return [(visible[pid], reason) for pid, reason in checks[:LIMIT]]
+    return [(visible[pid], reason) for pid, reason in sorted(rows, key=priority, reverse=True)[:LIMIT]]
 
 
 def reconsider(db, log, workers, candidates, model, end, horizon):

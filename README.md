@@ -44,13 +44,21 @@ Search positions never guarantee submission. If no earlier sample exists and oth
 
 For an immediate run on the existing feed, add `--public-expand-review --public-session-cap 3`. This mode ranks by growth and X precheck without a minimum for either. It can revisit unresolved research once per original, including drafts previously below the local precheck cutoff. It skips the growth sampling wait. Below-cutoff drafts require an exact text match to the evaluation, a verified primary passage, fresh source review and full panel approval. Existing submissions and final vetoes stay closed.
 
-### Local review priority
+### Research ranking
 
-The writer scores complete originals under 24 hours old for the usefulness of further research. A recognized roster, entitlement list or language claim receives 25 points, complete context adds 15, a specific target adds 25 and a concrete scope adds 20. Freshness adds up to 15 points, decreasing linearly over 24 hours. Other posts retain the usual ranking. These weights are heuristic and do not estimate the probability of CRH.
+The search agent checks up to three factual assertions per post. Each needs its own discrepancy and evidence. The strongest comparison goes into ranking alongside age, measured reach, source leads and clarity. Topics have no dedicated positions, score floors or automatic retries. The writer checks any resulting source URL independently. In multi-agent quota research, a concrete search lead allows an additional review of a low X score. That draft still needs direct primary evidence, a matching evaluation, a fresh source check and approval by the review panel. The raw X score remains unchanged.
 
-At 85 points the writer prioritizes one original per claim type within existing search and retry budgets. Multi-agent sessions can investigate a zero or missing quick search once, including cached misses. The local score appears separately in `quota_local_precheck` and `public_quota_decision.local_precheck`. X's score stays unchanged. In multi-agent quota research a high-priority draft below −0.5 can receive the full primary-source review even without expanded mode. It still needs a finite X evaluation, direct supporting evidence, an exact draft match and fresh panel approval. A local score never authorizes publication.
+The optional historical signal is a logistic regression on text structure. It learns from public notes written within a day of each original. The target is whether the first status outside Needs More Ratings was Helpful within 72 hours of the note. All other outcomes, including still-unresolved notes, count as zero for this particular target. This is a historical proxy with limited discrimination. Its contribution stays below one ranking point. Cluster IDs are diagnostic in the quota ranking log.
 
-Expanded sessions check up to four new arrivals under 12 hours old before older retries. Growth over at least 90 seconds and acceleration between separate intervals affect rank only. The normal five-minute measurement stays separate. The first-pass score combines evidence, historical topic CRH and early momentum, weighted by the local acceptance fraction in each 12-hour age band. This estimate uses 30 days of confirmed sends and explicit full-post refusals, with ten observations of shrinkage toward the pooled rate. It cannot tell whether a particular post still has space.
+To reproduce the bundled fit from the archived `texts.jsonl`, `posts.json` and `status.json`, install scikit-learn and scipy in an offline training environment and run
+
+```sh
+python src/train_post_prior.py ARCHIVE --train-before 2026-11-25 --as-of 2026-12-09 --output src/post_prior.json
+```
+
+The training split uses posts before November 25 UTC. The later check begins on November 29 after a four-day gap and stops at the four-day maturity cutoff. Each normalized text occurs once. The export contains aggregate coefficients and validation metrics only. If the later AUC is at most 0.5 or either log loss or Brier score fails to improve over the training mean, the model contributes a constant to all candidates.
+
+Expanded sessions check up to four new arrivals under 12 hours old before older retries. Growth over at least 90 seconds and acceleration between separate intervals affect rank only. The normal five-minute measurement stays separate. The first-pass score combines evidence, the historical prior and early momentum, weighted by the local acceptance fraction in each 12-hour age band. This estimate uses 30 days of confirmed sends and explicit full-post refusals, with ten observations of shrinkage toward the pooled rate. It cannot tell whether a particular post still has space.
 
 Citation captures run concurrently with at most three workers per review. In expanded mode the context and evidence reviewers work independently in parallel. The judge still needs both votes. On an explicit full-post refusal the writer continues with other completed drafts, while uncertain sends still stop the session. Each successful submission retains its own receipt audit.
 

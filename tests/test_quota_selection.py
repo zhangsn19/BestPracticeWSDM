@@ -147,8 +147,8 @@ class SelectionTests(TestCase):
         self.post.post.attachment_count = 1
         self.assertIsNone(review()[1])
 
-    def test_focused_review_keeps_real_x_score_and_requires_primary_evidence_and_panel_mode(self):
-        self.post.post.text = "People on a student grant get free services.\n• City Rail passes\n• Tuition"
+    def test_sourced_review_keeps_real_x_score_and_requires_primary_evidence_and_panel_mode(self):
+        self.post.probe_record_url = URL
         original = draft(-1.88)
 
         def research():
@@ -158,13 +158,13 @@ class SelectionTests(TestCase):
         checked, route = research()
         self.assertTrue(selection.eligible(checked, route, wide=True))
         self.assertEqual(checked.score, -1.88)
-        self.assertEqual(checked.quota_review.basis, selection.FOCUSED)
+        self.assertEqual(checked.quota_review.basis, selection.SOURCED)
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         compete.initialize(db)
         digest = selection.digest(checked)
         db.execute("""INSERT INTO public_quota_candidates(post,level,score,scored_digest,review_basis)
-                      VALUES('123',1,?,?,?)""", (checked.score, digest, selection.FOCUSED))
+                      VALUES('123',1,?,?,?)""", (checked.score, digest, selection.SOURCED))
         self.assertEqual(quota.send_review(db, "123", digest, True, multi_agent=True), (None, True))
         self.assertTrue(quota.send_review(db, "123", digest, True)[0])
         self.assertTrue(quota.send_review(db, "123", "wrong", True, multi_agent=True)[0])
@@ -172,6 +172,9 @@ class SelectionTests(TestCase):
         self.assertIsNone(research()[1])
         self.relation = "direct_evidence"
         self.primary = ""
+        self.assertIsNone(research()[1])
+        self.primary = URL
+        self.post.probe_record_url = None
         self.assertIsNone(research()[1])
         self.assertIsNone(self.study(original, original)[1])
 

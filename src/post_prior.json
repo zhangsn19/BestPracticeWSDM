@@ -1,0 +1,32 @@
+{
+  "active": true,
+  "target": "first_non_nmr_helpful_within_72h",
+  "train_posts": 2869,
+  "train_notes": 3593,
+  "train_helpful": 327,
+  "baseline": 0.09101029780128027,
+  "weights": {
+    "length": -0.298991447033331,
+    "tokens": 0.22766202251504333,
+    "numbers": -0.04897481747523378,
+    "mentions": 0.20407056456130354,
+    "hashtags": -0.19701987009871644,
+    "questions": 0.09449000760363929,
+    "exclamations": -0.23715040899551793,
+    "variety": 1.0779608015244055,
+    "uppercase": -0.5849118530243035
+  },
+  "intercept": -2.463568770457094,
+  "validation": {
+    "posts": 1400,
+    "notes": 1715,
+    "helpful": 158,
+    "auc": 0.5270176337162509,
+    "log_loss": 0.30674847908640773,
+    "base_log_loss": 0.30744195335922425,
+    "brier": 0.08353729819449245,
+    "base_brier": 0.08364190981304707
+  },
+  "train_before": "2026-11-25",
+  "as_of": "2026-12-09"
+}
