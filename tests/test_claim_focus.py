@@ -64,9 +64,9 @@ class ClaimTests(TestCase):
         self.assertEqual(quota_rank._research_sample(rows, visible, NOW, 172800), rows[:20])
 
     def test_expanded_research_scales_but_keeps_a_hard_concurrency_ceiling(self):
-        posts = [item(str(i), "Local budget announcement") for i in range(40)]
+        posts = [item(str(i), "Local budget announcement") for i in range(60)]
         pace = {p.post.post_id: rising_posts.Pace("unknown", 0, 0) for p in posts}
-        for width, expected in ((10, 20), (16, 32), (50, 32)):
+        for width, expected in ((10, 30), (16, 48), (50, 48)):
             with patch.object(quota, "classify", side_effect=lambda batch, model: [1]*len(batch)), \
                     patch.object(quota_rank, "probe_batch", return_value={}):
                 result = quota.candidates(self.db, posts, "mock", NOW, None, wide=True, pace=pace,

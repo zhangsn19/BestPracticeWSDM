@@ -49,7 +49,9 @@ CRITIC_TASK = (
     "A lack of published totals proves no upper bound. A partial quotation cannot establish what "
     "was never said or what happened privately. A true but unrelated comparison, a typical value "
     "used to refute a personal observation, or an invented stronger claim is a scope_mismatch. "
-    "Use supported only when the evidence substantiates the exact correction in context."
+    "Do not replace the alleged outcome with a proxy, infer identity from demographics, or "
+    "treat participation in an activity as membership. A description of a rule is not evidence "
+    "of how many entities meet it. Use supported only for the exact correction in context."
 )
 JUDGE_TASK = (
     "Decide whether this exact Note would materially improve readers' understanding of the original. "
@@ -57,7 +59,8 @@ JUDGE_TASK = (
     "supply missing proof. Ground the correction only in its mapped evidence. Withhold for any "
     "unresolved objection, misleading scope, unnecessary background, opinion or unfair attribution. "
     "Approve only a neutral, substantiated correction of the author's actual misleading premise. "
-    "Explain what changes for readers. Do not edit the Note."
+    "Ask whether the strongest fair reading and the Note can both hold without correcting "
+    "a material implication. If yes, withhold. Explain what changes for readers. Do not edit the Note."
 )
 
 

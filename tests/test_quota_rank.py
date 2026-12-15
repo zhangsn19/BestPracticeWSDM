@@ -10,7 +10,7 @@ import public_quota as quota
 import quota_rank
 import post_cohorts
 import rising_posts
-from draft import Draft
+from draft import Draft, QuotaReview
 from data_models import Post, PostWithContext, ProposedMisleadingNote
 
 
@@ -80,6 +80,41 @@ class RankingTests(TestCase):
         self.assertEqual(probe.call_count, 2)
         self.assertEqual(probe.call_args.args[0], self.posts[:1])
 
+    def test_expanded_last_slot_goes_to_highest_quality_after_batch_completes(self):
+        from threading import Event
+        first_ready = Event()
+        args = SimpleNamespace(public_research_on_quota=True, workers=2, quota_batch_slots=1,
+                               public_multi_agent=True, public_expand_review=True, model="test", log=None)
+
+        def study(item, *args, **kwargs):
+            self.assertTrue(kwargs["rank_pairs"])
+            pid = item.post.post_id
+            if pid == "0":
+                first_ready.set()
+            else:
+                self.assertTrue(first_ready.wait(timeout=2))
+            note = ProposedMisleadingNote(post_id=pid, note_text="Test https://example.org",
+                                          misleading_tags=["factual_error"])
+            draft = Draft("positive", note, score=3 if pid == "0" else .05)
+            draft.quota_review = QuotaReview(quota.quota_selection.digest(draft), draft.score,
+                                             "review", "direct_evidence", "positive", "",
+                                             76 if pid == "0" else 95)
+            return draft, "review"
+
+        def send(db, log, mode, selected_post):
+            db.execute("INSERT INTO submissions(mode,post,stage,send_attempted) VALUES(?,?,'confirmed',1)",
+                       (mode, selected_post))
+
+        flush = Mock(side_effect=send)
+        with patch.object(quota, "refresh", return_value=1), patch.object(
+                quota.rsi, "latest_trial", return_value=SimpleNamespace(serving_policy="", generation=1)), \
+                patch.object(quota, "candidates", return_value=self.posts), patch.object(
+                    quota, "study", side_effect=study) as studies:
+            rising_posts.observe(self.db, self.posts, self.now)
+            quota.step(self.db, args, self.posts, Mock(), Mock(), flush, self.now+100, 1)
+        self.assertEqual(studies.call_count, 2)
+        flush.assert_called_once_with(self.db, None, "public", selected_post="1")
+
     def test_full_post_keeps_other_worker_result_but_ambiguous_write_stops(self):
         for stage, count in (("rejected", 2), ("sending", 1)):
             self.db.execute("DELETE FROM submissions")
@@ -89,7 +124,10 @@ class RankingTests(TestCase):
             def study(p, *args, **kwargs):
                 note = ProposedMisleadingNote(post_id=p.post.post_id, note_text="Test https://example.org",
                                               misleading_tags=["factual_error"])
-                return Draft("positive", note, score=1), "review"
+                draft = Draft("positive", note, score=1)
+                draft.quota_review = QuotaReview(quota.quota_selection.digest(draft), 1, "review",
+                                                 "direct_evidence", "positive", "", 90)
+                return draft, "review"
 
             def send(db, log, mode, selected_post, stage=stage):
                 db.execute("""INSERT INTO submissions(mode,post,stage,send_attempted,withheld_reason)

@@ -17,6 +17,7 @@ class QuotaReview:
     relation: str | None
     basis: str
     policy: str
+    quality: float | None = None
 
 
 @dataclass
@@ -31,3 +32,4 @@ class Draft:
     scored_revision: Draft | None = None
     abstention_reason: str | None = None
     quota_review: QuotaReview | None = None
+    revision_focus: str | None = None

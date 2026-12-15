@@ -6,6 +6,7 @@ from hashlib import sha256
 
 from draft import Draft, QuotaReview
 from iterate import record
+from note_writer import pair_review
 from note_writer.source_records import citation_links
 from note_writer.write_note import NO_NOTE_NEEDED, URL_PATTERN
 
@@ -72,7 +73,8 @@ def preference(draft, route):
     return (1, int(bool(draft.quota_review and draft.quota_review.relation in DIRECT)), draft.score)
 
 
-def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expand=False, sourced=False):
+def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expand=False, sourced=False,
+                   rank_pairs=False):
     if draft.outcome not in ("positive", "nonpositive"):
         return draft, None
     if not scored(draft):
@@ -91,6 +93,8 @@ def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expa
     options = {"model": model} if model else {}
     if extra:
         options.update(final=True, require_primary=True)
+    elif rank_pairs:
+        options.update(final=True)
     route = verify(post, note, hosts, audit=audit, **options)
     relation = audit.get("relation")
     if extra and not (
@@ -102,16 +106,29 @@ def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expa
     basis = PRIMARY if extra else ("positive" if draft.score > 0 else "quota_fill")
     if extra and draft.score < REVIEW_FLOOR:
         basis = EXPANDED if expand else SOURCED
+    quality = None
+    if rank_pairs and route:
+        try:
+            quality = pair_review.grade(post, note, audit, model)
+        except Exception as exc:
+            audit["pair_error"] = type(exc).__name__
+        if quality is None:
+            route = None
     if log is not None:
         record(log, event="public_quota_material_review", post_id=note.post_id, draft_hash=digest(draft),
                score=draft.score, basis=basis, evidence=route, **audit)
     if not route:
+        if "pair_error" in audit:
+            return Draft("error", generated=True), None
+        if "pair_review" in audit:
+            return Draft("pair_withheld", generated=True, score=draft.score,
+                         revision_focus=pair_review.focus_for_revision(audit)), None
         return Draft("unverified", generated=True, score=draft.score), None
-    review = QuotaReview(digest(draft), draft.score, route, relation, basis, policy)
+    review = QuotaReview(digest(draft), draft.score, route, relation, basis, policy, quality)
     return replace(draft, quota_review=review), route
 
 
-def choose(post, log, variants, hosts, model, verify, *, wide, expand=False, sourced=False):
+def choose(post, log, variants, hosts, model, verify, *, wide, expand=False, sourced=False, rank_pairs=False):
     """Try better scores first. An explicit finding of no need follows the abstention path."""
     last, _ = variants[-1]
     if last.outcome == NO_NOTE_NEEDED:
@@ -126,11 +143,18 @@ def choose(post, log, variants, hosts, model, verify, *, wide, expand=False, sou
     if not unique:
         return verify_variant(post, log, *variants[-1], hosts, model, verify, wide=wide, expand=expand, sourced=sourced)
     rejected = None
+    finalists = []
     for draft, policy in sorted(unique.values(), key=lambda pair: pair[0].score, reverse=True):
         checked, route = verify_variant(post, log, draft, policy, hosts, model, verify,
-                                        wide=wide, expand=expand, sourced=sourced)
+                                        wide=wide, expand=expand, sourced=sourced, rank_pairs=rank_pairs)
         if route:
-            return checked, route
-        if rejected is None:
+            if not rank_pairs:
+                return checked, route
+            finalists.append((checked, route))
+            continue
+        if rejected is None or (checked.revision_focus and not rejected.revision_focus):
             rejected = checked
+    if finalists:
+        return max(finalists, key=lambda pair: pair_review.priority(
+            pair[0].quota_review.quality, pair[0].score, 0))
     return rejected, None

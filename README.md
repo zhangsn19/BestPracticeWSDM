@@ -21,7 +21,7 @@ Add `--learn-from-feedback` to design experiments from official receipts, paired
 
 ### One fully automated public session
 
-Run only one writer for the account. Use the persistent database and publisher configuration from your deployment. The following command can publish real Notes and consume model credits.
+Run only one writer for the account. Use the persistent database and publisher configuration from your deployment. The following command can publish real Notes and consume model credits. Use `--workers 16` for the largest initial screen.
 
 ```sh
 uv run --locked python src/compete.py --model YOUR_TEAM_MODEL --publish-when-admitted \
@@ -29,7 +29,7 @@ uv run --locked python src/compete.py --model YOUR_TEAM_MODEL --publish-when-adm
   --db .run/competition.sqlite3 --log .run/competition.jsonl
 ```
 
-The session checks live quota and scans up to twelve public pages, stopping after two consecutive pages with no new recent originals once it reaches page four. It refreshes the feed after two minutes and checks account history again before each submission. When ordinary ranking returns nothing, independent searches can revisit skipped claims and unresolved evidence gaps. Reopening requires two checks of the same source. Each pass can reconsider four unresolved originals and three earlier writer abstentions.
+The session checks live quota and scans up to twelve public pages, stopping after two consecutive pages with no new recent originals once it reaches page four. It refreshes the feed after two minutes and checks account history again before each submission. When ordinary ranking returns nothing, independent searches can revisit skipped claims and unresolved evidence gaps. Reopening requires two checks of the same source. Each pass can reconsider four unresolved originals and three earlier writer abstentions. Expanded sessions can use up to 16 idle workers for second opinions when ordinary research runs out.
 
 Multi-agent sessions default to a 48-hour window. Add `--public-session-cap 3` to submit at most three Notes, subject to remaining X quota. The 24-hour rolling account limit is unchanged. Shorter windows remain available. The legacy 25–36 hour setting still requires 1,000 measured views per hour after the first day.
 
@@ -60,7 +60,19 @@ python src/train_post_prior.py ARCHIVE --train-before 2026-11-25 --as-of 2026-12
 
 The training split uses posts before November 25 UTC. The later check begins on November 29 after a four-day gap and stops at the four-day maturity cutoff. Each normalized text occurs once. The export contains aggregate coefficients and validation metrics only. If the later AUC is at most 0.5 or either log loss or Brier score fails to improve over the training mean, the model contributes a constant to all candidates.
 
-Expanded multi-agent sessions rank the entire eligible snapshot together. With up to 10 workers each pass can screen 20 posts and investigate up to 10. With 11–16 workers each pass can screen twice the worker count and investigate one post per worker. Submissions remain serial. New posts can still reach independent research after a zero or missing search result, including in the last 12 hours of the 48-hour window. Previously attempted posts retain their separate retry rules.
+Multi-agent quota sessions now rank the eligible snapshot together. For up to ten workers each pass can screen 30 posts and investigate up to ten. With 11–16 workers the screen covers three times the worker count and research takes up to one post per worker. Search concurrency is capped at eight. A missing or zero quick score still allows independent research on an unattempted original. When the pool is large, up to one in eight research positions explores lower-ranked intact originals without a direct URL, prioritizing early momentum. Duplicate, expiry, retry and eligibility checks still apply.
+
+### Comparing finished Notes
+
+For each scored draft, verify the citation passages against the exact wording before comparing the original and the Note. The independent reviewer sees the original, draft and mapped evidence, without historical ratings or X precheck. It grades necessity, evidence support, matching scope and clarity from 0 to 4. The weights are 30%, 30%, 25% and 15%. A risk flag, fewer than 75 out of 100 points or a grade below 3 on any of the first three dimensions prevents selection. These are provisional judgments, not fitted probabilities. A second reviewer tests whether the author's actual claim could stand even if the Note is true. It checks individual assertions and the fairness of the entire Note. It must identify a material contradiction or a missing necessary condition and anchor it to both texts.
+
+The writer compares verified variants for each original, then waits for the research batch to finish. When one clause is compatible with the original and another directly corrects it, the writer can try one narrower draft. The old wording remains blocked. The new text must pass all the same checks. The best candidates enter fresh final review in descending priority. Quality supplies up to 95 points, a bounded X precheck contributes up to three and a continuous recency bonus contributes up to two. Equal scores retain research order. A later batch of new leads is ranked separately. Failed citations may be repaired after the other ranked candidates. The session retains the existing panel, account checks, serialized sends and receipt audits. A full post can yield to the next candidate. An uncertain send stops further submissions.
+
+When every literal comparison is compatible, a separate reader can check whether the framing misleadingly implies a sufficient condition. This requires exact spans from the post and Note and a counterexample. Such drafts lose 10% of their quality points and must still clear the same minimum and panel.
+
+Inspect `public_quota_material_review` for the component grades and counterexample review, and `public_pair_ranking` for order and draft hashes. With X and model credentials configured and `NOTE_MODEL_NAME` set, `python src/replay_pair_review.py` reads resolved public receipts and repeats the evidence and pair checks using current originals. It can incur model/API costs but never submits. Missing originals and unverified citations remain distinct from graded rejections. NMR and unknown labels are excluded. Treat this as a regression diagnostic on known cases, not an estimate of future performance.
+
+### Discovery weights
 
 The search agent grades evidence, discrepancy and clarity on a continuous 0–2 scale. After normalization to 0–1, the ranking multiplier is `(1 + evidence + discrepancy + clarity + 2 * sqrt(evidence * discrepancy)) / 6`. Incomplete context halves this weight. Recency decays gradually and the estimated submission acceptance rate varies linearly between the centers of 12-hour age bands. The estimate uses 30 days of confirmed sends and explicit full-post refusals, with ten observations of shrinkage toward the pooled rate. It cannot tell whether a particular post still has space. Growth over at least 90 seconds and acceleration between separate intervals affect rank only. The normal five-minute measurement stays separate. The writer still needs evidence for the specific claim and approval from the review panel before sending.
 
