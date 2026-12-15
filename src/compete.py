@@ -520,6 +520,7 @@ def assess(
     revision_hint="",
     require_changed_text=False,
     previously_scored_hashes=(),
+    prior_urls=(),
     trace_stage=None,
     revision_source_scope=None,
     record_shadow_db=None,
@@ -529,6 +530,7 @@ def assess(
     if image_inputs is None:
         image_inputs = attached_images(post) if strategy.use_attached_media else ()
     page_actions = []
+    citation_trace = []
     research_urls = []
     query_counts = {}
     excerpt_counts = {}
@@ -554,6 +556,8 @@ def assess(
         claim_first=True,
         image_inputs=image_inputs,
         verification_actions=page_actions,
+        prior_urls=prior_urls or tuple(citation_links(failed_evidence or "")),
+        citation_trace=citation_trace,
         verification_input=verification_input,
         research_urls=research_urls,
         query_counts=query_counts,
@@ -640,6 +644,7 @@ def assess(
         **({"preliminary_source_urls": len(set(research_urls))}
            if rejected is None and (strategy.search_recipe or query_counts or strategy.reader_query and reader_suggestions(post)) else {}),
         **({"preliminary_queries": query_counts} if query_counts else {}),
+        **({"citation_identity": citation_trace} if citation_trace else {}),
         **({"cited_x_excerpt_coverage": excerpt_counts} if excerpt_counts else {}),
         **({"official_x_record_coverage": record_counts} if record_counts else {}),
         score=score,

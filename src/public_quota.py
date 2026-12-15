@@ -824,8 +824,10 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow
                       "name, or narrow to one documented counterexample if logically sufficient. "
                       "Never substitute current values for past facts. Abstain if unverifiable.")
         blind = replace(strategy, instruction=strategy.instruction + "\n" + guide)
+        # The old URLs are only compared locally after research, never supplied as evidence.
+        prior = tuple(dict.fromkeys(u for d in scored for u in citation_links(d.note.note_text)))
         alternative = assess(post, log, blind.encode(), mode="public", trace_stage=ARM + "_primary",
-                             previously_scored_hashes=hashes, **model_args)
+                             previously_scored_hashes=hashes, **({"prior_urls": prior} if gap else {}), **model_args)
         return alternative, blind.encode()
 
     retried = can_retry and (near_miss or stalled)

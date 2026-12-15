@@ -82,6 +82,12 @@ For mixed findings or successful sufficiency appeals on text posts, a second ste
 
 The design adapts independent verification from [CoVe](https://aclanthology.org/2024.findings-acl.212/), question-based fact checking from [HerO](https://aclanthology.org/2024.fever-1.15/), and the separation of research, triage and drafting in [Li and Bakker](https://arxiv.org/abs/2604.02592). These papers do not validate this implementation's effect on CRH.
 
+### Citation paths during research
+
+Before composing from a research record, the writer compares URLs with page actions and prior citations for the same post. A partial HTTPS path ending inside a segment of a longer, nested path on the same host triggers a second look. Query strings, fragments, sibling identifiers and ordinary section indexes do not trigger replacement. A readable short URL is retained. If the short page yields no text, replacement requires one observed alternative and an independent capture containing the research quote. Otherwise the attempt stops before composition. This check never constructs a URL or substitutes for the later evidence and claim reviews.
+
+The draft_attempt event records citation_identity with URL hashes, whether the research tool opened the reported URL, candidate hashes and the action taken. Missing tool actions alone do not disqualify an ordinary citation.
+
 ### Discovery weights
 
 The search agent grades evidence, discrepancy and clarity on a continuous 0–2 scale. After normalization to 0–1, the ranking multiplier is `(1 + evidence + discrepancy + clarity + 2 * sqrt(evidence * discrepancy)) / 6`. Incomplete context halves this weight. Recency decays gradually and the estimated submission acceptance rate varies linearly between the centers of 12-hour age bands. The estimate uses 30 days of confirmed sends and explicit full-post refusals, with ten observations of shrinkage toward the pooled rate. It cannot tell whether a particular post still has space. Growth over at least 90 seconds and acceleration between separate intervals affect rank only. The normal five-minute measurement stays separate. The writer still needs evidence for the specific claim and approval from the review panel before sending.

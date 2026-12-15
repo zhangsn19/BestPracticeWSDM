@@ -165,6 +165,7 @@ class PairReviewTests(TestCase):
                     self.assertEqual(result.note, second.note)
                     self.assertIn("Check opening date", assess.call_args.args[2])
                     plan.assert_called_once_with(post().post.text, ["Every resident"], None)
+                    self.assertEqual(assess.call_args.kwargs["prior_urls"], ("https://example.org/rules",))
                     self.assertNotIn(first.note.note_text, assess.call_args.args[2])
         self.assertEqual(selection.source_gap({"citation_capture": {"page": "unreadable"}}),
                          "unreadable_citation")
