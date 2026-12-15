@@ -39,6 +39,13 @@ FAST_GROWTH = 1000
 LEVEL = {"skip": 0, "checkable": 1, "specific_record": 2, "apparent_discrepancy": 3}
 # Approximate median of the local positive prechecks. Only budgets a second draft.
 REVISION_TARGET = 0.7
+CLAIM_REVISION = (
+    "Identify the author's key factual claim, including qualifiers. Lead with the sourced fact "
+    "that changes the reader's understanding. Give the decisive value or requirement in the "
+    "author's language. Remove opinion, inferred motives, speculation and unrelated background. "
+    "Preserve time and scope. If the author could still be right, explain the specific missing "
+    "condition only if the post implies sufficiency. Otherwise abstain."
+)
 # Frozen in public_vote_priority on earlier two-writer posts. Values estimate ten raters by 24h.
 VOTE_TYPE_FIT = "39c0925cfc458620a888f849dbc7e7bebc4749cd978bc2c1bd9c0aaddcdb06da"
 VOTE_FORECAST = {
@@ -777,10 +784,7 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow
         if (compare or draft.outcome == "nonpositive") and draft.note:
             draft = assess(post, log, policy, rejected=draft.note, require_changed_text=True,
                            mode="public", trace_stage=ARM + "_revisit", revision_source_scope="expand",
-                           revision_hint="Lead with a concrete positive statement of what the record says. "
-                           "Name the item, subject and decisive value or requirement in the author's language. "
-                           "Use a second short sentence only to connect it to the author's exact claim. "
-                           "Preserve uncertainty. Abstain if the post does not need a correction.", **model_args)
+                           revision_hint=CLAIM_REVISION, **model_args)
         elif draft.outcome != "nonpositive":
             repair = {}
             if wide and draft.failed_evidence:
@@ -836,6 +840,22 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow
     sourced = multi_agent and not expand and has_lead
     review = {"wide": wide, "expand": expand, "sourced": sourced, "rank_pairs": rank_pairs}
     chosen, route = quota_selection.choose(post, log, variants, hosts, model, verify_positive, **review)
+    # Without a preliminary URL, wait until a draft has passed evidence and pair review
+    # before spending one additional evaluation on a low positive ClaimOpinion result.
+    if (rank_pairs and can_retry and route and not has_lead and len(variants) == 1
+            and 0 < chosen.score < REVISION_TARGET):
+        revised = assess(post, log, policy, rejected=chosen.note, require_changed_text=True,
+                         mode="public", trace_stage=ARM + "_claim_focus", revision_source_scope="expand",
+                         previously_scored_hashes=hashes, revision_hint=CLAIM_REVISION, **model_args)
+        if revised.outcome == NO_NOTE_NEEDED:
+            return revised, None
+        if quota_selection.scored(revised) and quota_selection.digest(revised) not in hashes:
+            alternative, evidence = quota_selection.choose(
+                post, log, [(revised, policy)], hosts, model, verify_positive, **review)
+            if evidence and pair_review.priority(alternative.quota_review.quality, alternative.score, 0) > (
+                    pair_review.priority(chosen.quota_review.quality, chosen.score, 0)):
+                return alternative, evidence
+        return chosen, route
     if (rank_pairs and can_retry and not retried and not route and chosen.revision_focus
             and chosen.revision_focus in post.post.text):
         focused = replace(strategy, instruction=strategy.instruction +

@@ -44,6 +44,30 @@ def verified(*args, audit, final, **kwargs):
 
 
 class PairReviewTests(TestCase):
+    def test_verified_low_positive_without_lead_gets_one_evidence_checked_comparison(self):
+        policy = quota.rsi.ResearchStrategy("base", separate_research=True).encode()
+        original = proposal(precheck=.2)
+        revision = proposal(precheck=1.4, text="The rule requires a permit.")
+        for grade, expected in ((95, revision), (80, original), (None, original)):
+            assess = Mock(side_effect=[original, revision])
+            with patch.object(quota, "verify_positive", side_effect=verified) as verify, patch.object(
+                    pairs, "grade", side_effect=[90, grade]):
+                draft, route = quota._study_claimed(post(), None, policy, assess, (), None,
+                                                    wide=True, rank_pairs=True)
+            self.assertEqual(draft.note, expected.note)
+            self.assertEqual(route, "gateway_pages")
+            self.assertEqual(verify.call_count, 2)
+            self.assertEqual(assess.call_args.kwargs["previously_scored_hashes"], (selection.digest(original),))
+            self.assertIn("speculation", assess.call_args.kwargs["revision_hint"])
+
+    def test_strong_precheck_does_not_spend_extra_research(self):
+        policy = quota.rsi.ResearchStrategy("base", separate_research=True).encode()
+        assess = Mock(return_value=proposal(precheck=1))
+        with patch.object(quota, "verify_positive", side_effect=verified), patch.object(
+                pairs, "grade", return_value=85):
+            quota._study_claimed(post(), None, policy, assess, (), None, wide=True, rank_pairs=True)
+        self.assertEqual(assess.call_count, 1)
+
     def test_blind_check_has_no_access_to_draft_or_scores_and_requires_verbatim_evidence(self):
         plan = dict(span="Every resident qualifies", question="Is residence sufficient?",
                     required_record="Admission requirements")

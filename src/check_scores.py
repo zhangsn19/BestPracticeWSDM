@@ -51,7 +51,8 @@ def _evaluation_outcomes(note: dict) -> list[dict]:
     return (note.get("test_result") or {}).get("evaluation_outcome") or []
 
 
-def public_report(notes):
+def public_report(notes, *, as_of=None):
+    from writing_windows import windows
     from public_length_pairs import extract
     from public_rating_landmarks import note_timing
 
@@ -96,8 +97,10 @@ def public_report(notes):
     host_counts = Counter(host for urls in citations for host in {
         urlsplit(url).hostname.removeprefix("www.") for url in urls
     })
+    checked = as_of or datetime.now(UTC)
     return {
-        "checked_at": datetime.now(UTC).isoformat(timespec="seconds"),
+        "checked_at": checked.isoformat(timespec="seconds"),
+        "writing_windows": windows(rows, checked),
         "confirmed_notes": len(unique),
         "statuses": dict(counts),
         "notes": rows,

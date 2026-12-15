@@ -98,6 +98,12 @@ Run `python src/check_frozen_reviews.py FOLDER REFERENCE.json` with local paired
 
 This reuses recorded model replies. It checks decision code and fixture identity only. Evaluate discovery changes with separate selection tests and use fresh, time-separated outcomes for claims about real-world helpfulness.
 
+### Official writing windows and revision budget
+
+`python src/check_scores.py --public` includes `writing_windows` using the [AI Note Writer guide](https://communitynotes.x.com/guide/en/api/overview#contributing). The last five and ten resolved Notes omit NMR. The last twenty include them. The 14-day denominator excludes unresolved Notes with fewer than ten ratings. Missing counts are unknown, and counts from different rating models are never added together. The report checks all possible denominators to bound the formula, assumes complete account history and falls back to the last 100 rate if no Note qualifies. The one-step CRNH scenario holds existing statuses fixed. These estimates never authorize a send. Only live quota controls availability.
+
+For multi-agent ranking, a verified draft without a preliminary source lead and with a positive ClaimOpinion score below the existing local 0.7 revision target can get one extra rewrite. This target is a research budget heuristic. X does not require it. The revision must pass fresh evidence and quality checks and beat the existing priority. An explicit finding of no need ends the attempt. The extra research and evaluation may incur API costs.
+
 ### Post scoring
 
 The search agent grades evidence, discrepancy and clarity on a continuous 0–2 scale. After normalization to 0–1, the ranking multiplier is `(1 + evidence + discrepancy + clarity + 2 * sqrt(evidence * discrepancy)) / 6`. Incomplete context halves this weight. Recency decays gradually and the estimated submission acceptance rate varies linearly between the centers of 12-hour age bands. The estimate uses 30 days of confirmed sends and explicit full-post refusals, with ten observations of shrinkage toward the pooled rate. It cannot tell whether a particular post still has space. Growth over at least 90 seconds and acceleration between separate intervals affect rank only. The normal five-minute measurement stays separate. The writer still needs evidence for the specific claim and approval from the review panel before sending.
