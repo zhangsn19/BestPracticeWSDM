@@ -47,6 +47,12 @@ uv run --locked python src/check_scores.py
 
 ## 运行 RSI writer
 
+### 双账号候选与参赛交付
+
+BestPracticeWSDM 是参赛账号 A 的代码、策略和 RSI 记录的交付仓库。A、B 各用自己的授权读取候选池，按原帖 ID 去重，分别统计两池重合与各自新增。B 的候选可作为 A 的检索线索。提交前由发布账号重查原帖、引用和回复语境，确认独立终审通过，再以 X 回执确认发布并更新该账号的额度。两边都能写时，优先给 A 分配高价值候选与核验资源。B 的回执与评分单独统计。
+
+2026-12-15 复查主办方 starter 的 main 和 oauth2-migration。两支均已纳入本仓库历史，现有 OAuth 2.0 接入可继续使用。
+
 X 一旦开放正式 feed，writer 就持续写正式 Note，包括计分前。正式初筛和独立确认时，每个帖子的现用策略先完成研究、独立核验和 X 预评，符合条件就排入提交队列并尝试提交，再为同帖运行实验策略。正式 Note ID 与后台对照结果分别记录。重启时没有取得实验结果的对照单列。
 
 主办方建议连续消费正式 feed、跳过首次拉取的存量，并考虑在原帖未满八小时时发 Note。总榜按计分期投稿的 CRH 数排名。使用 `src/public_timing.py --eight-hour-boundary` 配合同一发布日期的 notes、status 和 enrollment 档案，可比较不同帖龄下，Note 创建后 72 小时内首次明确获评 CRH 的比例。每组保留缺失状态的分母，同时比较同一帖子在八小时时点两侧由不同作者发布的 Note。本队是否有候选因此错过，应查 `public_intake_by_first_observation` 中审计首页之后的新到记录及队列过期的草稿。[主办方运营建议](https://wsdmcup2027.github.io/tips.html) · [赛制](https://wsdmcup2027.github.io/)
