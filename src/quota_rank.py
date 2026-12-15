@@ -92,6 +92,11 @@ def history(text, fit):
     return post_cohorts.cluster(text, fit), rate, relative
 
 
+def claim_points(evidence, issue, clarity, direct=False):
+    bonus = 10 * min(evidence, issue, clarity) if direct else 0
+    return 15*evidence + 15*issue + 10*clarity + bonus
+
+
 def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False, *, smooth=False):
     p = item.post
     label, rate, prior = history(p.text, fit)
@@ -103,8 +108,7 @@ def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False,
     leads = bool(item.suggested_source_links_with_counts or reader_suggestions(item))
     # Prefer a specific, checkable correction over a high-traffic post with weak evidence.
     # Out-of-time discrimination is weak. Keep history below one ranking point.
-    total = prior + 15*evidence + 15*issue + 15*reach + 10*freshness + 10*clarity + 5*leads
-    total += 10 * min(evidence, issue, clarity) if direct else 0
+    total = prior + claim_points(evidence, issue, clarity, direct) + 15*reach + 10*freshness + 5*leads
     if smooth:
         total += 4 * math.exp(-max(0, age) / (12*HOUR))
     elif horizon > 36*HOUR and (age < 12*HOUR or (24*HOUR <= age < 36*HOUR and pace.state == "rising")):
@@ -118,27 +122,41 @@ def probe_signals(rating):
            for key in ("evidence", "issue", "clarity")):
         raise ValueError("Invalid search rating")
     values = {k: rating[k] / 2 for k in ("evidence", "issue", "clarity")}
+    link = rating.get("record_url")
+    difference = rating.get("difference")
     try:
-        url = urlsplit(rating["record_url"])
-        direct = url.scheme in ("http", "https") and bool(url.hostname and rating["difference"].strip())
+        url = urlsplit(link) if isinstance(link, str) else None
+        direct = bool(url and url.hostname and url.username is None and url.port in (None, 443)
+                      and isinstance(difference, str) and difference.strip())
     except ValueError:
         direct = False
     direct = direct and bool(values["issue"] and values["evidence"])
     # This is a search lead, never accepted as proof by the writer.
-    if (direct and url.scheme == "https" and url.username is None and rating["record_url"].isprintable()
-            and re.fullmatch(r"https://[^\s<>\\]{1,1024}", rating["record_url"])):
-        values["record_url"] = rating["record_url"]
-    return {**values, "direct": direct}
+    if direct and link.isprintable() and re.fullmatch(r"https://[^\s<>\\]{1,1024}", link):
+        values["record_url"] = link
+    return {**values, "direct": "record_url" in values}
 
 
 def strongest_claim(claims):
     """Select one coherent comparison. Never combine an issue and evidence from different claims."""
     def priority(row):
-        return (bool(row["issue"] and row["evidence"]), row["direct"],
-                min(row["issue"], row["evidence"]), row["issue"] + row["evidence"], row["clarity"])
+        e, i, c = row["evidence"], row["issue"], row["clarity"]
+        return (bool(i and e), claim_points(e, i, c, row["direct"]) * research_weight(e, i, c),
+                min(i, e), e + i, c)
 
-    return max((probe_signals(c) for c in claims if c["claim"].strip()), key=priority,
-               default={"issue": 0, "evidence": 0, "clarity": 0, "direct": False})
+    if not isinstance(claims, list):
+        raise ValueError("Invalid claim list")
+    valid = []
+    for claim in claims:
+        if not isinstance(claim, dict) or not isinstance(claim.get("claim"), str) or not claim["claim"].strip():
+            continue
+        try:
+            valid.append(probe_signals(claim))
+        except (KeyError, ValueError):
+            continue
+    if claims and not valid:
+        raise ValueError("No valid claim ratings")
+    return max(valid, key=priority, default={"issue": 0, "evidence": 0, "clarity": 0, "direct": False})
 
 
 def probe(batch, model):
@@ -176,7 +194,14 @@ def probe(batch, model):
         "Use empty strings when unknown. Avoid inferring what happened from a missing mention. "
         "Resolve the original author's stance, including sarcasm, before scoring the need for context. "
         + json.dumps(inputs), schema, model_override=model, images=tuple(images), search=True, timeout=90)
-    return {p.post.post_id: strongest_claim(result[str(i)]) for i, p in enumerate(batch)}
+    ratings_by_post = {}
+    for i, p in enumerate(batch):
+        try:
+            ratings_by_post[p.post.post_id] = strongest_claim(result.get(str(i)))
+        except ValueError:
+            # Missing or malformed ratings must not be cached as a negative or erase other posts.
+            continue
+    return ratings_by_post
 
 
 def probe_batch(batch, model, log):

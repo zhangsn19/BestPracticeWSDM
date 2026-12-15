@@ -90,6 +90,16 @@ The draft_attempt event records citation_identity with URL hashes, whether the r
 
 ### Discovery weights
 
+Within a post, prefer a single claim with both a discrepancy and evidence. Compare such claims using the same evidence, issue, clarity and bounded source bonus as post ranking, multiplied by research weight. Only a usable HTTPS lead receives that bonus. An invalid claim rating leaves other claims intact. A missing or entirely malformed response for one post stays uncached. An explicit empty list is a valid zero signal.
+
+### Offline regression checks
+
+Run `python src/check_frozen_reviews.py FOLDER REFERENCE.json` with local paired review snapshots. Each numeric case has an original .json with status, post, note and audit, paired with a .final containing baseline and new_audit from the same evidence. For unavailable originals or unverified material only the recorded status is replayed. Keep the snapshots private. Use `--initialize` once with a new path on a trusted version and compare its decisions to the saved reviews. The file is created exclusively. A changed input digest, case list, score or decision exits nonzero for investigation.
+
+This reuses recorded model replies. It checks decision code and fixture identity only. Evaluate discovery changes with separate selection tests and use fresh, time-separated outcomes for claims about real-world helpfulness.
+
+### Post scoring
+
 The search agent grades evidence, discrepancy and clarity on a continuous 0–2 scale. After normalization to 0–1, the ranking multiplier is `(1 + evidence + discrepancy + clarity + 2 * sqrt(evidence * discrepancy)) / 6`. Incomplete context halves this weight. Recency decays gradually and the estimated submission acceptance rate varies linearly between the centers of 12-hour age bands. The estimate uses 30 days of confirmed sends and explicit full-post refusals, with ten observations of shrinkage toward the pooled rate. It cannot tell whether a particular post still has space. Growth over at least 90 seconds and acceleration between separate intervals affect rank only. The normal five-minute measurement stays separate. The writer still needs evidence for the specific claim and approval from the review panel before sending.
 
 Citation captures run concurrently with at most three workers per review. In expanded mode the context and evidence reviewers work independently in parallel. The judge still needs both votes. On an explicit full-post refusal the writer continues with other completed drafts, while uncertain sends still stop the session. Each successful submission retains its own receipt audit. If a review finds support but the extracted quote is not verbatim, a second extraction can check the identical source snapshot once. The same exact-quote, coverage, source, and subject checks apply. A substantive rejection ends that review.
