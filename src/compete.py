@@ -2661,7 +2661,7 @@ if __name__ == "__main__":
         metavar="1..100",
         help="Fetch this many test-feed posts per page. Research at most --posts per batch.",
     )
-    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 49), metavar="1..48",
+    parser.add_argument("--public-max-post-age-hours", type=int, choices=range(1, 73), metavar="1..72",
                         help="Public horizon. Default 48h for multi-agent sessions and 24h otherwise.")
     parser.add_argument("--public-session-cap", type=int, choices=range(1, 66), metavar="1..65",
                         help="Limit confirmed submissions in this multi-agent session, even if X allows more.")
@@ -2770,6 +2770,8 @@ if __name__ == "__main__":
         parser.error("--public-expand-review requires --public-multi-agent and --public-session-cap")
     if args.public_max_post_age_hours is None:
         args.public_max_post_age_hours = 48 if args.public_multi_agent else 24
+    if args.public_max_post_age_hours > 48 and not args.public_expand_review:
+        parser.error("A window over 48h requires --public-expand-review")
     if args.public_multi_agent and (not args.public_research_on_quota or args.public_corpus):
         parser.error("--public-multi-agent requires --public-research-on-quota and --model")
     if (args.public_session_cap or args.public_max_post_age_hours > 36) and not args.public_multi_agent:

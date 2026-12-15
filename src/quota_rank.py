@@ -60,7 +60,7 @@ def age_prior(age, acceptance):
 
 def review_horizon(horizon):
     """Legacy 36h mode restricted second opinions to the first day."""
-    return min(horizon, (48 if horizon > 36*HOUR else 24) * HOUR)
+    return min(horizon, (72 if horizon > 36*HOUR else 24) * HOUR)
 
 
 def _needs_direct(item, now, horizon):
@@ -381,6 +381,8 @@ def shortlist(db, visible, rows, pace, now, horizon, model, log, *, public_multi
                 weight = research_weight(signals["evidence"], signals["issue"], signals["clarity"])
                 if not quota_selection.intact(item):
                     weight *= .5
+                # Beyond two days, taper priority without excluding older evidence.
+                weight *= math.exp(-max(0, age - 48*HOUR) / (24*HOUR))
                 row["research_weight"] = round(weight, 4)
             row.update(early_bonus=round(bonus, 2), acceptance=round(chance, 4),
                        score=round((row["score"] + bonus) * chance * weight, 4))

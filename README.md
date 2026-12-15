@@ -40,7 +40,9 @@ Multi-agent sessions default to a 48-hour window. Add `--public-session-cap 3` t
 | 24 to under 36 hours | Add four points for measured growth. Reserve up to three initial search positions. |
 | 36 to under 48 hours | Require at least 1,000 new views per hour measured over at least five minutes. Reserve up to two initial search positions. Require a direct correction lead, a primary passage at final review and a fresh feed growth check before publishing. |
 
-Search positions never guarantee submission. If no earlier sample exists and other research is exhausted, the session can wait once for a second measurement. The writer skips posts at or beyond 48 hours.
+Search positions never guarantee submission. If no earlier sample exists and other research is exhausted, the session can wait once for a second measurement. The writer skips posts at or beyond the configured horizon.
+
+For additional coverage in expanded multi-agent sessions, use `--public-expand-review --public-max-post-age-hours 72` with a session cap. The default stays at 48 hours. Beyond 48 hours the ranking weight decays exponentially with a 24-hour time constant. The last measured age band supplies the acceptance estimate. Late posts still require a primary passage and independent review before submission.
 
 For an immediate run on the existing feed, add `--public-expand-review --public-session-cap 3`. This mode ranks by growth and X precheck without a minimum for either. It can revisit unresolved research once per original, including drafts previously below the local precheck cutoff. It skips the growth sampling wait. Below-cutoff drafts require an exact text match to the evaluation, a verified primary passage, fresh source review and full panel approval. Existing submissions and final vetoes stay closed.
 
