@@ -10,7 +10,7 @@ import compete
 import public_quota
 import rsi
 from cnapi import legacy_auth, submit_note
-from cnapi.submission_error import POST_INELIGIBLE, SubmissionError, retry_time
+from cnapi.submission_error import POST_INELIGIBLE, POST_NOTE_LIMIT, SubmissionError, retry_time
 from data_models import ProposedMisleadingNote
 
 
@@ -277,6 +277,25 @@ class SubmissionBackoffTests(TestCase):
         )
         event, = self.events("submission_error")
         self.assertEqual(event["retry_scope"], "post")
+        self.assertEqual(compete.setting(self.db, "submit_after_public", 0), 0)
+
+    def test_explicit_post_note_cap_retires_draft_and_leaves_quota_for_another_post(self):
+        compete.save(self.db, "quota_driven_public", True)
+        self.ready("1", 10)
+        self.ready("2", 20)
+        capped = SubmissionError(403, {"detail": POST_NOTE_LIMIT})
+        with (patch.object(compete.time, "time", return_value=self.now),
+              patch.object(public_quota, "quota", return_value={"can_write_notes": True, "remaining_quota": 1}),
+              patch.object(compete, "submit_note", side_effect=[capped, {"data": {"id": "77"}}]) as send):
+            compete.flush(self.db, self.log, "public")
+            compete.flush(self.db, self.log, "public")
+        self.assertEqual([call.args[0].post_id for call in send.call_args_list], ["1", "2"])
+        self.assertEqual(
+            tuple(self.db.execute("SELECT stage,send_attempted,note_id FROM submissions WHERE post='1'").fetchone()),
+            ("rejected", 1, None),
+        )
+        event, = self.events("submission_error")
+        self.assertEqual((event["retry_scope"], event["reason"]), ("post", "post_note_limit"))
         self.assertEqual(compete.setting(self.db, "submit_after_public", 0), 0)
 
     def test_rate_limit_honors_header_expires_all_old_drafts_and_retains_ambiguous(

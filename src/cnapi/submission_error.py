@@ -34,15 +34,14 @@ class SubmissionError(RuntimeError):
             wait_headers = headers if status == 429 or exhausted else {"retry-after": headers.get("retry-after", "")}
             self.retry_at = retry_time(wait_headers)
         # The generic not-authorized-for-resource problem can also indicate an account allowlist.
+        messages = {message.removeprefix("Failed to create a note. ") for message in self.messages}
         self.post_specific = (
             status in (400, 403)
-            and any(
-                message.removeprefix("Failed to create a note. ") in (POST_INELIGIBLE, POST_NOTE_LIMIT)
-                for message in self.messages
-            )
+            and bool(messages.intersection((POST_INELIGIBLE, POST_NOTE_LIMIT)))
             and self.problem not in ACCOUNT_PROBLEMS
             and self.retry_at is None and not exhausted
         )
+        self.post_note_limit = self.post_specific and POST_NOTE_LIMIT in messages
         generic = {"forbidden", "you are forbidden to perform this action", "forbidden resource"}
         self.generic_forbidden = (
             status == 403 and bool(problem) and not self.codes and not exhausted and self.retry_at is None

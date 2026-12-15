@@ -1104,7 +1104,13 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         if problem and status in (400, 403):
             details.update(provider_messages=problem.messages, provider_codes=problem.codes)
         try_other_draft = False
-        if status in (401, 403, 429):
+        if mode == "public" and problem and problem.post_note_limit:
+            # Rewording or re-reviewing cannot open a writing slot on the original.
+            # Retain the definite rejection in the send ledger and serve other posts.
+            with db:
+                db.execute("UPDATE submissions SET stage='rejected',body=NULL WHERE mode=? AND post=?", key)
+            details.update(retry_scope="post", reason="post_note_limit")
+        elif status in (401, 403, 429):
             limited_to_post = bool(problem and problem.post_specific)
             fallback = 900 if status == 429 else 1800
             retry_at = (problem.retry_at if problem else None)
