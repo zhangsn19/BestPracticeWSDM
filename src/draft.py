@@ -33,3 +33,4 @@ class Draft:
     abstention_reason: str | None = None
     quota_review: QuotaReview | None = None
     revision_focus: str | None = None
+    source_gap: str | None = None

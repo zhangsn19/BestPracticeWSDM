@@ -803,9 +803,16 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow
                  and (has_lead or max(d.score for d in scored) >= quota_selection.REVIEW_FLOOR))
     stalled = has_lead and draft.outcome in {"NOT ENOUGH EVIDENCE", "UNCHANGED REJECTED DRAFT"}
 
-    def independent():
+    def independent(gap=None):
         # No earlier text, lead or X score. The assessor rejects already scored wording.
-        blind = replace(strategy, instruction=strategy.instruction + "\n" + quota_selection.BLIND_GUIDE)
+        guide = quota_selection.BLIND_GUIDE
+        if gap:
+            guide += (" A source could not be verified. Seek a readable alternative primary record "
+                      "from the relevant date. For changing records, match the time and entity and "
+                      "quote the exact row with its heading. For a group claim verify each item you "
+                      "name, or narrow to one documented counterexample if logically sufficient. "
+                      "Never substitute current values for past facts. Abstain if unverifiable.")
+        blind = replace(strategy, instruction=strategy.instruction + "\n" + guide)
         alternative = assess(post, log, blind.encode(), mode="public", trace_stage=ARM + "_primary",
                              previously_scored_hashes=hashes, **model_args)
         return alternative, blind.encode()
@@ -828,9 +835,12 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow
         if quota_selection.scored(revised) and quota_selection.digest(revised) not in hashes:
             return quota_selection.choose(post, log, [(revised, focused)], hosts, model, verify_positive, **review)
         return chosen, None
-    if can_retry and has_lead and not retried and chosen.outcome == "unverified":
+    if can_retry and (has_lead or chosen.source_gap) and not retried and chosen.outcome == "unverified":
         # An inaccessible citation cannot be rescued by a high score. Research a fresh, verifiable draft.
-        return quota_selection.choose(post, log, [independent()], hosts, model, verify_positive, **review)
+        replacement = independent(chosen.source_gap)
+        if chosen.source_gap and quota_selection.scored(replacement[0]) and quota_selection.digest(replacement[0]) in hashes:
+            return chosen, None
+        return quota_selection.choose(post, log, [replacement], hosts, model, verify_positive, **review)
     return chosen, route
 
 

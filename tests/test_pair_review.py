@@ -38,7 +38,8 @@ CHALLENGE = dict(whole_note="fair", comparisons=[COMPARISON])
 def verified(*args, audit, final, **kwargs):
     assert final
     audit.update(claim_verdict="supported", claim_review={"subject_match": "established",
-                 "claims": [{"wording": "A permit is required."}]}, relation="direct_evidence")
+                 "claims": [{"wording": "A permit is required.",
+                             "evidence": [{"excerpt": "A valid permit is mandatory."}]}]}, relation="direct_evidence")
     return "gateway_pages"
 
 
@@ -69,6 +70,7 @@ class PairReviewTests(TestCase):
     def test_implicit_eligibility_requires_exact_anchor_and_costs_priority(self):
         challenge = dict(CHALLENGE, comparisons=[dict(COMPARISON, finding="compatible")])
         appeal = dict(framing="Every resident", specific_claim="qualifies", condition_in_note="permit",
+                      claim_type="sufficiency", required_condition_excerpt="A valid permit is mandatory.",
                       counterexample="Residents without permits are excluded.", reason="Explicit in rules.",
                       finding="misleading_sufficiency")
         for change, accepted in (({}, True), ({"framing": "Invented"}, False), ({"counterexample": ""}, False),
@@ -80,6 +82,57 @@ class PairReviewTests(TestCase):
                 self.assertEqual(bool(route), accepted)
                 if accepted:
                     self.assertEqual(draft.quota_review.quality, 90)
+
+    def test_conflicting_review_needs_proof_of_sufficiency(self):
+        claim = dict(COMPARISON, finding="contradiction", compatible_scenario="Resident has a permit",
+                     missing_fact="Whether a permit was issued.")
+        challenge = dict(CHALLENGE, comparisons=[claim, COMPARISON])
+        reader = dict(framing="Every resident", specific_claim="qualifies", condition_in_note="permit",
+                      claim_type="sufficiency", required_condition_excerpt="A valid permit is mandatory.",
+                      counterexample="A resident without a permit fails.", reason="Mandatory rule.",
+                      finding="misleading_sufficiency")
+        for change in ({}, {"claim_type": "prevalence"}, {"claim_type": "possibility"},
+                       {"required_condition_excerpt": "A permit is recommended."}, {"finding": "unresolved"}):
+            with self.subTest(change=change), patch.object(pairs, "get_grok_search_json_response",
+                    side_effect=[REPORT, challenge, dict(reader, **change)]) as ask:
+                audit = {}
+                verified(audit=audit, final=True)
+                result = pairs.grade(post(), proposal().note, audit, None)
+                self.assertEqual(result, None if change else 90)
+                self.assertNotIn(claim["compatible_scenario"], ask.call_args.args[0])
+        for change in ({"finding": "unresolved"}, {"original_span": "wrong"}, {"note_span": "wrong"}):
+            self.assertFalse(pairs.needs_condition_review(dict(CHALLENGE, comparisons=[dict(claim, **change)]),
+                                                        post().post.text, proposal().note.note_text))
+
+    def test_no_lead_unreadable_record_gets_one_independent_attempt(self):
+        first = proposal(text="Six plants closed in May.")
+        second = proposal(text="The dated register shows one plant still operating in May.")
+        policy = quota.rsi.ResearchStrategy("base", separate_research=True).encode()
+        for failure, replacement, attempts, accepted in (
+                ("unresolved", second, 2, True), ("unresolved", first, 2, False),
+                ("silence_only", second, 1, False), ("background_only", second, 1, False)):
+            def verify(post, note, hosts, *, audit, final):
+                if note == first.note:
+                    audit.update(relation=failure, all_citations_checked=True)
+                    return None
+                return verified(audit=audit, final=final)
+            assess = Mock(side_effect=[first, replacement])
+            with patch.object(quota, "verify_positive", side_effect=verify) as check, patch.object(
+                    pairs, "grade", return_value=85) as grade:
+                result, route = quota._study_claimed(post(), None, policy, assess, (), None,
+                                                      wide=True, rank_pairs=True)
+                self.assertEqual(assess.call_count, attempts)
+                self.assertEqual(bool(route), accepted)
+                self.assertEqual(check.call_count, 1 + int(accepted))
+                self.assertEqual(grade.call_count, int(accepted))
+                if accepted:
+                    self.assertEqual(result.note, second.note)
+                    self.assertNotIn(first.note.note_text, assess.call_args.args[2])
+        self.assertEqual(selection.source_gap({"citation_capture": {"page": "unreadable"}}),
+                         "unreadable_citation")
+        self.assertEqual(selection.source_gap({"all_citations_checked": False}), "incomplete_citation_check")
+        self.assertIsNone(selection.source_gap({"claim_review": {"verdict": "unsupported"},
+                                                "all_citations_checked": False}))
 
     def test_compatible_detail_does_not_hide_a_decisive_correction(self):
         mixed = dict(CHALLENGE, comparisons=[dict(COMPARISON, finding="compatible"), COMPARISON])

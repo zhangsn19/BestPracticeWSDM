@@ -27,6 +27,18 @@ BLIND_GUIDE = (
 )
 
 
+def source_gap(audit):
+    if audit.get("relation") in ("silence_only", "background_only") or audit.get("claim_review"):
+        return None
+    if "unreadable" in (audit.get("citation_capture") or {}).values():
+        return "unreadable_citation"
+    if audit.get("all_citations_checked") is False:
+        return "incomplete_citation_check"
+    if audit.get("relation") == "unresolved":
+        return "unresolved_material"
+    return None
+
+
 def digest(draft):
     return sha256(draft.note.note_text.encode()).hexdigest()
 
@@ -123,7 +135,8 @@ def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expa
         if "pair_review" in audit:
             return Draft("pair_withheld", generated=True, score=draft.score,
                          revision_focus=pair_review.focus_for_revision(audit)), None
-        return Draft("unverified", generated=True, score=draft.score), None
+        return Draft("unverified", generated=True, score=draft.score,
+                     source_gap=source_gap(audit) if rank_pairs else None), None
     review = QuotaReview(digest(draft), draft.score, route, relation, basis, policy, quality)
     return replace(draft, quota_review=review), route
 
