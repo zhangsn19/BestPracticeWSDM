@@ -208,6 +208,9 @@ class ReviewIntegrationTests(TestCase):
         pace = {p.post.post_id: rising_posts.Pace("rising", 2000, 1) for p in posts}
         selected = reviews.pending(self.db, posts, pace, time.time(), 36*3600)
         self.assertEqual(len(selected), 3)
+        wider = reviews.pending(self.db, posts, pace, time.time(), 36*3600, width=16)
+        self.assertEqual({p.post.post_id for p, _ in wider}, {"4", "5", "6", "7"})
+        self.assertEqual(wider[:3], selected)
         self.assertTrue(all(p.post.post_id in {"4", "5", "6", "7"} for p, _ in selected))
         self.refresh.return_value = 0
         self.step(posts)

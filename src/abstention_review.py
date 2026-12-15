@@ -121,7 +121,7 @@ def initialize(db):
         post TEXT PRIMARY KEY, first_reason TEXT, checked REAL, reviewer TEXT, judge TEXT, source_hash TEXT)""")
 
 
-def pending(db, posts, pace, now, horizon):
+def pending(db, posts, pace, now, horizon, *, width=LIMIT):
     """The old writer recorded only an outcome. Include those originals without resetting attempts."""
     limit = quota_rank.review_horizon(horizon)
     visible = {p.post.post_id: p for p in posts if rising_posts.fresh(p, now, limit)}
@@ -142,7 +142,8 @@ def pending(db, posts, pace, now, horizon):
         # Use the historical prior, current reach, age and leads independently of the disputed verdict.
         return quota_rank.score(visible[pid], pace[pid], now, horizon, fit, 0, 0, 0)["score"], pid
 
-    return [(visible[pid], reason) for pid, reason in sorted(rows, key=priority, reverse=True)[:LIMIT]]
+    count = max(0, min(16, width))
+    return [(visible[pid], reason) for pid, reason in sorted(rows, key=priority, reverse=True)[:count]]
 
 
 def reconsider(db, log, workers, candidates, model, end, horizon):

@@ -959,7 +959,9 @@ def _research_rounds(db, args, workers, selected, listed, pace, wide, policy, as
     yield from run((p, policy) for p in selected)
     if not wide or time.time() >= end:
         return
-    pending = abstention_review.pending(db, listed, pace, time.time(), horizon)
+    # Use idle research workers to clear outstanding second opinions after the main queue drains.
+    width = args.workers if expand and not selected else abstention_review.LIMIT
+    pending = abstention_review.pending(db, listed, pace, time.time(), horizon, width=width)
     if not pending or refresh(db, args.log, time.time()) <= 0:
         return
     leads = abstention_review.reconsider(db, args.log, workers, pending, model or args.model, end, horizon)
