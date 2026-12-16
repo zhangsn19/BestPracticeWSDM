@@ -37,8 +37,9 @@ class AgentPanelTests(TestCase):
         }
         self.context = dict(verdict="potentially_misleading", author_meaning="Unconditional eligibility",
                             reason="The venue lists a restriction.")
-        self.critic = dict(verdict="supported", decisive_evidence="passage 1", reason="The rule applies here.")
-        self.judge = dict(verdict="approve", reason="Visitors learn what they must bring.")
+        self.coverage = {"C1": dict(finding="supported", reference="C1.E1", reason="The rule applies here.")}
+        self.judge = dict(verdict="approve", central_claim="C1", reader_change="Residents also need a pass.",
+                          reason="Visitors learn what they must bring.")
         self.ask = self.enterContext(patch.object(panel, "get_grok_search_json_response"))
 
     def run_panel(self, *responses):
@@ -46,8 +47,8 @@ class AgentPanelTests(TestCase):
         self.ask.side_effect = responses
         return panel.review(self.post, self.note, self.audit, model="mock-model")
 
-    def test_three_requests_blind_context_independent_critic_and_exact_judgment(self):
-        self.assertEqual(self.run_panel(self.context, self.critic, self.judge), "approved")
+    def test_three_requests_blind_context_independent_coverage_and_exact_judgment(self):
+        self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "approved")
         self.assertEqual(self.ask.call_count, 3)
         requests = self.ask.call_args_list
         self.assertEqual([r.kwargs["search"] for r in requests], [True, False, False])
@@ -60,23 +61,25 @@ class AgentPanelTests(TestCase):
         self.assertEqual(set(original), {"post", "quoted_post", "in_reply_to_post"})
         self.assertNotIn(self.claim["wording"], requests[0].args[0])
         self.assertNotIn("venue.example", requests[0].args[0])
-        self.assertEqual(challenge, {"original": original, "note": self.note.note_text, "claims": [self.claim]})
-        self.assertEqual(decision, dict(challenge, context=self.context, critic=self.critic))
+        claims = {"C1": {"wording": self.claim["wording"], "evidence": {"C1.E1": self.claim["evidence"][0]}}}
+        self.assertEqual(challenge, {"original": original, "note": self.note.note_text, "claims": claims})
+        self.assertEqual(decision, dict(challenge, context=self.context, coverage=self.coverage))
         self.assertEqual(self.audit["agent_panel"], {
-            "context": self.context, "critic": self.critic, "judge": self.judge, "decision": "approved",
+            "context": self.context, "evidence": self.coverage, "judge": self.judge, "decision": "approved",
             "draft_hash": sha256(self.note.note_text.encode()).hexdigest(),
         })
 
     def test_clear_interpretation_or_evidence_veto_cannot_be_overridden(self):
         for role, verdict, count in (
             ("context", "accurate_in_context", 1), ("context", "no_factual_assertion", 1),
-            ("context", "unresolved", 1), ("critic", "scope_mismatch", 2),
-            ("critic", "unsupported", 2), ("critic", "unresolved", 2),
+            ("context", "unresolved", 1), ("evidence", "scope_mismatch", 2),
+            ("evidence", "unsupported", 2), ("evidence", "unresolved", 2),
             ("judge", "withhold", 3), ("judge", "unresolved", 3),
         ):
             with self.subTest(role=role, verdict=verdict):
-                votes = [self.context, self.critic, self.judge]
-                votes[count - 1] = dict(votes[count - 1], verdict=verdict)
+                votes = [self.context, self.coverage, self.judge]
+                votes[count - 1] = ({"C1": dict(self.coverage["C1"], finding=verdict)} if role == "evidence"
+                                    else dict(votes[count - 1], verdict=verdict))
                 self.assertEqual(self.run_panel(*votes), "withhold")
                 self.assertEqual(self.ask.call_count, count)
                 self.assertEqual(self.audit["reason"], "panel_" + role)
@@ -89,19 +92,57 @@ class AgentPanelTests(TestCase):
         barrier = Barrier(2, timeout=3)
 
         def vote(prompt, schema, **kwargs):
-            self.assertIsNot(schema, panel.JUDGE)
+            self.assertNotIn("central_claim", schema["properties"])
             barrier.wait()
-            return self.context if schema is panel.CONTEXT else dict(self.critic, verdict="unsupported")
+            return self.context if schema is panel.CONTEXT else {"C1": dict(self.coverage["C1"], finding="unsupported")}
 
         self.ask.side_effect = vote
         self.assertEqual(panel.review(self.post, self.note, self.audit, parallel=True), "withhold")
-        self.assertEqual(self.audit["reason"], "panel_critic")
+        self.assertEqual(self.audit["reason"], "panel_evidence")
         self.assertEqual(self.ask.call_count, 2)
 
+    def test_parallel_handoff_requires_both_reports_and_uses_exact_reference_options(self):
+        def respond(prompt, schema, **kwargs):
+            data = json.loads(prompt.split("\n")[-1])
+            if schema is panel.CONTEXT:
+                self.assertNotIn("note", data)
+                return self.context
+            if "central_claim" in schema["properties"]:
+                self.assertEqual(data["context"], self.context)
+                self.assertEqual(data["coverage"], self.coverage)
+                self.assertEqual(schema["properties"]["central_claim"]["enum"], ["C1", "none"])
+                return self.judge
+            self.assertNotIn("context", data)
+            self.assertEqual(schema["properties"]["C1"]["properties"]["reference"]["enum"], ["C1.E1", "none"])
+            return self.coverage
+
+        self.ask.side_effect = respond
+        self.assertEqual(panel.review(self.post, self.note, self.audit, parallel=True), "approved")
+        self.assertEqual(self.ask.call_count, 3)
+
     def test_explicit_veto_without_a_quote_is_final(self):
-        critic = dict(verdict="unsupported", decisive_evidence="", reason="No statement about entry.")
-        self.assertEqual(self.run_panel(self.context, critic, self.judge), "withhold")
+        coverage = {"C1": dict(finding="unsupported", reference="none", reason="No statement about entry.")}
+        self.assertEqual(self.run_panel(self.context, coverage, self.judge), "withhold")
         self.assertEqual(self.ask.call_count, 2)
+
+    def test_two_claims_cannot_share_an_unrelated_reference_or_skip_a_gap(self):
+        self.audit["claim_review"]["claims"].append({"wording": "The pass costs $5.", "evidence": [
+            {"source": "https://venue.example/rules", "location": "passage 2", "excerpt": "Passes cost $5."}]})
+        self.note.note_text = "Entry requires a pass. The pass costs $5. https://venue.example/rules"
+        complete = dict(self.coverage, C2=dict(finding="supported", reference="C2.E1", reason="Exact price."))
+        self.assertEqual(self.run_panel(self.context, complete, self.judge), "approved")
+        for bad in (self.coverage, dict(complete, C2=self.coverage["C1"]),
+                    dict(complete, C2=dict(complete["C2"], reference="none"))):
+            self.assertEqual(self.run_panel(self.context, bad, self.judge), "retry")
+            self.assertEqual(self.ask.call_count, 2)
+        gap = dict(complete, C2=dict(complete["C2"], finding="scope_mismatch"))
+        self.assertEqual(self.run_panel(self.context, gap, self.judge), "withhold")
+        self.assertEqual(self.audit["agent_panel"]["failed_claims"], ["C2"])
+        self.assertEqual(self.ask.call_count, 2)
+
+    def test_synthesis_needs_a_known_correction_and_reader_change(self):
+        for change in ({"central_claim": "C9"}, {"reader_change": " "}):
+            self.assertEqual(self.run_panel(self.context, self.coverage, dict(self.judge, **change)), "retry")
 
     def test_missing_or_failed_prior_verification_never_asks_model(self):
         for bad in (None, {}, {"verdict": "supported"}, dict(self.audit["claim_review"], claims=[]),
@@ -119,8 +160,8 @@ class AgentPanelTests(TestCase):
         for bad in (None, {}, {"verdict": "approve"}, dict(self.judge, reason=" "),
                     dict(self.judge, verdict=True), TimeoutError("SECRET_INPUT")):
             with self.subTest(bad=bad):
-                self.assertEqual(self.run_panel(self.context, self.critic, bad), "retry")
+                self.assertEqual(self.run_panel(self.context, self.coverage, bad), "retry")
                 self.assertEqual(self.audit["reason"], "panel_judge_error")
                 self.assertNotIn("SECRET_INPUT", str(self.audit))
                 self.assertNotIn("judge", self.audit["agent_panel"])
-                self.assertEqual(self.audit["agent_panel"]["critic"], self.critic)
+                self.assertEqual(self.audit["agent_panel"]["evidence"], self.coverage)
