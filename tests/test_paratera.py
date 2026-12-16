@@ -41,6 +41,7 @@ class GatewayTests(TestCase):
                     gateway.answer("test", "Claim", {"properties":{"decision":{}, "sources":{}}},
                                    images, True, actions, 10)
                     self.assertEqual([c.args[1] for c in chat.call_args_list], [expected, gateway.SEARCH, expected])
+                    self.assertEqual([c.args[3] for c in chat.call_args_list], [images, (), images])
                     self.assertEqual(actions, ["https://example.org/story"])
                     self.assertNotIn("dates", chat.call_args.args[2])
             finally:

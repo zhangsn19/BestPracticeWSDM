@@ -2,7 +2,7 @@
 import json
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from hashlib import sha256
 
@@ -136,19 +136,22 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget,
            alternate=len(revisit.intersection(selected)), available_alternate=len(revisit.intersection(visible)))
     with ThreadPoolExecutor(max_workers=width) as pool:
+        def review(draft):
+            return pool.submit(check, visible[draft.note.post_id], draft,
+                               args.public_scope_publisher or (), model, policy)
+        checks = [(d, review(d)) for d in saved if d.note.post_id in visible]
         if not saved:
-            futures = [pool.submit(research, assess, visible[pid], args.log, policy, model, pid in revisit) for pid in selected]
-            for future in futures:
+            futures = [pool.submit(research, assess, visible[pid], args.log, policy, model, pid in revisit)
+                       for pid in selected]
+            for future in as_completed(futures):
                 try:
                     draft = future.result()
-                    if selection.scored(draft):
-                        saved.append(draft)
+                    if selection.scored(draft) and draft.note.post_id in visible:
+                        checks.append((draft, review(draft)))
                 except Exception as exc:
                     record(args.log,event="ranked_draft_error",error=type(exc).__name__)
-        saved.sort(key=lambda d:d.score,reverse=True)
-        record(args.log,event="ranked_shortlist",scores=[d.score for d in saved])
-        checks = [(d,pool.submit(check,visible[d.note.post_id],d,args.public_scope_publisher or (),model,policy))
-                  for d in saved if d.note.post_id in visible]
+        checks.sort(key=lambda pair: pair[0].score, reverse=True)
+        record(args.log,event="ranked_shortlist",scores=[d.score for d, _ in checks])
         for d, future in checks:
             pid = d.note.post_id
             if budget <= 0 or time.time() >= end:
