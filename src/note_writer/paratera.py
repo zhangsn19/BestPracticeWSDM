@@ -330,8 +330,10 @@ def answer(key, prompt, schema, images, search, actions, timeout):
             # Reframe the search around a different checkable fact, never use the plan as evidence.
             planner = "GLM-4.5V" if images else "GLM-5.1"
             metrics["planner"] = planner
-            strategy = ("Use just two or three key terms in English, a specific name and event, "
-                        "without dates or operators. " if os.getenv("NOTE_BROAD_NEWS") == "1"
+            strategy = ("Use the original post's language, a named person/place and the central event. "
+                        "Give a natural short query, 5 to 10 meaningful words, with no date or operators. "
+                        "Try an alternative angle such as the named person, claim wording, location or "
+                        "organization. " if os.getenv("NOTE_BROAD_NEWS") == "1"
                         else "Use 3 to 6 distinctive keywords in the post language including relevant dates. ")
             plan = complete(planner, strategy + "Plan a fresh fact check. Identify the exact "
                             "claim and give keywords for a dated primary source or independent "

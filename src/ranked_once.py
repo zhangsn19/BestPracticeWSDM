@@ -112,13 +112,12 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     if os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
         db.execute("CREATE TABLE IF NOT EXISTS ranked_evidence_retry(post TEXT PRIMARY KEY, checked REAL)")
         done = {row[0] for row in db.execute("SELECT post FROM ranked_evidence_retry")}
-        if os.getenv("NOTE_NEWS_LOOKUP") == "1":
-            db.execute("CREATE TABLE IF NOT EXISTS ranked_news_retry(post TEXT PRIMARY KEY, checked REAL)")
-            news_done = {row[0] for row in db.execute("SELECT post FROM ranked_news_retry")}
-            empty = {row.get("post_id") for row in q.read_events(args.log)
-                     if row.get("event") == "alternate_research" and row.get("pages_read") == 0}
-            done = (done - empty) | news_done
-        revisit = (attempted - done) & evidence_candidates(args.log)
+        # A wider retry pass can revisit earlier abstentions. The selection history
+        # still prevents concurrent duplicate work, while a separate round table
+        # bounds this recovery pass to one additional attempt per post.
+        db.execute("CREATE TABLE IF NOT EXISTS ranked_evidence_retry_wide(post TEXT PRIMARY KEY, checked REAL)")
+        wide_done = {row[0] for row in db.execute("SELECT post FROM ranked_evidence_retry_wide")}
+        revisit = (attempted - done - wide_done) & evidence_candidates(args.log)
     recovery = set()
     if os.getenv("NOTE_BROAD_NEWS") == "1" and os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
         db.execute("CREATE TABLE IF NOT EXISTS ranked_broad_retry(post TEXT PRIMARY KEY, checked REAL)")
@@ -156,9 +155,8 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
             db.executemany("INSERT OR IGNORE INTO ranked_broad_retry VALUES(?,?)",
                            [(pid, now) for pid in selected if pid in recovery])
         if revisit:
-            if os.getenv("NOTE_NEWS_LOOKUP") == "1":
-                db.executemany("INSERT OR IGNORE INTO ranked_news_retry VALUES(?,?)",
-                               [(pid, now) for pid in selected if pid in revisit])
+            db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry_wide VALUES(?,?)",
+                           [(pid, now) for pid in selected if pid in revisit])
             db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry VALUES(?,?)",
                            [(pid, now) for pid in selected if pid in revisit])
         if retries and os.getenv("NOTE_WATCH_QUOTA") == "1":
