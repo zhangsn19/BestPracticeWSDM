@@ -65,6 +65,18 @@ SOURCE_RECORD_SCHEMA = {
 }
 
 
+CORRECTION_TEST = (
+    "Answer the disputed fact in the Note itself. Assume the post's factual impression is true. "
+    "Could the cited observations still hold? If so, identify the precise missing qualification "
+    "that changes the inference, or treat the material as background. For a disputed event or "
+    "change of status, require a record that addresses that event or establishes the relevant "
+    "state at the disputed time. An earlier observation, open-ended profile range or absence of "
+    "an update cannot rule out a subsequent change. A later report may document an earlier event. "
+    "For standing rules and regular schedules with no disputed change, an applicable rule can "
+    "resolve the claim even without an explicit date. "
+)
+
+
 def draft_from_sources(research_input, images, research_model=None, *, prior_urls=(), citation_trace=None,
                        original=None):
     prompt = (
@@ -73,6 +85,7 @@ def draft_from_sources(research_input, images, research_model=None, *, prior_url
         "materially changes what a reader would believe. Distinguish quoted assertions, opinion, "
         "humor and a question from a claim endorsed by the author. Verify dates and identity. "
         "If there are multiple assertions, check the most consequential ones separately in context. "
+        + CORRECTION_TEST +
         "Choose a single material discrepancy and preserve qualifications. Do not generalize it to the "
         "whole post or infer an unconditional promise from a conditional example. "
         "Read headings with their items. Test whether the stated facts alone imply the outcome. "
@@ -117,6 +130,7 @@ def draft_from_sources(research_input, images, research_model=None, *, prior_url
         return {"decision": NOT_ENOUGH_EVIDENCE}
     record = dict(record, sources=sources)
     compose = (
+        CORRECTION_TEST +
         "Write a neutral X Community Note from this research record. Lead with the sourced "
         "fact that corrects the author's claim or supplies necessary missing context. Preserve "
         "attribution, time and uncertainty. Use the original post's language. Start with a named subject "
@@ -266,6 +280,7 @@ write an ironclad community note, then your decision should be \
 
 Write in the neutral third person. Attribute statements to their source, distinguishing what a named source said from what can be independently established. Never copy a source's first-person voice, apology, sign-off or handle. Restrict the note to the verifiable point that changes how readers interpret the post. Avoid theological, political, moral and legal interpretation, narrative extras and blanket judgments when the necessary correction is a narrow fact. State when the source made the statement if the timeline is material.\
 
+{CORRECTION_TEST}
 Before writing, identify the misleading premise in the original and the specific passage, table row, PDF page or verified image that corrects it. Bind each factual clause to a URL the reader will see. Check the date, population, version and speaker in that passage. An unrelated true fact or a second article repeating the same unsourced claim cannot supply the missing premise. Omit any unsupported clause and recheck whether the remaining correction helps a reader.
 
 If you are writing a note, don't preface it with anything like "Community Note:". Just write the note.

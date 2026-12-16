@@ -84,9 +84,11 @@ class AutomaticFinalReviewTests(TestCase):
         self.verify.side_effect = verified
         self.panel.side_effect = self.run_panel
         replies = [
-            {"verdict": "potentially_misleading", "author_meaning": "Closed all Sunday", "reason": "Wrong hours"},
-            {"C1": {"finding": "supported", "reference": "C1.E1", "reason": "Same museum"}},
+            {"verdict": "potentially_misleading", "author_meaning": "Closed all Sunday", "target_kind": "standing_rule", "reason": "Wrong hours"},
+            {"C1": {"finding": "supported", "reference": "C1.E1", "reason": "Same museum",
+                    "relation": "direct", "record_kind": "standing_rule", "timing": "established", "note_span": "opens at noon on Sundays"}},
             {"verdict": "approve", "central_claim": "C1", "reader_change": "Sunday access is possible.",
+             "effect": "refutes", "surviving_scenario": "none", "note_span": "opens at noon on Sundays",
              "reason": "Corrects the published hours"},
         ]
         with patch.object(review.agent_panel, "get_grok_search_json_response", side_effect=replies) as ask:

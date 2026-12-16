@@ -1,13 +1,14 @@
 """Cooperative context and evidence reviews, followed by one synthesis of the exact draft."""
 
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from hashlib import sha256
 
 from note_writer.citation_support import STRING, object_schema
 from note_writer.llm_util import get_grok_search_json_response
-from note_writer.write_note import attached_images
+from note_writer.write_note import CORRECTION_TEST, attached_images
 
 
 def _schema(verdicts, *fields):
@@ -19,13 +20,23 @@ def _schema(verdicts, *fields):
 
 CONTEXT = _schema(
     ["potentially_misleading", "accurate_in_context", "no_factual_assertion", "unresolved"],
-    "author_meaning", "reason",
+    "author_meaning", "reason", "target_kind",
 )
+
+
+CONTEXT["properties"]["target_kind"] = {"type": "string", "enum": ["event", "standing_rule", "other"]}
+
+RELATIONS = ["direct", "qualification", "background", "proxy", "unresolved"]
+TIMING = ["established", "time_independent", "gap"]
 
 
 def synthesis_schema(claims):
     fields = _schema(["approve", "withhold", "unresolved"], "reader_change", "reason")["properties"]
-    return object_schema({**fields, "central_claim": {"type": "string", "enum": [*claims, "none"]}})
+    return object_schema({
+        **fields, "central_claim": {"type": "string", "enum": [*claims, "none"]},
+        "note_span": STRING, "surviving_scenario": STRING,
+        "effect": {"type": "string", "enum": ["refutes", "qualifies", "unchanged", "uncertain"]},
+    })
 
 
 def evidence_schema(claims):
@@ -34,6 +45,12 @@ def evidence_schema(claims):
         refs = list(claim["evidence"])
         checks[key] = object_schema({
             "finding": {"type": "string", "enum": ["supported", "scope_mismatch", "unsupported", "unresolved"]},
+            "note_span": STRING,
+            "relation": {"type": "string", "enum": RELATIONS},
+            "record_kind": {"type": "string", "enum": [
+                "event_record", "dated_observation", "standing_rule", "open_interval", "other",
+            ]},
+            "timing": {"type": "string", "enum": TIMING},
             "reference": {"type": "string", "enum": [*refs, "none"]},
             "reason": STRING,
         })
@@ -45,6 +62,10 @@ INSTRUCTIONS = (
     "A preview cannot establish motion, speech or intent. Explain your finding briefly. "
 )
 CONTEXT_TASK = (
+    "Separate subjective rankings from the factual events they presuppose. An opinion about "
+    "an occurrence can assert that the occurrence took place. Check that premise in context. "
+    "Classify the disputed assertion itself as event for an occurrence or change of state, "
+    "standing_rule for general conditions or schedules, other otherwise. "
     "Read the original post in its language, with its quote, reply and attachments. Describe the "
     "strongest fair reading of what the author personally asserts. Check contemporary records for "
     "counterevidence. Consider the exact posting time, especially scores during a live event versus "
@@ -54,6 +75,18 @@ CONTEXT_TASK = (
     "A missing qualification can matter even if the literal words are true. Explain the specific risk."
 )
 EVIDENCE_TASK = (
+    CORRECTION_TEST +
+    "Classify the cited excerpt itself in record_kind before assessing relevance. Use open_interval "
+    "for an ongoing range without a fixed end, event_record for an explicit account or denial of the "
+    "specific occurrence, dated_observation for a time-anchored observation, standing_rule for standing "
+    "requirements or schedules, other otherwise. A standing requirement with no disputed change "
+    "can establish an ordinary rule without a date. An open interval is never a dated observation. "
+    "Copy the complete corresponding clause verbatim from the Note into note_span, without URLs. "
+    "Independently classify each clause against the original. A supported fact may be background. "
+    "Use direct for a fact answering the disputed predicate, qualification for a material limit, "
+    "proxy for a different indicator and unresolved for unclear relevance. For timing use established "
+    "only if the mapped evidence covers the disputed time, time_independent only if timing cannot "
+    "change the inference, and gap otherwise. Explain the temporal basis in reason. "
     "Prepare a coverage report for the editor using only the original, draft and mapped excerpts. "
     "For EACH claim ID report whether its own passages support the exact wording. Identify its "
     "decisive reference ID, or use none for a gap. Explain which qualifications must be preserved. "
@@ -69,8 +102,16 @@ EVIDENCE_TASK = (
     "of how many entities meet it. Use supported only for the exact correction in context."
 )
 JUDGE_TASK = (
+    CORRECTION_TEST +
+    "In surviving_scenario give the strongest plausible way the misleading impression survives "
+    "the actual observations, or exactly none if ruled out. For qualifications test the misleading "
+    "implication, even if the literal text remains true. Copy the decisive clause verbatim from "
+    "the Note into note_span, excluding links. Do not supply a stronger conclusion yourself. "
+    "Select refutes for a contradiction, qualifies for a material restriction, unchanged if the "
+    "misleading impression survives or uncertain for a gap. "
     "Synthesize the context reader's interpretation and the evidence coverage report. "
     "Decide whether this exact Note would materially improve readers' understanding of the original. "
+    "Choose only from decisive_claims. "
     "For approval, identify the central correction by its claim ID in central_claim and describe "
     "the specific change in a reader's understanding in reader_change. Use none if no claim applies. "
     "A supported side detail "
@@ -113,13 +154,25 @@ def _coverage(case, images, model):
         fields = schema["properties"][key]["properties"]
         if (not isinstance(report, dict) or set(report) != set(fields)
                 or not all(isinstance(v, str) for v in report.values())
-                or report["finding"] not in fields["finding"]["enum"]
-                or report["reference"] not in fields["reference"]["enum"]):
+                or any(report[k] not in fields[k]["enum"] for k in ("finding", "reference", "relation", "timing", "record_kind"))):
             raise ValueError("Invalid evidence report")
         if report["finding"] == "supported" and (
-                report["reference"] == "none" or not report["reason"].strip()):
+                report["reference"] == "none" or not report["reason"].strip() or not report["note_span"].strip()):
             raise ValueError("Approval missing source or reason")
     return reports
+
+
+def _answers_target(kind, check, claim):
+    if check["relation"] not in ("direct", "qualification") or check["timing"] == "gap":
+        return False
+    if kind != "event":
+        return True
+    # A reviewer may infer an event from a profile range even after being asked
+    # to check timing. Require evidence about the occurrence itself.
+    if check["record_kind"] not in ("event_record", "dated_observation") or check["timing"] != "established":
+        return False
+    excerpt = claim["evidence"][check["reference"]]["excerpt"].strip()
+    return not re.search(r"(?i)\b\d{4}\s*[-–—]\s*(?:present|current|ongoing|now|至今)?[.\s|*]*$", excerpt)
 
 
 def _mapped(claims):
@@ -168,15 +221,24 @@ def review(post, note, audit, *, model=None, parallel=False):
             context = panel[role] = _ask(CONTEXT_TASK, CONTEXT, original, images, model, search=True)
             if context["verdict"] != "potentially_misleading":
                 return finish("withhold", "panel_context")
+            if context["target_kind"] not in CONTEXT["properties"]["target_kind"]["enum"]:
+                raise ValueError("Unknown target kind")
             role = "evidence"
             coverage = panel[role] = pending.result() if pending else _coverage(case, images, model)
         gaps = [key for key, check in coverage.items() if check["finding"] != "supported"]
         if gaps:
             panel["failed_claims"] = gaps
             return finish("withhold", "panel_evidence")
+        relevant = [key for key, check in coverage.items() if check["relation"] in ("direct", "qualification")]
+        if not relevant:
+            return finish("withhold", "panel_no_correction")
+        decisive = [key for key in relevant if _answers_target(context["target_kind"], coverage[key], claims[key])]
+        panel["decisive_claims"] = decisive
+        if not decisive:
+            return finish("withhold", "panel_time_gap")
         role = "judge"
         decision = panel[role] = _ask(JUDGE_TASK, synthesis_schema(claims),
-                                     dict(case, context=context, coverage=coverage), images, model)
+                                     dict(case, context=context, coverage=coverage, decisive_claims=decisive), images, model)
         if decision["verdict"] == "approve" and decision["central_claim"] not in claims:
             raise ValueError("Missing central correction")
     except Exception as exc:
@@ -184,4 +246,14 @@ def review(post, note, audit, *, model=None, parallel=False):
         return finish("retry", f"panel_{role}_error")
     if decision["verdict"] != "approve":
         return finish("withhold", "panel_judge")
+    key = decision["central_claim"]
+    if key not in decisive:
+        return finish("withhold", "panel_indirect_claim")
+    if decision["effect"] not in ("refutes", "qualifies") or decision["surviving_scenario"].strip() != "none":
+        return finish("withhold", "panel_unresolved_premise")
+    span = decision["note_span"].strip()
+    prose = re.sub(r"https?://\S+", "", note.note_text)
+    clause = coverage[key]["note_span"].strip()
+    if clause not in prose or span not in prose or not (span in clause or clause in span):
+        return finish("withhold", "panel_missing_span")
     return finish("approved")

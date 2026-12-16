@@ -35,10 +35,12 @@ class AgentPanelTests(TestCase):
             "claim_review": {"verdict": "supported", "subject_match": "established", "claims": [self.claim]},
             "score": "PRIVATE_SCORE", "cited_finding": "WRITER_HINT",
         }
-        self.context = dict(verdict="potentially_misleading", author_meaning="Unconditional eligibility",
+        self.context = dict(verdict="potentially_misleading", author_meaning="Unconditional eligibility", target_kind="standing_rule",
                             reason="The venue lists a restriction.")
-        self.coverage = {"C1": dict(finding="supported", reference="C1.E1", reason="The rule applies here.")}
+        self.coverage = {"C1": dict(finding="supported", reference="C1.E1", reason="The rule applies here.",
+                                    relation="qualification", record_kind="standing_rule", timing="established", note_span=self.claim["wording"])}
         self.judge = dict(verdict="approve", central_claim="C1", reader_change="Residents also need a pass.",
+                          effect="qualifies", surviving_scenario="none", note_span=self.claim["wording"],
                           reason="Visitors learn what they must bring.")
         self.ask = self.enterContext(patch.object(panel, "get_grok_search_json_response"))
 
@@ -63,9 +65,9 @@ class AgentPanelTests(TestCase):
         self.assertNotIn("venue.example", requests[0].args[0])
         claims = {"C1": {"wording": self.claim["wording"], "evidence": {"C1.E1": self.claim["evidence"][0]}}}
         self.assertEqual(challenge, {"original": original, "note": self.note.note_text, "claims": claims})
-        self.assertEqual(decision, dict(challenge, context=self.context, coverage=self.coverage))
+        self.assertEqual(decision, dict(challenge, context=self.context, coverage=self.coverage, decisive_claims=["C1"]))
         self.assertEqual(self.audit["agent_panel"], {
-            "context": self.context, "evidence": self.coverage, "judge": self.judge, "decision": "approved",
+            "decisive_claims": ["C1"], "context": self.context, "evidence": self.coverage, "judge": self.judge, "decision": "approved",
             "draft_hash": sha256(self.note.note_text.encode()).hexdigest(),
         })
 
@@ -121,7 +123,7 @@ class AgentPanelTests(TestCase):
         self.assertEqual(self.ask.call_count, 3)
 
     def test_explicit_veto_without_a_quote_is_final(self):
-        coverage = {"C1": dict(finding="unsupported", reference="none", reason="No statement about entry.")}
+        coverage = {"C1": dict(self.coverage["C1"], finding="unsupported", reference="none", reason="No statement about entry.")}
         self.assertEqual(self.run_panel(self.context, coverage, self.judge), "withhold")
         self.assertEqual(self.ask.call_count, 2)
 
@@ -129,8 +131,12 @@ class AgentPanelTests(TestCase):
         self.audit["claim_review"]["claims"].append({"wording": "The pass costs $5.", "evidence": [
             {"source": "https://venue.example/rules", "location": "passage 2", "excerpt": "Passes cost $5."}]})
         self.note.note_text = "Entry requires a pass. The pass costs $5. https://venue.example/rules"
-        complete = dict(self.coverage, C2=dict(finding="supported", reference="C2.E1", reason="Exact price."))
+        complete = dict(self.coverage, C2=dict(self.coverage["C1"], reference="C2.E1", reason="Exact price.",
+                                                relation="background", note_span="The pass costs $5."))
         self.assertEqual(self.run_panel(self.context, complete, self.judge), "approved")
+        self.assertEqual(self.run_panel(self.context, complete, dict(
+            self.judge, central_claim="C2", note_span="The pass costs $5.")), "withhold")
+        self.assertEqual(self.audit["reason"], "panel_indirect_claim")
         for bad in (self.coverage, dict(complete, C2=self.coverage["C1"]),
                     dict(complete, C2=dict(complete["C2"], reference="none"))):
             self.assertEqual(self.run_panel(self.context, bad, self.judge), "retry")
@@ -139,6 +145,54 @@ class AgentPanelTests(TestCase):
         self.assertEqual(self.run_panel(self.context, gap, self.judge), "withhold")
         self.assertEqual(self.audit["agent_panel"]["failed_claims"], ["C2"])
         self.assertEqual(self.ask.call_count, 2)
+
+    def test_true_history_cannot_resolve_a_new_event(self):
+        self.post.post.text = "The performer died yesterday."
+        self.note.note_text = "Born in 1958. Active since 1979. https://example.org/profile"
+        self.context["target_kind"] = "event"
+        self.context["author_meaning"] = "The performer died yesterday."
+        self.audit["claim_review"]["claims"] = [
+            dict(wording=wording, evidence=[dict(source="https://example.org/profile",
+                                                location="profile", excerpt=excerpt)])
+            for wording, excerpt in [("Born in 1958.", "Born 1958"), ("Active since 1979.", "1979–present")]
+        ]
+        coverage = {
+            "C1": dict(self.coverage["C1"], relation="background", timing="time_independent",
+                       note_span="Born in 1958.", reason="Birth year only."),
+            "C2": dict(self.coverage["C1"], reference="C2.E1", relation="proxy", timing="gap",
+                       note_span="Active since 1979.", reason="Undated range could be stale."),
+        }
+        for relation, expected in [("proxy", "panel_no_correction"), ("direct", "panel_time_gap")]:
+            coverage["C2"]["relation"] = relation
+            self.assertEqual(self.run_panel(self.context, coverage, self.judge), "withhold")
+            self.assertEqual(self.ask.call_count, 2)
+            self.assertEqual(self.audit["reason"], expected)
+
+        # Even a confident misclassification cannot turn an undated range into an event.
+        coverage["C2"].update(record_kind="dated_observation", timing="established")
+        self.assertEqual(self.run_panel(self.context, coverage, self.judge), "withhold")
+        self.assertEqual(self.audit["reason"], "panel_time_gap")
+
+    def test_event_with_direct_source_can_pass(self):
+        self.post.post.text = "The venue cancelled the show."
+        self.context.update(target_kind="event", author_meaning="The show was cancelled.")
+        self.note.note_text = "The show went ahead. https://venue.example/archive"
+        self.claim.update(wording="The show went ahead.")
+        self.claim["evidence"][0].update(excerpt="The show went ahead.", source="https://venue.example/archive")
+        self.coverage["C1"].update(record_kind="event_record", relation="direct", note_span=self.claim["wording"])
+        self.judge.update(effect="refutes", note_span=self.claim["wording"], reader_change="It took place.")
+        self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "approved")
+
+    def test_approval_cannot_add_missing_conclusions_or_ignore_a_surviving_premise(self):
+        for changes, expected in [
+            ({"note_span": "The venue is closed."}, "panel_missing_span"),
+            ({"note_span": "https://venue.example/rules"}, "panel_missing_span"),
+            ({"effect": "unchanged"}, "panel_unresolved_premise"),
+            ({"surviving_scenario": "Every resident is automatically issued a pass."}, "panel_unresolved_premise"),
+        ]:
+            with self.subTest(changes=changes):
+                self.assertEqual(self.run_panel(self.context, self.coverage, dict(self.judge, **changes)), "withhold")
+                self.assertEqual(self.audit["reason"], expected)
 
     def test_synthesis_needs_a_known_correction_and_reader_change(self):
         for change in ({"central_claim": "C9"}, {"reader_change": " "}):
