@@ -7,8 +7,8 @@ from dataclasses import replace
 from hashlib import sha256
 
 import public_quota as q
+import public_rank
 import quota_selection as selection
-import rising_posts
 import rsi
 from data_models import ProposedMisleadingNote
 from draft import Draft, QuotaReview
@@ -134,8 +134,9 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
         revisit.update(recovery & unresolved)
         retries.update(recovery - unresolved)
     seen = (attempted - retries - revisit) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
-    visible = {p.post.post_id:p for p in posts if p.post.post_id not in seen
-               and selection.intact(p) and rising_posts.fresh(p, now, horizon)}
+    # Every unsubmitted, in-quota post remains rankable. Age, lead availability,
+    # and missing context lower priority smoothly instead of deleting candidates.
+    visible = {p.post.post_id:p for p in posts if p.post.post_id not in seen}
     if not visible:
         return 0
     model = args.public_quota_model or args.model
@@ -145,11 +146,16 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     def priority(p):
         links, hints = request_leads(p)
         age = (now - p.post.created_at.timestamp()) / 3600
-        return (age < 48, bool(links), bool(hints), -age)
+        return public_rank.priority(
+            age_hours=age, has_source_lead=bool(links),
+            has_reader_hint=bool(hints), context_complete=selection.intact(p),
+            early_growth=bool(getattr(p, "growth_rate", 0)))
     width = min(16, max(1, args.workers))
     saved = previews(args.log, {k:v for k,v in visible.items() if k not in revisit})[:width]
     selected = list(dict.fromkeys(d.note.post_id for d in saved)) if saved else [
         p.post.post_id for p in sorted(visible.values(),key=priority,reverse=True)[:width]]
+    record(args.log, event="public_candidate_priorities",
+           items=[{"post_id": pid, "priority": priority(visible[pid])} for pid in selected])
     with db:
         if recovery:
             db.executemany("INSERT OR IGNORE INTO ranked_broad_retry VALUES(?,?)",
@@ -198,8 +204,6 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
                 continue
             draft, route, checked = result
             item = visible[pid]
-            if not rising_posts.fresh(item,time.time(),horizon):
-                continue
             with db:
                 db.execute("INSERT OR IGNORE INTO public_quota_candidates(post,level) VALUES(?,0)",(pid,))
                 db.execute("""UPDATE public_quota_candidates SET score=?,verified=?,scored_digest=?,
