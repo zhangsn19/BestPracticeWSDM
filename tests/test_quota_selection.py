@@ -20,6 +20,24 @@ from note_writer import citation_support as support
 from note_writer.write_note import NO_NOTE_NEEDED
 
 
+class SoftRankTests(TestCase):
+    def test_priority_is_continuous_and_older_posts_remain_rankable(self):
+        import public_rank
+        fresh = public_rank.priority(age_hours=1, has_source_lead=True, has_reader_hint=True,
+                                     context_complete=True)
+        old = public_rank.priority(age_hours=96, has_source_lead=False, has_reader_hint=False,
+                                   context_complete=False)
+        self.assertGreater(fresh, old)
+        self.assertGreaterEqual(old, 0)
+        self.assertLessEqual(fresh, 1)
+
+    def test_evidence_signals_affect_rank_without_becoming_a_probability_claim(self):
+        import public_rank
+        supported = public_rank.draft_priority(70, 1, 1, True, True, True)
+        weak = public_rank.draft_priority(-40, 0, 0, False, False, False)
+        self.assertGreater(supported, weak)
+
+
 URL = "https://agency.example/eligibility"
 RULE = "A pass requires a mobility award."
 # Only the two X scores are from the December 13 case. The missing drafts are not reconstructed.
