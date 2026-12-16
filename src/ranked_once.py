@@ -1,5 +1,6 @@
 """Opt-in, one-pass session. No rewrites, debate, or repeated scoring."""
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -45,7 +46,7 @@ def check(post, draft, hosts, model, policy):
             or not 0 < len(URL_PATTERN.sub("", note.note_text).strip()) <= 280):
         return None
     audit = {}
-    route = q.verify_positive(post, note, hosts, model=model, audit=audit, final=False)
+    route = q.verify_positive(post, note, hosts, model=model, audit=audit, final=True)
     if not (route and audit.get("supported") is True and audit.get("all_citations_checked") is True
             and audit.get("relation") in selection.DIRECT):
         return None
@@ -53,11 +54,32 @@ def check(post, draft, hosts, model, policy):
     return replace(draft, quota_review=review, all_citations_opened=True), route, time.monotonic()
 
 
+def retryable(log):
+    """Retry transient failures once. Never re-open an evidence rejection."""
+    latest = {}
+    for row in q.read_events(log):
+        event, pid = row.get("event"), row.get("post_id")
+        if event == "draft_attempt" and row.get("mode") == "public":
+            latest[pid] = row.get("outcome") == "error" and row.get("error_stage") in {
+                f"Research failed ({name})" for name in ("RuntimeError", "ReadTimeout", "SchemaMismatch", "JSONDecodeError")
+            }
+        elif event == "ranked_check_error":
+            latest[pid] = row.get("error") in {"ReadTimeout", "SchemaMismatch", "JSONDecodeError"}
+        elif event in {"ranked_check", "submitted", "evaluation_error", "submission_error"}:
+            latest[pid] = False
+    return {pid for pid, allowed in latest.items() if allowed}
+
+
 def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon):
     now = time.time()
     db.execute("CREATE TABLE IF NOT EXISTS ranked_once_attempt(post TEXT PRIMARY KEY, checked REAL)")
-    seen = {row[0] for row in db.execute("""SELECT post FROM submissions WHERE mode='public'
-        UNION SELECT post FROM ranked_once_attempt""")}
+    attempted = {row[0] for row in db.execute("SELECT post FROM ranked_once_attempt")}
+    retries = set()
+    if os.getenv("NOTE_WATCH_QUOTA") == "1":
+        db.execute("CREATE TABLE IF NOT EXISTS ranked_once_retry(post TEXT PRIMARY KEY, checked REAL)")
+        retried = {row[0] for row in db.execute("SELECT post FROM ranked_once_retry")}
+        retries = (attempted - retried) & retryable(args.log)
+    seen = (attempted - retries) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
     visible = {p.post.post_id:p for p in posts if p.post.post_id not in seen
                and selection.intact(p) and rising_posts.fresh(p, now, horizon)}
     if not visible:
@@ -75,6 +97,9 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     selected = list(dict.fromkeys(d.note.post_id for d in saved)) if saved else [
         p.post.post_id for p in sorted(visible.values(),key=priority,reverse=True)[:width]]
     with db:
+        if retries:
+            db.executemany("INSERT OR IGNORE INTO ranked_once_retry VALUES(?,?)",
+                           [(pid, now) for pid in selected if pid in retries])
         db.executemany("INSERT OR IGNORE INTO ranked_once_attempt VALUES(?,?)", [(pid,now) for pid in selected])
     record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget)
     with ThreadPoolExecutor(max_workers=width) as pool:

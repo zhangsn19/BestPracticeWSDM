@@ -2443,7 +2443,11 @@ def run_public_session(db, args):
     feed_at = growth_due = None
     ineligible = set()
     try:
-        for number in range(1, 21):
+        watch = (os.getenv("NOTE_WATCH_QUOTA") == "1" and os.getenv("NOTE_RANKED_ONCE") == "1"
+                 and getattr(args, "public_expand_review", False) and initial > 0)
+        number = 0
+        while watch or number < 20:
+            number += 1
             now = time.time()
             if now >= END or now < setting(db, "submit_after_public", 0):
                 reason = "closed_or_cooldown"
@@ -2493,6 +2497,12 @@ def run_public_session(db, args):
                     wait = max(0, growth_due - time.time())
                     record(args.log, event="public_growth_wait", seconds=round(wait, 1))
                     time.sleep(wait)
+                    feed_at = growth_due = None
+                    continue
+                if watch:
+                    delay = min(300, max(0, END - time.time()))
+                    record(args.log, event="public_feed_wait", seconds=delay, remaining=budget)
+                    time.sleep(delay)
                     feed_at = growth_due = None
                     continue
                 reason = "pool_exhausted"

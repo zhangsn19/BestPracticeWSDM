@@ -33,6 +33,34 @@ class SessionTests(unittest.TestCase):
         return SimpleNamespace(post=SimpleNamespace(post_id=pid, impression_count=400,
                                created_at=datetime.fromtimestamp(self.now - age, UTC)))
 
+    def test_watch_refreshes_empty_feed_and_stops_on_quota(self):
+        self.args.public_expand_review = True
+        self.args.public_session_cap = 2
+        self.quota.side_effect = [
+            {"can_write_notes": True, "remaining_quota": n} for n in (2, 2, 0, 0)
+        ]
+        with patch.dict("os.environ", NOTE_WATCH_QUOTA="1", NOTE_RANKED_ONCE="1"), \
+             patch("compete.time.sleep") as sleep, patch("public_quota.step", return_value=0):
+            compete.run_public_session(self.db, self.args)
+        self.assertEqual(self.pages.call_count, 2)
+        self.assertEqual(sleep.call_count, 2)
+        sleep.assert_called_with(300)
+        self.send.assert_not_called()
+
+    def test_retry_only_transient_failures(self):
+        import ranked_once
+        rows = [
+            dict(event="draft_attempt", mode="public", post_id=pid, outcome="error",
+                 error_stage="Research failed (ReadTimeout)") for pid in ("1", "2")
+        ]
+        rows.extend([
+            dict(event="ranked_check", post_id="2", passed=False),
+            dict(event="ranked_check_error", post_id="3", error="SchemaMismatch"),
+            dict(event="draft_attempt", mode="public", post_id="4", outcome="NO NOTE NEEDED"),
+        ])
+        with patch("public_quota.read_events", return_value=rows):
+            self.assertEqual(ranked_once.retryable(self.args.log), {"1", "3"})
+
     def test_zero_or_unavailable_quota_stops_before_research(self):
         self.quota.return_value["remaining_quota"] = 0
         compete.run_public_session(self.db, self.args)
