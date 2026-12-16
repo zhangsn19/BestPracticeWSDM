@@ -293,6 +293,20 @@ class WriterSmokeTest(TestCase):
         prompts = [call.args[0] for call in self.search.call_args_list]
         self.assertEqual(["fictional reader observation" in p for p in prompts], [False, False, True, False])
 
+    def test_request_sources_hidden_from_independent_verification(self):
+        self.post.note_request_suggestions = [{"suggestion": "Check holiday hours",
+                                               "source_link": "https://x.com/city/status/22"}]
+        self.post.suggested_source_links_with_counts = [{"url": "https://example.org/lead", "count": "878787"}]
+        self.search.side_effect = [self.draft, {"supported": True}]
+        result = research_post_and_write_note(self.post, use_request_suggestions=True)
+        first, verify = [call.args[0] for call in self.search.call_args_list]
+        for term in ("Check holiday hours", "https://x.com/city/status/22", "https://example.org/lead"):
+            self.assertIn(term, first)
+            self.assertNotIn(term, verify)
+            self.assertNotIn(term, result.context_description)
+        self.assertNotIn("878787", first)
+        self.assertIn("https://example.org/calendar", verify)
+
     def test_visual_trial_checks_same_scoped_media_in_both_passes(self):
         photo = "https://pbs.twimg.com/media/example"
         poster = "https://pbs.twimg.com/ext_tw_video_thumb/example"

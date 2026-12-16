@@ -2,10 +2,36 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
-from note_writer.reader_sources import fetch_excerpt, suggested_posts
+from note_writer.reader_sources import fetch_excerpt, request_leads, suggested_posts
 
 
 class ReaderSourceTests(TestCase):
+    def test_merge_and_keep_reason_with_source_without_vote_counts(self):
+        context = SimpleNamespace(post=SimpleNamespace(post_id="1"), quoted_post=None, in_reply_to_post=None,
+            suggested_source_links_with_counts=[
+                {"url": "https://x.com/u/status/1/photo/1", "count": "99"},
+                {"url": "https://example.org/calendar", "count": "1"},
+                {"url": "https://twitter.com/u/status/3?ref=abc", "count": "2"},
+                {"url": "https://x.com/u/status/3", "count": "2"},
+                {"url": "https://example.org/record", "count": "3"}],
+            note_request_suggestions=[
+                {"suggestion": "Check date", "source_link": "https://x.com/u/status/4"},
+                {"suggestion": "check  DATE", "source_link": "https://twitter.com/u/status/4"},
+                {"suggestion": "Check date", "source_link": "https://example.org/calendar"}])
+        urls, hints = request_leads(context)
+        self.assertEqual(urls, ["https://example.org/record", "https://x.com/u/status/3",
+                                "https://example.org/calendar"])
+        self.assertEqual(hints, [context.note_request_suggestions[0], context.note_request_suggestions[2]])
+        self.assertEqual(suggested_posts(context), ["https://x.com/u/status/3", "https://x.com/u/status/4"])
+
+    def test_source_only_and_invalid_suggestions(self):
+        context = SimpleNamespace(post=SimpleNamespace(post_id="1"), quoted_post=None, in_reply_to_post=None,
+            suggested_source_links_with_counts=[], note_request_suggestions=[
+                {"source_link": "https://x.com/u/status/8"},
+                {"source_link": "https://x.com@other.example/doc", "suggestion": "Read the docket"},
+                {"source_link": "https://x.com/u/status/1"}, {"source_link": "invalid"}])
+        self.assertEqual(request_leads(context), (["https://x.com/u/status/8"], [{"suggestion": "Read the docket"}]))
+
     def test_suggestions_deduplicate_by_status_and_exclude_known_context(self):
         ctx = SimpleNamespace(
             post=SimpleNamespace(post_id="11"),

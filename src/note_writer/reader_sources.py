@@ -29,28 +29,62 @@ def status_id(url):
     return None
 
 
-def suggested_posts(context):
-    known = {
-        p.post_id
-        for p in (context.post, context.quoted_post, context.in_reply_to_post)
-        if p
-    }
+def _lead(url, known):
+    if not isinstance(url, str) or not re.fullmatch(r"https://[^\s<>\\]{1,1024}", url) or not url.isprintable():
+        return None
+    try:
+        parts = urlsplit(url)
+        if not parts.hostname or parts.username is not None or parts.port not in (None, 443):
+            return None
+    except ValueError:
+        return None
+    if parts.hostname in {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}:
+        match = re.fullmatch(r"(/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([0-9]{1,20}))(?:/(?:photo|video)/\d+)?/?",
+                             parts.path)
+        if not match or match[2] in known:
+            return None
+        return match[2], "https://x.com" + match[1]
+    return url, url
+
+
+def _all_leads(context):
+    """Merge both X fields. Keep each explanation attached to its own source."""
+    known = {p.post_id for p in (context.post, context.quoted_post, context.in_reply_to_post) if p}
     known.update(r.post_id for r in getattr(context, "unavailable_references", ()))
     ranked = {}
     for entry in context.suggested_source_links_with_counts:
-        url = entry.get("url")
-        post_id = status_id(url)
-        if not post_id or post_id in known:
+        if lead := _lead(entry.get("url"), known):
+            key, url = lead
+            count = str(entry.get("count", ""))
+            votes = int(count) if re.fullmatch(r"[0-9]{1,12}", count) else 0
+            if key not in ranked or votes > ranked[key][0]:
+                ranked[key] = votes, url
+    suggestions = []
+    seen = set()
+    for item in getattr(context, "note_request_suggestions", ()):
+        lead = _lead(item.get("source_link"), known)
+        if lead:
+            ranked.setdefault(lead[0], (0, lead[1]))
+        text = item.get("suggestion")
+        if not isinstance(text, str) or not text.strip():
             continue
-        count = entry.get("count", 0)
-        votes = (
-            min(int(str(count)), 10**9)
-            if re.fullmatch(r"[0-9]{1,12}", str(count))
-            else 0
-        )
-        if post_id not in ranked or votes > ranked[post_id][0]:
-            ranked[post_id] = votes, f"https://x.com{urlsplit(url).path.rstrip('/')}"
-    return [url for _, url in sorted(ranked.values(), key=lambda item: -item[0])[:2]]
+        text = " ".join(text.split())[:400]
+        key = (text.casefold(), lead[0] if lead else None)
+        if key not in seen and len(suggestions) < 3:
+            seen.add(key)
+            suggestions.append({"suggestion": text, **({"source_link": lead[1]} if lead else {})})
+    urls = [url for _, url in sorted(ranked.values(), key=lambda pair: -pair[0])]
+    return urls, suggestions
+
+
+def request_leads(context):
+    urls, suggestions = _all_leads(context)
+    return urls[:3], suggestions
+
+
+def suggested_posts(context):
+    urls, _ = _all_leads(context)
+    return [url for url in urls if status_id(url)][:2]
 
 
 class Excerpt(HTMLParser):

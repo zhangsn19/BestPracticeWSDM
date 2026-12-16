@@ -61,7 +61,7 @@ class PostWithContext(BaseModel):
     in_reply_to_post: Optional[Post] = None
     unavailable_references: list[UnavailableReference] = []
     # From the note requests on this post (un-vetted user input). Available as optional research leads.
-    # note_request_suggestions: [{"suggestion_id": str, "suggestion": str}]
+    # note_request_suggestions: [{"suggestion_id": str, "suggestion": str, "source_link": str}]
     note_request_suggestions: List[Dict[str, Any]] = []
     # suggested_source_links_with_counts: [{"url": str, "count": str}]
     suggested_source_links_with_counts: List[Dict[str, Any]] = []

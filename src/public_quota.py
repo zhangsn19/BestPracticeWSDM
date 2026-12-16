@@ -24,7 +24,8 @@ from iterate import record
 from note_writer import blind_check, pair_review
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.source_records import citation_links
-from note_writer.write_note import NO_NOTE_NEEDED, reader_suggestions
+from note_writer.reader_sources import request_leads
+from note_writer.write_note import NO_NOTE_NEEDED
 from public_precheck_pilot import ARM as PILOT_ARM
 from public_source_review import verify_positive
 from public_vote_priority import MIN_RATERS, prefer_challenger
@@ -237,7 +238,7 @@ def reserve_vote_slot(db, pool, budget, fit, now, *, pace=None):
     def tie_key(post, values):
         return (values[0], bool(pace) and now - post.post.created_at.timestamp() < 4 * 3600,
                 now - post.post.created_at.timestamp() < 8 * 3600,
-                bool(post.suggested_source_links_with_counts))
+                bool(request_leads(post)[0]))
 
     alternatives = [post for post in eligible[1:] if (v := features.get(post.post.post_id))
                     and (not pace or pace[post.post.post_id].key >= pace[control.post.post_id].key)
@@ -540,6 +541,7 @@ def feedback(db, start, end, now, *, first_day_raters=None):
 def classify(posts, model):
     data = {}
     for i, c in enumerate(posts):
+        urls, hints = request_leads(c)
         data[str(i)] = {
             "original": c.post.text[:1600],
             "posted_at": c.post.created_at.isoformat(),
@@ -548,10 +550,8 @@ def classify(posts, model):
             "reply_to": c.in_reply_to_post.text[:500] if c.in_reply_to_post else None,
             "reply_target_at": c.in_reply_to_post.created_at.isoformat() if c.in_reply_to_post else None,
             "missing_context": [ref.relation for ref in c.unavailable_references],
-            "reader_leads": reader_suggestions(c),
-            "source_leads": [
-                v.get("url", "") for v in c.suggested_source_links_with_counts[:3]
-            ],
+            "reader_leads": hints,
+            "source_leads": urls,
             "has_attachment": bool(c.post.media or c.post.attachment_count),
         }
     schema = {
@@ -669,7 +669,8 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
     independent = []
     for pid, c in visible.items():
         level, outcome, last, attempts = rows.get(pid, (0, None, None, 0))
-        has_lead = bool(c.suggested_source_links_with_counts or reader_suggestions(c))
+        source_urls, suggestions = request_leads(c)
+        has_lead = bool(source_urls or suggestions)
         if level < LEVEL["checkable"]:
             continue
         if attempts:
@@ -686,7 +687,7 @@ def candidates(db, posts, model, now, log, *, prepare_for=None, open_quota_fallb
                 level,
                 age < 8 * 3600,
                 -attempts,
-                bool(c.suggested_source_links_with_counts),
+                bool(source_urls),
                 open_quota_fallback and age < 4 * 3600,
                 impression_rates.get(pid, 0) if age < 4 * 3600 else 0,
                 impressions,

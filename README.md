@@ -90,6 +90,8 @@ The draft_attempt event records citation_identity with URL hashes, whether the r
 
 ### Discovery weights
 
+The public screen combines source counts with linked explanations from the [X note request fields](https://docs.x.com/x-api/community-notes/search-for-posts-eligible-for-community-notes). Search gets up to three ranked URLs and three distinct explanations with their associated sources. Repeated X links are grouped by status ID. Links back to the post or its existing context do not count as independent source leads. Counts order the URL shortlist and never add votes to quality scores. Independent evidence checks receive the original and the actual proposed citations without the reader suggestion list.
+
 Within a post, prefer a single claim with both a discrepancy and evidence. Compare such claims using the same evidence, issue, clarity and bounded source bonus as post ranking, multiplied by research weight. Only a usable HTTPS lead receives that bonus. An invalid claim rating leaves other claims intact. A missing or entirely malformed response for one post stays uncached. An explicit empty list is a valid zero signal.
 
 ### Offline regression checks

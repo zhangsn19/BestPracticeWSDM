@@ -156,6 +156,18 @@ class SecondPassTests(TestCase):
         self.assertFalse(self.run_pass())
         self.assertEqual(self.search.call_count, 5)
 
+    def test_suggestion_only_url_triggers_research_but_never_reaches_the_judge_uncited(self):
+        item = self.add("4", level=0)
+        url = "https://x.com/other/status/44"
+        item.note_request_suggestions = [{"source_link": url, "suggestion": "UNTRUSTED CLAIM"}]
+        self.verdicts()
+        self.assertEqual(len(self.run_pass()), 1)
+        first, judge = [call.args[0] for call in self.search.call_args_list]
+        self.assertIn(url, first)
+        self.assertNotIn(url, judge)
+        self.assertNotIn("UNTRUSTED CLAIM", first + judge)
+        self.assertIn("https://city.gov/report", judge)
+
     def test_first_scan_tracks_unprobed_tail_and_notices_new_sources_without_waiting_for_expiry(self):
         for i in range(22):
             self.add(str(i), level=0, cached=False)

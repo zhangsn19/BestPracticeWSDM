@@ -35,8 +35,7 @@ class StabilityTests(TestCase):
                                  quoted_post=None, in_reply_to_post=None, suggested_source_links_with_counts=[])
                  for i in range(4)]
         result = {"0": [claim(9)], "1": [None, claim(1)], "2": []}
-        with patch.object(rank, "reader_suggestions", return_value=[]), patch.object(
-                rank, "attached_images", return_value=[]), patch.object(
+        with patch.object(rank, "attached_images", return_value=[]), patch.object(
                 rank, "get_grok_search_json_response", return_value=result):
             ratings = rank.probe(items, None)
         self.assertEqual(set(ratings), {"1", "2"})

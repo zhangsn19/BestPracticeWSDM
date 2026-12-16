@@ -13,8 +13,8 @@ import quota_selection
 import rising_posts
 from iterate import record
 from note_writer.llm_util import get_grok_search_json_response
-from note_writer.reader_sources import status_id
-from note_writer.write_note import NO_NOTE_NEEDED, attached_images, reader_suggestions
+from note_writer.reader_sources import request_leads, status_id
+from note_writer.write_note import NO_NOTE_NEEDED, attached_images
 from retry_yield import read_events
 
 HOUR = 3600
@@ -105,7 +105,7 @@ def score(item, pace, now, horizon, fit, evidence, issue, clarity, direct=False,
     reach = min(1, math.log1p(max(0, pace.per_hour)) / math.log1p(100000))
     if pace.state == "unknown":
         reach *= .25
-    leads = bool(item.suggested_source_links_with_counts or reader_suggestions(item))
+    leads = any(request_leads(item))
     # Prefer a specific, checkable correction over a high-traffic post with weak evidence.
     # Out-of-time discrimination is weak. Keep history below one ranking point.
     total = prior + claim_points(evidence, issue, clarity, direct) + 15*reach + 10*freshness + 5*leads
@@ -162,10 +162,11 @@ def strongest_claim(claims):
 def probe(batch, model):
     inputs, images = {}, []
     for i, item in enumerate(batch):
+        urls, hints = request_leads(item)
         inputs[str(i)] = dict(text=item.post.text[:1600], at=item.post.created_at.isoformat(),
                               quote=item.quoted_post.text[:650] if item.quoted_post else None,
                               reply=item.in_reply_to_post.text[:500] if item.in_reply_to_post else None,
-                              leads=reader_suggestions(item), sources=item.suggested_source_links_with_counts[:3])
+                              leads=hints, sources=urls)
         images.extend((f"Item {i}: {label}", url) for label, url in attached_images(item)[:2])
     fields = {k: {"type": "string"} for k in ("claim", "record_url", "difference")}
     fields.update({k: {"type": "number"} for k in ("evidence", "issue", "clarity")})
@@ -253,8 +254,8 @@ RESEARCH_AGAIN = (
 
 def _lead_key(item):
     # A source added during the two-hour probe cache lifetime can change what is knowable.
-    urls = [s["url"] for s in item.suggested_source_links_with_counts if isinstance(s.get("url"), str)]
-    hints = reader_suggestions(item)
+    urls, paired = request_leads(item)
+    hints = [(h["suggestion"], h.get("source_link", "")) for h in paired]
     if urls or hints:
         return sha256(json.dumps([sorted(urls), sorted(hints)]).encode()).hexdigest()
     return None
