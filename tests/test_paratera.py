@@ -6,6 +6,46 @@ from note_writer import paratera as gateway
 
 
 class GatewayTests(TestCase):
+    def test_input_refusal_is_not_retried(self):
+        with patch.object(gateway.requests, "post") as send:
+            send.return_value.status_code = 400
+            send.return_value.text = "InternalError.Algo.DataInspectionFailed"
+            with self.assertRaises(gateway.ProviderRefusal):
+                gateway.answer("test", "test", {"properties": {"supported": {}}}, (), False, [], 10)
+            send.assert_called_once()
+
+    def test_recovery_retries_malformed_envelope_and_rate_limit(self):
+        with patch.dict(gateway.os.environ, NOTE_RECOVER_EVIDENCE="1"), patch.object(
+            gateway.time, "sleep"
+        ) as sleep, patch.object(gateway.requests, "post") as send:
+            from unittest.mock import Mock
+            busy, broken, ok = Mock(status_code=429), Mock(status_code=200), Mock(status_code=200)
+            broken.json.return_value = {"choices": []}
+            ok.json.return_value = {"choices": [{"finish_reason": "stop", "message": {"content": '{"ok":true}'}}]}
+            send.side_effect = [busy, broken, ok]
+            self.assertEqual(gateway.answer("test", "test", {"properties": {"ok": {"type":"boolean"}}},
+                                            (), False, [], 10), {"ok": True})
+            sleep.assert_called_once()
+            self.assertEqual(send.call_count, 3)
+
+    def test_alternate_plan_is_not_evidence(self):
+        for images, expected in [((), "GLM-5.1"), ((("frame","url"),), "GLM-4.5V")]:
+            metrics = {"alternate": True}
+            token = gateway.fresh_research.set(metrics)
+            try:
+                with patch.object(gateway, "chat", side_effect=[
+                    '{"query":"dates"}', '{"urls":["https://example.org/story"]}',
+                    '{"decision":"NOT ENOUGH EVIDENCE","sources":[]}'
+                ]) as chat, patch.object(gateway, "read_page", return_value="Actual source"):
+                    actions = []
+                    gateway.answer("test", "Claim", {"properties":{"decision":{}, "sources":{}}},
+                                   images, True, actions, 10)
+                    self.assertEqual([c.args[1] for c in chat.call_args_list], [expected, gateway.SEARCH, expected])
+                    self.assertEqual(actions, ["https://example.org/story"])
+                    self.assertNotIn("dates", chat.call_args.args[2])
+            finally:
+                gateway.fresh_research.reset(token)
+
     def test_citation_needs_exact_page_body(self):
         url = "https://example.org/story"
         for page, expected in [(None, []), ("Headline\nFull text here", ["Full text here"])]:

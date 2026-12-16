@@ -61,13 +61,37 @@ def retryable(log):
         event, pid = row.get("event"), row.get("post_id")
         if event == "draft_attempt" and row.get("mode") == "public":
             latest[pid] = row.get("outcome") == "error" and row.get("error_stage") in {
-                f"Research failed ({name})" for name in ("RuntimeError", "ReadTimeout", "SchemaMismatch", "JSONDecodeError")
+                f"Research failed ({name})" for name in ("TemporaryGatewayError", "MalformedReply", "ReadTimeout", "SchemaMismatch", "JSONDecodeError")
             }
         elif event == "ranked_check_error":
             latest[pid] = row.get("error") in {"ReadTimeout", "SchemaMismatch", "JSONDecodeError"}
         elif event in {"ranked_check", "submitted", "evaluation_error", "submission_error"}:
             latest[pid] = False
     return {pid for pid, allowed in latest.items() if allowed}
+
+
+def evidence_candidates(log):
+    latest = {}
+    for row in q.read_events(log):
+        pid = row.get("post_id")
+        if row.get("event") == "draft_attempt" and row.get("mode") == "public":
+            latest[pid] = row.get("outcome") == "NOT ENOUGH EVIDENCE"
+        elif row.get("event") in {"submitted", "submission_error", "evaluation_error", "ranked_check"}:
+            latest[pid] = False
+    return {pid for pid, allowed in latest.items() if pid and allowed}
+
+
+def research(assess, post, log, policy, model, alternate):
+    from note_writer.paratera import fresh_research
+    metrics = {"alternate": True} if alternate else None
+    token = fresh_research.set(metrics)
+    try:
+        return assess(post, log, policy, mode="public", trace_stage="alternate_evidence" if alternate else "ranked_once",
+                      research_model=model, verification_model=model)
+    finally:
+        fresh_research.reset(token)
+        if alternate:
+            record(log, event="alternate_research", post_id=post.post.post_id, **metrics)
 
 
 def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon):
@@ -79,7 +103,12 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
         db.execute("CREATE TABLE IF NOT EXISTS ranked_once_retry(post TEXT PRIMARY KEY, checked REAL)")
         retried = {row[0] for row in db.execute("SELECT post FROM ranked_once_retry")}
         retries = (attempted - retried) & retryable(args.log)
-    seen = (attempted - retries) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
+    revisit = set()
+    if os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
+        db.execute("CREATE TABLE IF NOT EXISTS ranked_evidence_retry(post TEXT PRIMARY KEY, checked REAL)")
+        done = {row[0] for row in db.execute("SELECT post FROM ranked_evidence_retry")}
+        revisit = (attempted - done) & evidence_candidates(args.log)
+    seen = (attempted - retries - revisit) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
     visible = {p.post.post_id:p for p in posts if p.post.post_id not in seen
                and selection.intact(p) and rising_posts.fresh(p, now, horizon)}
     if not visible:
@@ -93,19 +122,22 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
         age = (now - p.post.created_at.timestamp()) / 3600
         return (age < 48, bool(links), bool(hints), -age)
     width = min(16, max(1, args.workers))
-    saved = previews(args.log, visible)[:width]
+    saved = previews(args.log, {k:v for k,v in visible.items() if k not in revisit})[:width]
     selected = list(dict.fromkeys(d.note.post_id for d in saved)) if saved else [
         p.post.post_id for p in sorted(visible.values(),key=priority,reverse=True)[:width]]
     with db:
+        if revisit:
+            db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry VALUES(?,?)",
+                           [(pid, now) for pid in selected if pid in revisit])
         if retries:
             db.executemany("INSERT OR IGNORE INTO ranked_once_retry VALUES(?,?)",
                            [(pid, now) for pid in selected if pid in retries])
         db.executemany("INSERT OR IGNORE INTO ranked_once_attempt VALUES(?,?)", [(pid,now) for pid in selected])
-    record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget)
+    record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget,
+           alternate=len(revisit.intersection(selected)), available_alternate=len(revisit.intersection(visible)))
     with ThreadPoolExecutor(max_workers=width) as pool:
         if not saved:
-            futures = [pool.submit(assess, visible[pid], args.log, policy, mode="public",
-                       trace_stage="ranked_once", research_model=model, verification_model=model) for pid in selected]
+            futures = [pool.submit(research, assess, visible[pid], args.log, policy, model, pid in revisit) for pid in selected]
             for future in futures:
                 try:
                     draft = future.result()

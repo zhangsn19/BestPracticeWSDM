@@ -61,6 +61,29 @@ class SessionTests(unittest.TestCase):
         with patch("public_quota.read_events", return_value=rows):
             self.assertEqual(ranked_once.retryable(self.args.log), {"1", "3"})
 
+    def test_research_only_latest_public_abstention(self):
+        import ranked_once
+        rows = [dict(event="draft_attempt", mode="public", post_id=pid, outcome="NOT ENOUGH EVIDENCE")
+                for pid in ("1","2","3","4")]
+        rows.extend([
+            dict(event="draft_attempt", mode="test", post_id="1", outcome="NO NOTE NEEDED"),
+            dict(event="draft_attempt", mode="public", post_id="2", outcome="NO NOTE NEEDED"),
+            dict(event="submitted", post_id="3"),
+            dict(event="draft_attempt", mode="public", post_id="4", outcome="DRAFT FAILED EVIDENCE CHECK"),
+        ])
+        with patch("public_quota.read_events", return_value=rows):
+            self.assertEqual(ranked_once.evidence_candidates(self.args.log), {"1"})
+
+    def test_alternate_research_resets_context_after_error(self):
+        import ranked_once
+        from note_writer.paratera import fresh_research
+        def fail(*args, **kwargs):
+            self.assertTrue(fresh_research.get()["alternate"])
+            raise TimeoutError()
+        with self.assertRaises(TimeoutError):
+            ranked_once.research(fail, self.item("10", 100), self.args.log, "", "model", True)
+        self.assertIsNone(fresh_research.get())
+
     def test_zero_or_unavailable_quota_stops_before_research(self):
         self.quota.return_value["remaining_quota"] = 0
         compete.run_public_session(self.db, self.args)
