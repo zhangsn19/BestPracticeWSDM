@@ -107,6 +107,12 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     if os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
         db.execute("CREATE TABLE IF NOT EXISTS ranked_evidence_retry(post TEXT PRIMARY KEY, checked REAL)")
         done = {row[0] for row in db.execute("SELECT post FROM ranked_evidence_retry")}
+        if os.getenv("NOTE_NEWS_LOOKUP") == "1":
+            db.execute("CREATE TABLE IF NOT EXISTS ranked_news_retry(post TEXT PRIMARY KEY, checked REAL)")
+            news_done = {row[0] for row in db.execute("SELECT post FROM ranked_news_retry")}
+            empty = {row.get("post_id") for row in q.read_events(args.log)
+                     if row.get("event") == "alternate_research" and row.get("pages_read") == 0}
+            done = (done - empty) | news_done
         revisit = (attempted - done) & evidence_candidates(args.log)
     seen = (attempted - retries - revisit) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
     visible = {p.post.post_id:p for p in posts if p.post.post_id not in seen
@@ -127,6 +133,9 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
         p.post.post_id for p in sorted(visible.values(),key=priority,reverse=True)[:width]]
     with db:
         if revisit:
+            if os.getenv("NOTE_NEWS_LOOKUP") == "1":
+                db.executemany("INSERT OR IGNORE INTO ranked_news_retry VALUES(?,?)",
+                               [(pid, now) for pid in selected if pid in revisit])
             db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry VALUES(?,?)",
                            [(pid, now) for pid in selected if pid in revisit])
         if retries:

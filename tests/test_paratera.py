@@ -47,6 +47,35 @@ class GatewayTests(TestCase):
             finally:
                 gateway.fresh_research.reset(token)
 
+    def test_news_discovers_only_matching_publisher_links(self):
+        from note_writer import news_lookup
+        item = ("https://example.org", "City library extends opening hours")
+        with patch.object(gateway, "read_page", return_value=(
+            '<a href="//other.test/story">City library extends opening hours</a>'
+            '<a href="/other">City budget</a>'
+        )):
+            self.assertIsNone(news_lookup.article(item))
+        with patch.object(gateway, "read_page", return_value=(
+            '<a href="/library-hours"><b>City library</b> extends opening hours</a>'
+        )):
+            self.assertEqual(news_lookup.article(item), "https://example.org/library-hours")
+
+    def test_news_link_without_body_abstains(self):
+        metrics = {"alternate": True}
+        token = gateway.fresh_research.set(metrics)
+        self.addCleanup(gateway.fresh_research.reset, token)
+        with patch.dict(gateway.os.environ, NOTE_NEWS_LOOKUP="1"), patch(
+            "note_writer.news_lookup.lookup", return_value=["https://example.org/story"]
+        ), patch.object(gateway, "read_page", return_value=None), patch.object(
+            gateway, "chat", side_effect=['{"query":"new library hours"}', '{"urls":[]}']
+        ):
+            actions = []
+            result = gateway.answer("test", "Check", {"properties":{"decision":{}, "sources":{}}},
+                                    (), True, actions, 10)
+            self.assertEqual(metrics["news_links"], 1)
+            self.assertEqual(result["decision"], "NOT ENOUGH EVIDENCE")
+            self.assertEqual(actions, [])
+
     def test_citation_needs_exact_page_body(self):
         url = "https://example.org/story"
         for page, expected in [(None, []), ("Headline\nFull text here", ["Full text here"])]:
