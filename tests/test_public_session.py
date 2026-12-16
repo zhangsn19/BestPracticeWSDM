@@ -59,7 +59,7 @@ class SessionTests(unittest.TestCase):
             dict(event="draft_attempt", mode="public", post_id="4", outcome="NO NOTE NEEDED"),
         ])
         with patch("public_quota.read_events", return_value=rows):
-            self.assertEqual(ranked_once.retryable(self.args.log), {"1", "3"})
+            self.assertEqual(ranked_once.retryable(self.args.log), {"1", "2", "3"})
 
     def test_research_only_latest_public_abstention(self):
         import ranked_once
@@ -72,7 +72,7 @@ class SessionTests(unittest.TestCase):
             dict(event="draft_attempt", mode="public", post_id="4", outcome="DRAFT FAILED EVIDENCE CHECK"),
         ])
         with patch("public_quota.read_events", return_value=rows):
-            self.assertEqual(ranked_once.evidence_candidates(self.args.log), {"1"})
+            self.assertEqual(ranked_once.recoverable_candidates(self.args.log), {"1", "2", "4"})
 
     def test_alternate_research_resets_context_after_error(self):
         import ranked_once

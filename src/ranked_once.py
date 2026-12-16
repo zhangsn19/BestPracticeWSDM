@@ -41,17 +41,32 @@ def previews(log, visible):
 
 def check(post, draft, hosts, model, policy, log=None):
     note = draft.note
-    if (not selection.scored(draft) or note.post_id != post.post.post_id or not selection.intact(post)
-            or not note.trustworthy_sources or not note.misleading_tags or not citation_links(note.note_text)
+    if not selection.scored(draft):
+        return None
+    if note.post_id != post.post.post_id:
+        if log is not None:
+            record(log, event="ranked_evidence_review", post_id=note.post_id,
+                   passed=False, failure="post_identity_mismatch", priority=0.0)
+        return None
+    if (not note.trustworthy_sources or not note.misleading_tags or not citation_links(note.note_text)
             or not 0 < len(URL_PATTERN.sub("", note.note_text).strip()) <= 280):
+        if log is not None:
+            record(log, event="ranked_evidence_review", post_id=note.post_id,
+                   passed=False, failure="draft_quality", priority=public_rank.draft_priority(
+                       draft.score, len(citation_links(note.note_text)), 0, False,
+                       selection.intact(post), False))
         return None
     audit = {}
     route = q.verify_positive(post, note, hosts, model=model, audit=audit, final=True)
     if log is not None:
+        review_priority = public_rank.draft_priority(
+            draft.score, len(citation_links(note.note_text)),
+            len(audit.get("opened_citations", [])), audit.get("supported") is True,
+            selection.intact(post), audit.get("all_citations_checked") is True)
         record(log, event="ranked_evidence_review", post_id=note.post_id,
                relation=audit.get("relation"), supported=audit.get("supported"),
                opened=audit.get("all_citations_checked"), scope_failure=audit.get("scope_failure"),
-               claims=audit.get("claim_verdict"))
+               claims=audit.get("claim_verdict"), priority=review_priority)
     if not (route and audit.get("supported") is True and audit.get("all_citations_checked") is True
             and audit.get("relation") in selection.DIRECT):
         return None
@@ -70,17 +85,27 @@ def retryable(log):
             }
         elif event == "ranked_check_error":
             latest[pid] = row.get("error") in {"ReadTimeout", "SchemaMismatch", "JSONDecodeError"}
-        elif event in {"ranked_check", "submitted", "evaluation_error", "submission_error"}:
+        elif event == "ranked_check":
+            latest[pid] = not row.get("passed")
+        elif event in {"submitted", "evaluation_error", "submission_error"}:
             latest[pid] = False
     return {pid for pid, allowed in latest.items() if allowed}
 
 
-def evidence_candidates(log):
+RESEARCH_RETRY_OUTCOMES = {
+    "NOT ENOUGH EVIDENCE", "NO NOTE NEEDED", "DRAFT FAILED EVIDENCE CHECK",
+    "DRAFT FAILED FORMAT CHECK", "DRAFT FAILED TEXT ENCODING CHECK",
+    "DRAFT FAILED CLAIM SCOPE CHECK", "error",
+}
+
+
+def recoverable_candidates(log):
+    """Convert research abstentions and recoverable failures into low-priority retry items."""
     latest = {}
     for row in q.read_events(log):
         pid = row.get("post_id")
         if row.get("event") == "draft_attempt" and row.get("mode") == "public":
-            latest[pid] = row.get("outcome") == "NOT ENOUGH EVIDENCE"
+            latest[pid] = row.get("outcome") in RESEARCH_RETRY_OUTCOMES
         elif row.get("event") in {"submitted", "submission_error", "evaluation_error", "ranked_check"}:
             latest[pid] = False
     return {pid for pid, allowed in latest.items() if pid and allowed}
@@ -117,7 +142,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
         # bounds this recovery pass to one additional attempt per post.
         db.execute("CREATE TABLE IF NOT EXISTS ranked_evidence_retry_wide(post TEXT PRIMARY KEY, checked REAL)")
         wide_done = {row[0] for row in db.execute("SELECT post FROM ranked_evidence_retry_wide")}
-        revisit = (attempted - wide_done) & evidence_candidates(args.log)
+        revisit = (attempted - wide_done) & recoverable_candidates(args.log)
     recovery = set()
     if os.getenv("NOTE_BROAD_NEWS") == "1" and os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
         db.execute("CREATE TABLE IF NOT EXISTS ranked_broad_retry(post TEXT PRIMARY KEY, checked REAL)")
@@ -130,7 +155,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
                     unresolved.add(pid)
                 else:
                     unresolved.discard(pid)
-        recovery = ((unresolved & evidence_candidates(args.log)) | retryable(args.log)) & (attempted - finished)
+        recovery = ((unresolved & recoverable_candidates(args.log)) | retryable(args.log)) & (attempted - finished)
         revisit.update(recovery & unresolved)
         retries.update(recovery - unresolved)
     seen = (attempted - retries - revisit) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}

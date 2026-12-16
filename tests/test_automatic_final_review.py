@@ -138,6 +138,19 @@ class AutomaticFinalReviewTests(TestCase):
         self.assertEqual([c.args[0].post_id for c in self.submit.call_args_list],["12","11"])
         self.panel.assert_not_called()
 
+    def test_recoverable_rejections_remain_rankable_after_first_pass(self):
+        import ranked_once
+        from unittest.mock import patch
+        rows = [
+            {"event": "draft_attempt", "mode": "public", "post_id": "a", "outcome": "NO NOTE NEEDED"},
+            {"event": "draft_attempt", "mode": "public", "post_id": "b", "outcome": "NOT ENOUGH EVIDENCE"},
+            {"event": "draft_attempt", "mode": "public", "post_id": "c", "outcome": "DRAFT FAILED EVIDENCE CHECK"},
+            {"event": "draft_attempt", "mode": "public", "post_id": "d", "outcome": "positive"},
+            {"event": "submitted", "post_id": "b"},
+        ]
+        with patch.object(ranked_once.q, "read_events", return_value=rows):
+            self.assertEqual(ranked_once.recoverable_candidates(self.log), {"a", "c"})
+
     def test_live_pair_sends_once_without_duplicate_review(self):
         self.handoff()
         self.send()
