@@ -99,6 +99,9 @@ def get_grok_search_json_response(
     One call that lets Grok search the web and X, and answer with JSON
     matching `schema`.
     """
+    if _base_url() == "https://llmapi.paratera.com/v1":
+        from note_writer.paratera import answer
+        return answer(model_api_key(), prompt, schema, images, search, page_actions, timeout)
     custom_gateway = _base_url() != DEFAULT_BASE_URL
     if custom_gateway:
         prompt += "\nReturn only a JSON object matching this schema: " + json.dumps(schema)

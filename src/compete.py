@@ -609,6 +609,15 @@ def assess(
             "reported_page_action_urls": len(opened),
             "cited_urls_with_reported_page_action": len(cited & opened),
         }
+    if (mode == "public" and result.note and log and outcome in ("positive", "nonpositive", "error")
+            and os.getenv("NOTE_SAVE_DRAFTS") == "1"):
+        try:
+            record(Path(log).with_name("draft-previews.jsonl"), event="draft_preview", outcome=outcome,
+                   post_id=post.post.post_id, draft_hash=sha256(text.encode()).hexdigest(),
+                   note_text=text, score=score, all_citations_opened=all_citations_opened,
+                   misleading_tags=[tag.value for tag in result.note.misleading_tags])
+        except OSError:
+            record(log, event="draft_preview_error", post_id=post.post.post_id)
     stage = trace_stage or ("rewrite" if rejected is not None else "initial")
     reason = (normalize_abstention_reason(getattr(result, "abstention_reason", None))
               if outcome == NO_NOTE_NEEDED else None)
@@ -633,6 +642,7 @@ def assess(
         research_model=research_model or os.getenv("NOTE_MODEL_NAME", "grok-4.3"),
         **({"verification_model": verification_model} if verification_model else {}),
         **({"error_stage": result.error} if result.error else {}),
+        **({"failure_site": result.failure_site} if result.error and getattr(result, "failure_site", None) else {}),
         **({"revision_hint": revision_hint} if revision_hint else {}),
         **({"revision_source_scope": revision_source_scope} if revision_source_scope else {}),
         policy_id=sha256((revision_source_scope or revision_hint or hint).encode()).hexdigest()[:12],
@@ -1079,16 +1089,25 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         else:
             try:
                 review_started = time.monotonic()
-                verdict = public_source_review.review_for_public_send(
-                    note, setting(db, "public_review_publisher_hosts", []), audit,
-                    **({"require_primary": True} if primary or late else {}),
-                    **({"multi_agent": True} if multi_agent else {}),
-                    **({"parallel": True} if expand else {}),
-                )
+                reuse = (expand and not screening and row["arm"] == public_quota.ARM
+                         and selected_post == note.post_id and not row["send_attempted"]
+                         and public_quota.current_review.get() is not None
+                         and public_quota.fresh_approval(note, public_source_review.get_original_for_review(note.post_id)))
+                if reuse:
+                    audit["review_path"] = ("single_pass" if public_quota.current_review.get()[1].quota_review.basis == "single_pass"
+                                            else "verified_pair")
+                    verdict = "approved"
+                else:
+                    verdict = public_source_review.review_for_public_send(
+                        note, setting(db, "public_review_publisher_hosts", []), audit,
+                        **({"require_primary": True} if primary or late else {}),
+                        **({"multi_agent": True} if multi_agent else {}),
+                        **({"parallel": True} if expand else {}),
+                    )
                 audit["review_seconds"] = round(time.monotonic() - review_started, 2)
                 if multi_agent and verdict == "approved":
                     panel = audit.get("agent_panel") or {}
-                    if panel.get("decision") != "approved" or panel.get("draft_hash") != digest:
+                    if not reuse and (panel.get("decision") != "approved" or panel.get("draft_hash") != digest):
                         verdict, audit["reason"] = "withhold", "missing_panel_approval"
                     elif note.post_id in _account_posts():
                         verdict, audit["reason"] = "withhold", "account_already_wrote"
@@ -2461,7 +2480,7 @@ def run_public_session(db, args):
                 row = next_ready_draft(db, "public", time.time(), selected_post=pid)
                 if row:
                     flush(db, args.log, "public", selected_post=pid)
-                    if getattr(args, "public_expand_review", False) and row["arm"] == public_quota.ARM:
+                    if getattr(args, "public_expand_review", False) and row["arm"] == public_quota.ARM and os.getenv("NOTE_RANKED_ONCE") != "1":
                         public_quota.repair_deferred(db, args, item, row, assess, flush, END)
             confirmed, pending = _public_counts(db)
             record(args.log, event="public_session_pass", number=number, studied=done,

@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from hashlib import sha256
 
-from note_writer.citation_support import STRING, object_schema
+from note_writer.citation_support import STRING, normalized, object_schema
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.write_note import CORRECTION_TEST, attached_images
 
@@ -105,7 +105,7 @@ JUDGE_TASK = (
     CORRECTION_TEST +
     "In surviving_scenario give the strongest plausible way the misleading impression survives "
     "the actual observations, or exactly none if ruled out. For qualifications test the misleading "
-    "implication, even if the literal text remains true. Copy the decisive clause verbatim from "
+    "implication, even if the literal text remains true. Copy the complete decisive clause including all limits verbatim from "
     "the Note into note_span, excluding links. Do not supply a stronger conclusion yourself. "
     "Select refutes for a contradiction, qualifies for a material restriction, unchanged if the "
     "misleading impression survives or uncertain for a gap. "
@@ -256,4 +256,8 @@ def review(post, note, audit, *, model=None, parallel=False):
     clause = coverage[key]["note_span"].strip()
     if clause not in prose or span not in prose or not (span in clause or clause in span):
         return finish("withhold", "panel_missing_span")
+    # Agreement between reviewers cannot replace the original source-to-clause mapping.
+    wording = normalized(claims[key]["wording"]).rstrip(".,;:!?。，；：！？")
+    if not wording or wording not in normalized(span) or wording not in normalized(clause):
+        return finish("withhold", "panel_claim_span_mismatch")
     return finish("approved")

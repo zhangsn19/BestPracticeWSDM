@@ -146,6 +146,27 @@ class AgentPanelTests(TestCase):
         self.assertEqual(self.audit["agent_panel"]["failed_claims"], ["C2"])
         self.assertEqual(self.ask.call_count, 2)
 
+    def test_agreeing_reviewers_cannot_substitute_another_clause_or_drop_a_limit(self):
+        for post, correction, background, fragment in [
+            ("Entry is free.", "Entry is free only on Sundays.", "Tours start at noon.", "Entry is free"),
+            ("全线停运。", "仅北段停运。", "全线共十站。", "停运"),
+        ]:
+            with self.subTest(post=post):
+                self.post.post.text = post
+                self.context["author_meaning"] = post
+                self.note.note_text = f"{correction} {background} https://venue.example/rules"
+                self.audit["claim_review"]["claims"] = [
+                    dict(wording=text, evidence=[dict(source="https://venue.example/rules",
+                                                      location="rules", excerpt=text)])
+                    for text in (correction, background)
+                ]
+                report = dict(self.coverage, C2=dict(self.coverage["C1"], reference="C2.E1",
+                                                     relation="background", note_span=background))
+                for quoted in (background, fragment, correction):
+                    report["C1"] = dict(self.coverage["C1"], note_span=quoted)
+                    result = self.run_panel(self.context, report, dict(self.judge, note_span=quoted))
+                    self.assertEqual(result, "approved" if quoted == correction else "withhold")
+
     def test_true_history_cannot_resolve_a_new_event(self):
         self.post.post.text = "The performer died yesterday."
         self.note.note_text = "Born in 1958. Active since 1979. https://example.org/profile"

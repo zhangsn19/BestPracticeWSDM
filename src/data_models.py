@@ -82,6 +82,7 @@ def normalize_abstention_reason(value: object) -> str:
 
 
 class NoteResult(BaseModel):
+    failure_site: Optional[str] = None
     draft: Optional[str] = None
     note: Optional[ProposedMisleadingNote] = None
     refusal: Optional[str] = None

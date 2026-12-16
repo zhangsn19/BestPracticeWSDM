@@ -1,0 +1,74 @@
+from unittest import TestCase
+from unittest.mock import patch
+
+from note_writer.claim_scope import OpenedPages, mixed_fragment, rejection
+from note_writer.write_note import _verify_note
+
+
+URL = "https://example.org/report"
+
+
+def check(span, kind, quote="", basis="explicit_record", source=URL):
+    return dict(span=span, kind=kind, basis=basis, evidence=[dict(url=source, excerpt=quote)])
+
+
+def verify(note, checks, text, *, fluent=True):
+    return rejection(note + " " + URL, dict(fluent=fluent, scope_checks=checks),
+                     [dict(url=URL, text=text)], OpenedPages())
+
+
+class ClaimScopeTests(TestCase):
+    def test_foreign_fragment_stops_before_model_call(self):
+        with patch("note_writer.write_note.get_grok_search_json_response") as ask:
+            self.assertFalse(_verify_note("受付について", "確認は受付で行います。 stray tokenは不要です。 " + URL))
+            ask.assert_not_called()
+        for text in ("受付でIDを提示します。", "Open Houseの案内です。", "「open day」と記載。"):
+            self.assertFalse(mixed_fragment(text, "受付について"))
+        self.assertEqual(verify("Text", [check("Text", "fact", "Text")], "Text", fluent=False), "language")
+
+    def test_supported_flag_cannot_override_missing_clause(self):
+        prose = "The photo was reused. The author stayed home."
+        result = dict(supported=True, fluent=True, relation="direct_evidence",
+                      target_claim="Attendance", cited_finding="The photo was reused.",
+                      scope_checks=[check("The photo was reused.", "attribution", "My picture")])
+        audit = {}
+        with patch("note_writer.write_note.get_grok_search_json_response", return_value=result) as model:
+            self.assertFalse(_verify_note("Concert review", prose + " " + URL, material_review=audit,
+                                          source_records=[dict(url=URL, text="My picture")]))
+            model.assert_called_once()
+        self.assertEqual(audit["scope_failure"], "incomplete_scope")
+
+    def test_credit_does_not_establish_attendance(self):
+        text = "I took the concert photograph."
+        fact = "The photographer says she took the photo."
+        inference = "The poster never attended."
+        credit = check(fact, "attribution", text)
+        self.assertIsNone(verify(fact, [credit], text))
+        both = fact + " " + inference
+        self.assertEqual(verify(both, [credit], text), "incomplete_scope")
+        claim = check(inference, "personal_conduct", "I stayed home.")
+        self.assertEqual(verify(both, [credit, claim], text), "unmatched_excerpt")
+        self.assertEqual(verify(both, [credit, check(inference, "personal_conduct", basis="inference")],
+                                text), "unsupported_inference")
+
+    def test_edit_needs_a_source_about_this_image(self):
+        note = "The logo was added digitally."
+        proof = "The logo was inserted after the photograph was taken."
+        visual = check(note, "media_edit", basis="direct_observation")
+        explicit = check(note, "media_edit", proof)
+        self.assertEqual(verify(note, [visual], "A photo without a logo."), "missing_direct_record")
+        self.assertEqual(verify(note, [explicit], "Another angle shows no logo."), "unmatched_excerpt")
+        self.assertIsNone(verify(note, [explicit], proof))
+
+    def test_attribution_and_creator_complaint_need_separate_support(self):
+        other = "https://example.org/creator"
+        a, b = "The artist made this print.", "She reports a repost without credit."
+        pages = OpenedPages()
+        pages.bodies.update({URL: "My new print", other: "Shared again without a credit"})
+        result = dict(fluent=True, scope_checks=[check(a, "attribution", "My new print"),
+                      check(b, "attribution", "Shared again without a credit", source=other)])
+        draft = f"{a} {b} {URL} {other}"
+        self.assertIsNone(rejection(draft, result, [], pages))
+        self.assertEqual(rejection(draft + " https://example.org/unrelated", result, [], pages), "unused_citation")
+        self.assertEqual(rejection(draft.replace(other, "https://example.org/wrong"), result, [], pages),
+                         "uncited_source")

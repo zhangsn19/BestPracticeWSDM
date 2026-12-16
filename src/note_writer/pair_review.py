@@ -119,6 +119,12 @@ CHALLENGE_TASK = (
 )
 
 
+def anchored(span, body):
+    """Preserve wording, order, punctuation and case across line wrapping."""
+    quote = " ".join(span.split())
+    return bool(quote) and quote in " ".join(body.split())
+
+
 def decisive(challenge, text, prose):
     if (not isinstance(challenge, dict) or set(challenge) != set(CHALLENGE["required"])
             or not isinstance(challenge["comparisons"], list)):
@@ -135,7 +141,7 @@ def decisive(challenge, text, prose):
         if item["finding"] == "compatible":
             continue
         span, correction = item["original_span"].strip(), item["note_span"].strip()
-        if (not span or span not in text or not correction or correction not in prose
+        if (not anchored(span, text) or not anchored(correction, prose)
                 or item["missing_fact"].strip() or item["compatible_scenario"].strip()):
             return False
         found = True
@@ -208,6 +214,12 @@ def grade(post, note, audit, model):
         passed = decisive(challenge, post.post.text, note.note_text)
         audit["counterexample_review"] = challenge
         comparisons = challenge["comparisons"]
+        if not passed:
+            anchors = [c for c in comparisons if c["finding"] in ("contradiction", "necessary_condition")]
+            audit["unmatched_spans"] = {
+                "original": sum(not anchored(c["original_span"], post.post.text) for c in anchors),
+                "note": sum(not anchored(c["note_span"], note.note_text) for c in anchors),
+            }
         if not passed and needs_condition_review(challenge, post.post.text, note.note_text):
             # Literal compatibility can hide a misleading implication in a heading. A separate
             # reader must demonstrate a counterexample grounded in both texts, before the panel.

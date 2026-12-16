@@ -111,6 +111,12 @@ class PairReviewTests(TestCase):
             with self.assertRaises(ValueError):
                 pairs.score(dict(REPORT, scope=number))
 
+    def test_anchor_tolerates_line_wraps_but_preserves_qualifiers(self):
+        self.assertTrue(pairs.decisive(CHALLENGE, "Every  resident\nqualifies.", "A permit is required."))
+        self.assertFalse(pairs.decisive(CHALLENGE, "Every eligible resident qualifies.", "A permit is required."))
+        self.assertFalse(pairs.anchored("1,000", "1000"))
+        self.assertFalse(pairs.anchored(" ", "Any statement"))
+
     def test_counterexample_can_veto_a_perfect_score(self):
         for changes in ({"finding": "compatible"}, {"compatible_scenario": "Only a subset applies."},
                         {"missing_fact": "Number actually affected."}, {"original_span": "Invented claim"}):
@@ -251,6 +257,18 @@ class PairReviewTests(TestCase):
         self.assertEqual(selected[:14], pool[:14])
         self.assertEqual(len({p.post.post_id for p in selected}), 16)
         self.assertIn(pool[-1], selected)
+
+    def test_stream_does_not_wait_for_slow_peer(self):
+        slow, fast = Future(), Future()
+        draft = proposal("fast")
+        draft.quota_review = QuotaReview(selection.digest(draft), draft.score, "review",
+                                         "direct_evidence", "positive", "", 90)
+        fast.set_result((draft, "review"))
+        stream = quota._ready_ranked({slow: (post("slow"), ""), fast: (post("fast"), "")}, None)
+        self.assertIs(next(stream), fast)
+        self.assertFalse(slow.done())
+        slow.set_exception(RuntimeError("provider failure"))
+        self.assertEqual(list(stream), [slow])
 
     def test_weak_fast_worker_cannot_take_last_slot(self):
         jobs = {}

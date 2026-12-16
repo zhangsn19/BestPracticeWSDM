@@ -51,7 +51,11 @@ class SelectionTests(TestCase):
 
     def material(self, prompt, schema, *, page_actions, **kwargs):
         page_actions.append(URL)
-        return dict(supported=True, relation=self.relation, target_claim="All residents qualify",
+        data = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"post":'))
+        span = support.prose_only(data["draft"])
+        return dict(supported=True, fluent=True, scope_checks=[dict(
+                    span=span, kind="fact", basis="explicit_record", evidence=[dict(url=URL, excerpt=RULE)])],
+                    relation=self.relation, target_claim="All residents qualify",
                     cited_finding=RULE)
 
     def check_claims(self, prompt, schema, **kwargs):
@@ -106,6 +110,18 @@ class SelectionTests(TestCase):
         chosen, route = self.study(draft(-0.2), Draft(NO_NOTE_NEEDED))
         self.assertEqual((chosen.outcome, route), (NO_NOTE_NEEDED, None))
         self.verifier.assert_not_called()
+
+    def test_ranked_abstention_preserves_only_independently_checked_drafts(self):
+        first = draft(-0.2)
+        for quality in (None, 83):
+            with patch.object(selection.pair_review, "grade", return_value=quality) as grade:
+                chosen, route = selection.choose(self.post, self.log,
+                    [(first, self.policy), (Draft(NO_NOTE_NEEDED), self.policy)], (), None,
+                    quota.verify_positive, wide=True, expand=True, rank_pairs=True)
+                grade.assert_called_once()
+                self.assertEqual(bool(route), quality is not None)
+                if route:
+                    self.assertEqual(chosen.note, first.note)
 
     def test_unqualified_evidence_cannot_be_promoted(self):
         for field, value in (("relation", "documented_limitation"), ("primary", ""),
@@ -177,6 +193,75 @@ class SelectionTests(TestCase):
         self.post.probe_record_url = None
         self.assertIsNone(research()[1])
         self.assertIsNone(self.study(original, original)[1])
+
+    def test_source_first_only_retries_eligible_unsubmitted_leads_once(self):
+        from rising_posts import Pace
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        posts, pace = [], {}
+        for pid, outcome in [("123", "NOT ENOUGH EVIDENCE"), ("124", NO_NOTE_NEEDED),
+                             ("125", "unverified"), ("126", "pair_withheld")]:
+            db.execute("INSERT INTO public_quota_candidates(post,level,last_attempt,attempts,outcome) VALUES(?,1,?,1,?)",
+                       (pid, self.now - 600, outcome))
+            p = self.post.model_copy(deep=True)
+            p.post.post_id = pid
+            p.suggested_source_links_with_counts = [{"url": "https://example.org/record", "count": "1"}]
+            posts.append(p)
+            pace[pid] = Pace("unknown", 0, 0)
+        db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public','125','rejected')")
+        [chosen] = quota.source_first_candidates(db, posts, pace, self.now, 48*3600, 16)
+        self.assertEqual(chosen.post.post_id, "123")
+        self.assertEqual(chosen.probe_record_url, "https://example.org/record")
+        self.assertFalse(quota.source_first_candidates(db, posts, pace, self.now, 48*3600, 16))
+        db.execute("UPDATE public_quota_candidates SET outcome='error',last_attempt=? WHERE post='123'", (self.now,))
+        self.assertFalse(quota.source_first_candidates(db, posts, pace, self.now+10, 48*3600, 16))
+        self.assertEqual(len(quota.source_first_candidates(db, posts, pace, self.now+301, 48*3600, 16)), 1)
+        self.assertFalse(quota.source_first_candidates(db, posts, pace, self.now+610, 48*3600, 16))
+
+    def test_claim_pass_ranks_abstentions_without_reopening_submissions(self):
+        from rising_posts import Pace
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        posts, pace = [], {}
+        for pid, label in [("123", NO_NOTE_NEEDED), ("124", "NOT ENOUGH EVIDENCE"), ("125", NO_NOTE_NEEDED)]:
+            db.execute("INSERT INTO public_quota_candidates(post,level,attempts,outcome,last_attempt) VALUES(?,1,1,?,?)",
+                       (pid, label, self.now-301))
+            item = self.post.model_copy(deep=True)
+            item.post.post_id = pid
+            posts.append(item)
+            pace[pid] = Pace("unknown", 0, 0)
+        db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public','125','rejected')")
+        self.assertFalse(quota.claim_batch(db, posts, pace, self.now, 48*3600, 1, reserved=[posts[1]]))
+        self.assertEqual(quota.claim_batch(db, posts, pace, self.now, 48*3600, 2, reserved=[posts[0]]), [posts[1]])
+        self.assertEqual(quota.claim_batch(db, posts, pace, self.now, 48*3600, 16), [posts[0]])
+        self.assertFalse(quota.claim_batch(db, posts, pace, self.now, 48*3600, 16))
+
+    def test_technical_recovery_is_bounded_and_excludes_submissions(self):
+        from rising_posts import Pace
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        compete.initialize(db)
+        posts, pace = [], {}
+        for pid, outcome in [("123", "error"), ("124", NO_NOTE_NEEDED), ("125", "error")]:
+            db.execute("INSERT INTO public_quota_candidates(post,level,attempts,outcome,last_attempt) VALUES(?,1,1,?,?)",
+                       (pid, outcome, self.now-121))
+            item = self.post.model_copy(deep=True)
+            item.post.post_id = pid
+            posts.append(item)
+            pace[pid] = Pace("unknown", 0, 0)
+        db.execute("INSERT INTO submissions(mode,post,stage) VALUES('public','125','rejected')")
+        self.assertEqual(quota.recovery_batch(db, posts, pace, self.now, 48*3600, 16), posts[:1])
+        self.assertFalse(quota.recovery_batch(db, posts, pace, self.now, 48*3600, 16))
+        from unittest.mock import patch
+        db.execute("UPDATE public_quota_candidates SET last_attempt=?", (self.now+1,))
+        with patch("note_writer.write_note.attached_images", return_value=(("preview", "url"),)), patch(
+            "note_writer.paratera.inline_image", return_value="image"
+        ) as read:
+            self.assertEqual(quota.restored_media_batch(db, posts, pace, self.now+130, 48*3600, 16), posts[:1])
+            self.assertFalse(quota.restored_media_batch(db, posts, pace, self.now+300, 48*3600, 16))
+            read.assert_called_once_with("url")
 
     def test_expand_only_once_never_reopens_vetoes_or_abstentions(self):
         from rising_posts import Pace

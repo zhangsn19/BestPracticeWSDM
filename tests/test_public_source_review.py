@@ -295,7 +295,9 @@ class SourceReviewTests(TestCase):
                 def respond(prompt, schema, *, page_actions, **kwargs):
                     page_actions.append(url)
                     self.assertIn("cited_finding", schema["required"])
-                    return dict(target_claim="Who attended the meeting", cited_finding=finding,
+                    return dict(fluent=True, scope_checks=[dict(span="Details.", kind="fact",
+                                basis="explicit_record", evidence=[dict(url=url, excerpt=finding)])],
+                                target_claim="Who attended the meeting", cited_finding=finding,
                                 relation=relation, supported=supported)
 
                 with patch("note_writer.write_note.get_grok_search_json_response", side_effect=respond):

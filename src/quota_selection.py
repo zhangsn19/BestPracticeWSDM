@@ -69,6 +69,8 @@ def eligible(draft, route, *, wide):
         return True
     if not review:
         return False
+    if review.basis == "single_pass":
+        return wide and review.relation in DIRECT and draft.all_citations_opened
     if review.basis == PRIMARY:
         return draft.score >= REVIEW_FLOOR and review.relation in DIRECT
     if review.basis in {EXPANDED, SOURCED}:
@@ -145,9 +147,9 @@ def verify_variant(post, log, draft, policy, hosts, model, verify, *, wide, expa
 
 
 def choose(post, log, variants, hosts, model, verify, *, wide, expand=False, sourced=False, rank_pairs=False):
-    """Try better scores first. An explicit finding of no need follows the abstention path."""
+    """In ranked review an abstention cannot erase an earlier independently verifiable draft."""
     last, _ = variants[-1]
-    if last.outcome == NO_NOTE_NEEDED:
+    if last.outcome == NO_NOTE_NEEDED and not (wide and rank_pairs):
         return last, None
     if not wide:
         variants = variants[-1:]

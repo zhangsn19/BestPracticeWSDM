@@ -1,10 +1,12 @@
 """Use available X writing quota for additional, independently verified corrections."""
 
 import json
+import os
 import secrets
 import time
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import ContextVar
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
@@ -25,7 +27,7 @@ from note_writer import blind_check, pair_review
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.source_records import citation_links
 from note_writer.reader_sources import request_leads
-from note_writer.write_note import NO_NOTE_NEEDED
+from note_writer.write_note import NOT_ENOUGH_EVIDENCE, NO_NOTE_NEEDED
 from public_precheck_pilot import ARM as PILOT_ARM
 from public_source_review import verify_positive
 from public_vote_priority import MIN_RATERS, prefer_challenger
@@ -198,6 +200,8 @@ def send_review(db, pid, digest, wide, *, expand=False, multi_agent=False):
                      (pid,)).fetchone()
     if row and row[1] and row[1] != digest:
         return "quota_score_identity_mismatch", False
+    if row and row[2] == "single_pass" and wide and expand and multi_agent and row[1] == digest and quota_selection.valid_score(row[0]):
+        return None, row[0] <= 0
     if row and row[2] in {quota_selection.EXPANDED, quota_selection.SOURCED, quota_selection.LEGACY_FOCUSED}:
         enabled = expand if row[2] == quota_selection.EXPANDED else multi_agent
         if (not wide or not enabled or not row[1] or row[1] != digest or not quota_selection.valid_score(row[0])
@@ -755,7 +759,10 @@ def study(post, log, policy, assess, hosts, model=None, wide=False, *, allow_rev
                                           allow_revision=allow_revision, expand=expand, multi_agent=multi_agent,
                                           rank_pairs=rank_pairs)
         except Exception as exc:
-            record(log, **result, outcome="error", error=type(exc).__name__)
+            import traceback
+            site = traceback.extract_tb(exc.__traceback__)[-1]
+            record(log, **result, outcome="error", error=type(exc).__name__,
+                   failure_site=f"{Path(site.filename).name}:{site.name}:{site.lineno}")
             raise
         record(log, **result, outcome=draft.outcome, draft_hash=quota_selection.digest(draft) if draft.note else None,
                basis=draft.quota_review.basis if draft.quota_review else None)
@@ -774,6 +781,31 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow
                 + json.dumps(post.probe_record_url))
         policy = replace(strategy, instruction=strategy.instruction + hint).encode()
     draft = assess(post, log, policy, mode="public", trace_stage=ARM, **model_args)
+    if (expand and rank_pairs and wide and allow_revision and strategy.separate_research
+            and draft.outcome == NOT_ENOUGH_EVIDENCE and quota_selection.intact(post)):
+        # Search and draft a narrower alternative without relying on the first research record.
+        # This is only a proposal. The assessor still verifies its URLs and every normal gate applies.
+        alternative = replace(
+            strategy, separate_research=True, search_recipe="", reader_query=False, image_query=False,
+            open_citations=True, instruction=strategy.instruction +
+            " Search independently for one concrete fact that changes the reader's understanding. "
+            "A reputable dated article or independent fact-check can establish this narrow fact. "
+            "Use the exact article URL and only the part its text supports. Keep necessary qualifications. "
+            "Do not infer a denial from a lack of reports. Abstain if the fact cannot be verified.",
+        ).encode()
+        from note_writer.paratera import fresh_research
+        metrics = {}
+        token = fresh_research.set(metrics)
+        try:
+            retry = assess(post, log, alternative, mode="public", trace_stage=ARM + "_narrow", **model_args)
+        finally:
+            fresh_research.reset(token)
+        if log:
+            record(log, event="public_narrow_search", post_id=post.post.post_id, outcome=retry.outcome, **metrics)
+        if not quota_selection.scored(retry):
+            return (draft if retry.outcome == "error" else retry), None
+        return quota_selection.choose(post, log, [(retry, alternative)], hosts, model, verify_positive,
+                                      wide=True, expand=True, rank_pairs=True)
     variants = [(draft, policy)]
     compare = (has_lead and draft.outcome == "positive" and quota_selection.scored(draft)
                and draft.score < REVISION_TARGET and quota_selection.intact(post))
@@ -848,8 +880,6 @@ def _study_claimed(post, log, policy, assess, hosts, model, *, wide=False, allow
         revised = assess(post, log, policy, rejected=chosen.note, require_changed_text=True,
                          mode="public", trace_stage=ARM + "_claim_focus", revision_source_scope="expand",
                          previously_scored_hashes=hashes, revision_hint=CLAIM_REVISION, **model_args)
-        if revised.outcome == NO_NOTE_NEEDED:
-            return revised, None
         if quota_selection.scored(revised) and quota_selection.digest(revised) not in hashes:
             alternative, evidence = quota_selection.choose(
                 post, log, [(revised, policy)], hosts, model, verify_positive, **review)
@@ -991,6 +1021,33 @@ def _fresh_assessor(db, log, selected, assess):
     return fresh
 
 
+# Valid only during the synchronous handoff from ranking to the single sender.
+current_review = ContextVar("current_review", default=None)
+
+
+def same_original(before, after):
+    def identity(p):
+        if p:
+            return (p.post_id, p.author_id, p.created_at, p.text,
+                    [(m.media_key, m.media_type, m.url, m.preview_image_url) for m in p.media])
+    return (after is not None and quota_selection.intact(before) and quota_selection.intact(after)
+            and all(identity(getattr(before, key)) == identity(getattr(after, key))
+                    for key in ("post", "quoted_post", "in_reply_to_post")))
+
+
+def fresh_approval(note, current):
+    handoff = current_review.get()
+    if handoff is None:
+        return False
+    original, draft, route, started = handoff
+    single = (draft.quota_review and draft.quota_review.basis == "single_pass"
+              and draft.all_citations_opened and quota_selection.eligible(draft, route, wide=True)
+              and draft.quota_review.relation in quota_selection.DIRECT)
+    return (0 <= time.monotonic() - started < 120 and draft.note == note
+            and original.post.post_id == note.post_id and (single or _graded(draft, route))
+            and same_original(original, current))
+
+
 def _graded(draft, route):
     review = draft.quota_review
     return (quota_selection.eligible(draft, route, wide=True) and review is not None
@@ -998,7 +1055,7 @@ def _graded(draft, route):
 
 
 def _rank_batch(jobs, log):
-    """Wait for all workers before sorting. Never let response latency choose a winner."""
+    """Rank a snapshot of completed workers by quality and freshness."""
     scores = {}
     for job in jobs:
         if not job.exception():
@@ -1019,6 +1076,17 @@ def _rank_batch(jobs, log):
         record(log, event="public_pair_ranking", studied=len(jobs), ranked=[rows[j] for j in ordered])
     # Persist abstentions and failed checks even if the first publish uses the last slot.
     return [j for j in jobs if j not in rows] + ordered
+
+
+def _ready_ranked(jobs, log):
+    """Stream completed work to the single database and publication owner."""
+    pending = dict(jobs)
+    while pending:
+        wait(pending, return_when=FIRST_COMPLETED)
+        ready = {j: value for j, value in pending.items() if j.done()}
+        for j in ready:
+            del pending[j]
+        yield from _rank_batch(ready, log)
 
 
 def _research_rounds(db, args, workers, selected, listed, pace, wide, policy, assess, model, end, horizon):
@@ -1044,7 +1112,7 @@ def _research_rounds(db, args, workers, selected, listed, pace, wide, policy, as
             return quota_selection.preference(*job.result())
 
         if rank_pairs:
-            ordered = _rank_batch(jobs, args.log)
+            ordered = _ready_ranked(jobs, args.log)
         else:
             ordered = sorted(jobs, key=preference, reverse=True) if wide else as_completed(jobs)
         for job in ordered:
@@ -1054,8 +1122,11 @@ def _research_rounds(db, args, workers, selected, listed, pace, wide, policy, as
     if not wide or time.time() >= end:
         return
     # Use idle research workers to clear outstanding second opinions after the main queue drains.
-    width = args.workers if expand and not selected else abstention_review.LIMIT
-    pending = abstention_review.pending(db, listed, pace, time.time(), horizon, width=width)
+    width = abstention_review.LIMIT
+    if expand:
+        width = max(width, min(16, args.workers) - len(selected))
+    pending = abstention_review.pending(db, listed, pace, time.time(), horizon, width=width,
+                                         ranked=expand, log=args.log)
     if not pending or refresh(db, args.log, time.time()) <= 0:
         return
     leads = abstention_review.reconsider(db, args.log, workers, pending, model or args.model, end, horizon)
@@ -1092,7 +1163,7 @@ def early_arrivals(db, listed, pace, now, horizon):
     return ordered[:4]
 
 
-def expanded_candidates(db, listed, pace, now, horizon):
+def expanded_candidates(db, listed, pace, now, horizon, *, width=4):
     """Give unresolved research one new source-first attempt, without reopening the submission queue."""
     db.execute("""CREATE TABLE IF NOT EXISTS public_expanded_research(
         post TEXT PRIMARY KEY, checked REAL NOT NULL, prior_outcome TEXT, prior_score REAL)""")
@@ -1116,7 +1187,7 @@ def expanded_candidates(db, listed, pace, now, horizon):
     with db:
         chosen = []
         ordered = sorted(ranked, key=lambda row: row[:2], reverse=True)
-        for _, pid, post in ordered[:4]:
+        for _, pid, post in ordered[:max(1, min(16, width))]:
             outcome, precheck, _ = unresolved[pid]
             if db.execute("""INSERT OR IGNORE INTO public_expanded_research
                     SELECT ?,?,?,? WHERE NOT EXISTS (
@@ -1126,14 +1197,162 @@ def expanded_candidates(db, listed, pace, now, horizon):
     return chosen
 
 
+def restored_media_batch(db, listed, pace, now, horizon, width):
+    """Retry an interrupted attempt once if the complete attachment set is now readable."""
+    from note_writer.paratera import inline_image
+    from note_writer.write_note import attached_images
+    from requests import RequestException
+
+    db.execute("CREATE TABLE IF NOT EXISTS quota_repair_pass(post TEXT PRIMARY KEY, checked REAL)")
+    db.execute("CREATE TABLE IF NOT EXISTS quota_media_recheck(post TEXT PRIMARY KEY, checked REAL)")
+    failed = {pid for pid, in db.execute("""
+        SELECT c.post FROM public_quota_candidates c JOIN quota_repair_pass r USING(post)
+        WHERE c.verified IS NULL AND c.outcome='error' AND c.last_attempt>=r.checked AND c.last_attempt<=?
+          AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=c.post)
+          AND NOT EXISTS (SELECT 1 FROM quota_media_recheck m WHERE m.post=c.post)
+        """, (now-120,))}
+    candidates = [item for item in listed if item.post.post_id in failed and attached_images(item)
+                  and rising_posts.fresh(item, now, horizon) and quota_selection.intact(item)]
+    ranked = sorted(candidates, key=lambda item: pace[item.post.post_id].key, reverse=True)
+    available = []
+    for item in ranked[:width]:
+        pid = item.post.post_id
+        with db:
+            if not db.execute("""INSERT OR IGNORE INTO quota_media_recheck SELECT ?,?
+                WHERE NOT EXISTS (SELECT 1 FROM submissions WHERE mode='public' AND post=?)""",
+                              (pid, now, pid)).rowcount:
+                continue
+        try:
+            for _, url in attached_images(item):
+                inline_image(url)
+        except (RequestException, ValueError):
+            continue
+        available.append(item)
+    return available
+
+
+def claim_batch(db, listed, pace, now, horizon, width, *, reserved=()):
+    """Re-evaluate old abstentions once under the new source-backed workflow."""
+    from note_writer.reader_sources import request_leads
+    db.execute("CREATE TABLE IF NOT EXISTS quota_claim_pass(post TEXT PRIMARY KEY, checked REAL)")
+    db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe(post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
+    occupied = {item.post.post_id for item in reserved}
+    width -= len(occupied)
+    if width <= 0:
+        return []
+    db.execute("CREATE TABLE IF NOT EXISTS quota_format_recovery(post TEXT PRIMARY KEY, checked REAL)")
+    previous = {pid: (label, level, json.loads(raw or "{}")) for pid, label, level, raw in db.execute("""
+        SELECT c.post,c.outcome,c.level,p.ratings FROM public_quota_candidates c
+        LEFT JOIN quota_record_probe p ON p.post=c.post
+        WHERE c.attempts>0 AND c.verified IS NULL AND c.last_attempt<=?
+          AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=c.post)
+          AND (c.outcome='error' OR NOT EXISTS (SELECT 1 FROM quota_claim_pass r WHERE r.post=c.post))
+          AND NOT EXISTS (SELECT 1 FROM quota_format_recovery r WHERE r.post=c.post)
+        """, (now-300,)) if label in ("error", NO_NOTE_NEEDED, *quota_rank.RESEARCH_AGAIN)}
+    ranked = []
+    fit = post_cohorts.monthly_fit()
+    for item in listed:
+        pid = item.post.post_id
+        if pid in occupied or pid not in previous or not rising_posts.fresh(item, now, horizon) or not quota_selection.intact(item):
+            continue
+        label, level, probe = previous[pid]
+        score = quota_rank.score(item, pace[pid], now, horizon, fit, probe.get("evidence", 0),
+                                 probe.get("issue", level/3), probe.get("clarity", 0),
+                                 probe.get("direct", False), smooth=True)["score"]
+        urls, hints = request_leads(item)
+        score += 4 * bool(urls) + 2 * bool(hints) - 6 * (label == NO_NOTE_NEEDED)
+        lead = probe.get("record_url")
+        if isinstance(lead, str) and lead.startswith("https://"):
+            item = item.model_copy(update={"probe_record_url": lead})
+        ranked.append((score, pid, item))
+    with db:
+        chosen = []
+        for _, pid, item in sorted(ranked, key=lambda r:r[0], reverse=True)[:width]:
+            table = "quota_format_recovery" if previous[pid][0] == "error" else "quota_claim_pass"
+            if db.execute(f"""INSERT OR IGNORE INTO {table} SELECT ?,?
+                    WHERE NOT EXISTS (SELECT 1 FROM submissions WHERE mode='public' AND post=?)""",
+                          (pid, now, pid)).rowcount:
+                chosen.append(item)
+        return chosen
+
+
+def recovery_batch(db, listed, pace, now, horizon, width):
+    """One additional pass for failed calls and unresolved drafts, never a prior submission."""
+    db.execute("CREATE TABLE IF NOT EXISTS quota_repair_pass(post TEXT PRIMARY KEY, checked REAL)")
+    pool = {pid: (outcome, level) for pid, outcome, level in db.execute("""
+        SELECT c.post,c.outcome,c.level FROM public_quota_candidates c
+        WHERE c.verified IS NULL AND c.attempts>0 AND c.last_attempt<=?
+          AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=c.post)
+          AND NOT EXISTS (SELECT 1 FROM quota_repair_pass r WHERE r.post=c.post)
+        """, (now-120,)) if outcome in (*quota_rank.RESEARCH_AGAIN, "error")}
+    ranked = []
+    fit = post_cohorts.monthly_fit()
+    for item in listed:
+        pid = item.post.post_id
+        if pid not in pool or not rising_posts.fresh(item, now, horizon) or not quota_selection.intact(item):
+            continue
+        outcome, level = pool[pid]
+        score = quota_rank.score(item, pace[pid], now, horizon, fit, 0, level/3, 0, smooth=True)["score"]
+        ranked.append((score + 5 * (outcome == "error"), pid, item))
+    with db:
+        return [item for _, pid, item in sorted(ranked, key=lambda r:r[0], reverse=True)[:width]
+                if db.execute("""INSERT OR IGNORE INTO quota_repair_pass SELECT ?,?
+                    WHERE NOT EXISTS (SELECT 1 FROM submissions WHERE mode='public' AND post=?)""",
+                              (pid, now, pid)).rowcount]
+
+
+def source_first_candidates(db, listed, pace, now, horizon, width):
+    """Reopen known leads once, plus one bounded recovery for technical failures."""
+    from note_writer.reader_sources import request_leads, status_id
+
+    db.execute("CREATE TABLE IF NOT EXISTS quota_source_first(post TEXT PRIMARY KEY, checked REAL)")
+    db.execute("CREATE TABLE IF NOT EXISTS quota_source_recovery(post TEXT PRIMARY KEY, checked REAL)")
+    db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe(post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
+    eligible = {pid: (level, json.loads(raw or "{}"), recovery) for pid, level, raw, outcome, recovery in db.execute("""
+        SELECT c.post,c.level,p.ratings,c.outcome,f.post IS NOT NULL FROM public_quota_candidates c
+        LEFT JOIN quota_source_first f ON f.post=c.post
+        LEFT JOIN quota_record_probe p ON p.post=c.post AND p.checked>?
+        WHERE c.verified IS NULL AND c.attempts>0 AND c.last_attempt<=?
+          AND NOT EXISTS (SELECT 1 FROM submissions s WHERE s.mode='public' AND s.post=c.post)
+          AND (f.post IS NULL OR (c.outcome='error' AND c.last_attempt>=f.checked))
+          AND NOT EXISTS (SELECT 1 FROM quota_source_recovery r WHERE r.post=c.post)
+        """, (now-horizon, now-300)) if outcome in (*quota_rank.RESEARCH_AGAIN, "error")}
+    fit = post_cohorts.monthly_fit()
+    ranked = []
+    for post in listed:
+        pid = post.post.post_id
+        if pid not in eligible or not rising_posts.fresh(post, now, horizon) or not quota_selection.intact(post):
+            continue
+        level, probe, _ = eligible[pid]
+        leads, _ = request_leads(post)
+        urls = [probe.get("record_url"), *leads]
+        lead = next((u for u in urls if isinstance(u, str) and u.startswith("https://") and not status_id(u)), None)
+        if lead:
+            score = quota_rank.score(post, pace[pid], now, horizon, fit, probe.get("evidence", 0),
+                                     probe.get("issue", level/3), probe.get("clarity", 0),
+                                     probe.get("direct", False), smooth=True)["score"]
+            ranked.append((score, pid, post.model_copy(update={"probe_record_url": lead})))
+    chosen = []
+    with db:
+        for _, pid, post in sorted(ranked, key=lambda r: r[0], reverse=True)[:width]:
+            table = "quota_source_recovery" if eligible[pid][2] else "quota_source_first"
+            if db.execute(f"""INSERT OR IGNORE INTO {table} SELECT ?,?
+                WHERE NOT EXISTS (SELECT 1 FROM submissions WHERE mode='public' AND post=?)""",
+                          (pid, now, pid)).rowcount:
+                chosen.append(post)
+    return chosen
+
+
 def research_policy(serving_policy, *, wide, expand):
     strategy = rsi.ResearchStrategy.decode(serving_policy)
     return replace(
         strategy,
         instruction=(strategy.instruction + "\n" + GUIDE + (
-            "\n" + quota_selection.BLIND_GUIDE +
-            " Write one compact correction in the original language, using the decisive primary record. "
-            "Prefer a clear official passage and its exact working link. Preserve time, units and exceptions. "
+            "\nCheck the strongest fair reading of the post. Write one compact correction in the original language. "
+            "Prefer the primary record. One reliable, attributable news report or fact check can suffice "
+            "if its text directly settles a specific factual point. State the source's finding with its "
+            "limits. If the rest is unresolved, omit it and correct only the material point established. "
+            "Do not infer truth from repetition. Preserve time, units and exceptions. "
             "Do not repeat the claim, attack the author, or add a conclusion beyond the record. "
             "Before writing, test whether the original and the correction could both be true "
             "without materially changing a reader's understanding. If so, abstain. "
@@ -1211,10 +1430,21 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                 listed = [p for p in listed if within_tier(p, pace[p.post.post_id], now, horizon)]
         else:
             listed = [p for p in listed if rising_posts.fresh(p, now, HORIZON)]
+    if expand and os.getenv("NOTE_RANKED_ONCE") == "1":
+        import ranked_once
+        return ranked_once.run(db, args, listed, assess, remember, flush, end, serving, budget, horizon)
     # Rank the whole visible feed. A single early arrival must not starve other workers.
     compare = wide and getattr(args, "public_multi_agent", False)
     width = min(16, max(10, args.workers)) if compare else 10
-    pool = candidates(
+    source_first = expand and os.getenv("NOTE_SOURCE_FIRST") == "1"
+    known = source_first_candidates(db, listed, pace, now, horizon, width) if source_first else []
+    if known:
+        record(args.log, event="public_source_first", selected=len(known))
+    if not known and source_first and os.getenv("NOTE_REPAIR_PASS") == "1":
+        known = restored_media_batch(db, listed, pace, now, horizon, width)
+        if known:
+            record(args.log, event="public_restored_media", selected=len(known))
+    pool = known or candidates(
         db, listed, research_model or args.model, now, args.log,
         prepare_for=prepare_for, pace=pace, wide=wide,
         open_quota_fallback=remaining > 0 and getattr(args, "public_research_on_quota", False),
@@ -1223,9 +1453,18 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
            if getattr(args, "public_multi_agent", False) else {}),
     )
     if expand and not pool:
-        pool = expanded_candidates(db, listed, pace, now, horizon)
+        pool = expanded_candidates(db, listed, pace, now, horizon, width=width)
         if pool:
             record(args.log, event="public_expanded_research", selected=len(pool))
+    if not pool and source_first and os.getenv("NOTE_REPAIR_PASS") == "1":
+        pool = recovery_batch(db, listed, pace, now, horizon, width)
+        if pool:
+            record(args.log, event="public_repair_batch", selected=len(pool))
+    claim_pass = source_first and os.getenv("NOTE_CLAIM_PASS") == "1"
+    if claim_pass and len(pool) < width:
+        extra = claim_batch(db, listed, pace, now, horizon, width, reserved=pool)
+        pool = [*pool, *extra]
+        record(args.log, event="public_claim_pass", selected=len(extra))
     fit = getattr(args, "public_type_fit", None) if getattr(args, "public_reader_priority", False) else None
     research_at = time.time()
     if horizon > LATE and wide and not expand:
@@ -1245,7 +1484,7 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
              "state": pace[p.post.post_id].state, "impressions_per_hour": round(pace[p.post.post_id].per_hour),
              "recent_rate": pace[p.post.post_id].recent_rate, "acceleration": pace[p.post.post_id].acceleration}
             for p in selected])
-    if not selected and not (wide and abstention_review.pending(db, listed, pace, research_at, horizon)):
+    if not selected and not (wide and abstention_review.pending(db, listed, pace, research_at, horizon, ranked=expand)):
         return 0
     with db:
         db.executemany(
@@ -1256,6 +1495,16 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
             [dict(expiry_params(now, horizon), post=p.post.post_id) for p in selected],
         )
     policy = research_policy(serving.serving_policy, wide=wide, expand=expand)
+    if claim_pass:
+        strategy = rsi.ResearchStrategy.decode(policy)
+        policy = replace(strategy, instruction=strategy.instruction +
+                         " Identify the specific factual premise embedded in the original post before "
+                         "judging tone. Test the premise against one concrete dated record. A question "
+                         "or opinion may include a factual assertion. Distinguish it from a quoted claim. "
+                         "Only correct a material error supported directly by the opened record.").encode()
+    if source_first:
+        policy = replace(rsi.ResearchStrategy.decode(policy), search_recipe="", reader_query=False,
+                         image_query=False).encode()
     record(
         args.log,
         event="public_quota_batch",
@@ -1359,7 +1608,12 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
             )
             if route:
                 if getattr(args, "public_research_on_quota", False):
-                    flush(db, args.log, "public", selected_post=p.post.post_id)
+                    handoff = (p, draft, route, time.monotonic()) if compare and expand else None
+                    token = current_review.set(handoff)
+                    try:
+                        flush(db, args.log, "public", selected_post=p.post.post_id)
+                    finally:
+                        current_review.reset(token)
                     if draft.note and not compare:
                         repair_withheld(db, args, p, draft.note, used_policy, assess, flush, end, research_model)
                     state = db.execute("SELECT stage,send_attempted,withheld_reason FROM submissions WHERE mode='public' AND post=?",
@@ -1392,5 +1646,5 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
                       (post.post.post_id,)).fetchone():
             slots -= 1
     if second_pass_stats is not None and wide and not (selected or researched):
-        second_pass_stats["more_abstentions"] = bool(abstention_review.pending(db, listed, pace, time.time(), horizon))
+        second_pass_stats["more_abstentions"] = bool(abstention_review.pending(db, listed, pace, time.time(), horizon, ranked=expand))
     return max(len(selected), researched)

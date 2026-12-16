@@ -108,6 +108,62 @@ class AutomaticFinalReviewTests(TestCase):
         ).fetchone()
         self.assertEqual(tuple(row), ("confirmed", "900", 1, sha256(self.note.note_text.encode()).hexdigest()))
 
+    def handoff(self):
+        import time
+        from draft import Draft, QuotaReview
+        compete.save(self.db, "public_expand_review", True)
+        digest = sha256(self.note.note_text.encode()).hexdigest()
+        review = QuotaReview(digest, .4, "gateway_pages", "direct_evidence", "positive", "", 95)
+        draft = Draft("positive", self.note, score=.4, quota_review=review)
+        token = public_quota.current_review.set((self.post("10"), draft, review.route, time.monotonic()))
+        self.addCleanup(public_quota.current_review.reset, token)
+
+    def test_ranked_once_negative_scores_and_duplicate_posts(self):
+        import ranked_once
+        from draft import Draft
+        from types import SimpleNamespace
+        compete.save(self.db, "public_expand_review", True)
+        args = SimpleNamespace(log=self.log, model="fixture", public_quota_model="fixture",
+                               workers=4, public_scope_publisher=[])
+        def candidate(pid, score):
+            return Draft("nonpositive", self.note.model_copy(update={"post_id":pid}), score, True)
+        def check(post, note, hosts, *, model, audit, final):
+            audit.update(supported=True, all_citations_checked=note.post_id!="14", relation="direct_evidence")
+            return "gateway_pages"
+        sample = [candidate("11",-2.5), candidate("12",-.3), candidate("12",-.7), candidate("14",-.1)]
+        self.submit.side_effect = [{"data":{"id":"901"}},{"data":{"id":"902"}}]
+        with patch.object(ranked_once,"previews",return_value=sample), patch.object(public_quota,"verify_positive",check):
+            ranked_once.run(self.db,args,[self.post(i) for i in ("11","12","14")],None,compete.remember,
+                            compete.flush,self.now+100,SimpleNamespace(serving_policy="",generation=1),2,96*3600)
+        self.assertEqual([c.args[0].post_id for c in self.submit.call_args_list],["12","11"])
+        self.panel.assert_not_called()
+
+    def test_live_pair_sends_once_without_duplicate_review(self):
+        self.handoff()
+        self.send()
+        self.send()
+        self.verify.assert_not_called()
+        self.panel.assert_not_called()
+        self.history.assert_called_once_with(test_mode=False)
+        self.submit.assert_called_once_with(self.note, test_mode=False)
+        self.receipt.assert_called_once()
+
+    def test_changed_context_rechecks_instead_of_reusing(self):
+        self.handoff()
+        changed = self.post("10")
+        changed.post.text = "Edited"
+        self.original.side_effect = lambda pid: changed
+        self.verify.return_value = None
+        self.send()
+        self.verify.assert_called_once()
+        self.submit.assert_not_called()
+
+    def test_live_pair_respects_account_history(self):
+        self.handoff()
+        self.history.return_value = [{"post_id": "10"}]
+        self.send()
+        self.submit.assert_not_called()
+
     def test_repeated_unreadable_source_retires_unsent_draft_for_one_rewrite(self):
         compete.save(self.db, "public_expand_review", True)
 

@@ -1,0 +1,130 @@
+"""Opt-in, one-pass session. No rewrites, debate, or repeated scoring."""
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from hashlib import sha256
+
+import public_quota as q
+import quota_selection as selection
+import rising_posts
+import rsi
+from data_models import ProposedMisleadingNote
+from draft import Draft, QuotaReview
+from iterate import record
+from note_writer.reader_sources import request_leads
+from note_writer.source_records import citation_links
+from note_writer.write_note import URL_PATTERN
+
+
+def previews(log, visible):
+    path = log.with_name("draft-previews.jsonl")
+    if not path.exists():
+        return []
+    history = {(e.get("post_id"), e.get("draft_hash"), e.get("score"))
+               for e in q.read_events(log) if e.get("event") == "draft_attempt"
+               and e.get("mode") == "public" and e.get("verified") is True}
+    found = {}
+    for row in q.read_events(path):
+        pid, score, text = row.get("post_id"), row.get("score"), row.get("note_text")
+        if pid not in visible or not selection.valid_score(score) or not isinstance(text, str):
+            continue
+        digest = sha256(text.encode()).hexdigest()
+        if digest != row.get("draft_hash") or (pid, digest, score) not in history:
+            continue
+        note = ProposedMisleadingNote(post_id=pid, note_text=text,
+            misleading_tags=row.get("misleading_tags") or ["missing_important_context"])
+        found[pid, digest] = Draft("positive" if score > 0 else "nonpositive", note, score, True)
+    return sorted(found.values(), key=lambda d: d.score, reverse=True)
+
+
+def check(post, draft, hosts, model, policy):
+    note = draft.note
+    if (not selection.scored(draft) or note.post_id != post.post.post_id or not selection.intact(post)
+            or not note.trustworthy_sources or not note.misleading_tags or not citation_links(note.note_text)
+            or not 0 < len(URL_PATTERN.sub("", note.note_text).strip()) <= 280):
+        return None
+    audit = {}
+    route = q.verify_positive(post, note, hosts, model=model, audit=audit, final=False)
+    if not (route and audit.get("supported") is True and audit.get("all_citations_checked") is True
+            and audit.get("relation") in selection.DIRECT):
+        return None
+    review = QuotaReview(selection.digest(draft), draft.score, route, audit["relation"], "single_pass", policy)
+    return replace(draft, quota_review=review, all_citations_opened=True), route, time.monotonic()
+
+
+def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon):
+    now = time.time()
+    db.execute("CREATE TABLE IF NOT EXISTS ranked_once_attempt(post TEXT PRIMARY KEY, checked REAL)")
+    seen = {row[0] for row in db.execute("""SELECT post FROM submissions WHERE mode='public'
+        UNION SELECT post FROM ranked_once_attempt""")}
+    visible = {p.post.post_id:p for p in posts if p.post.post_id not in seen
+               and selection.intact(p) and rising_posts.fresh(p, now, horizon)}
+    if not visible:
+        return 0
+    model = args.public_quota_model or args.model
+    strategy = rsi.ResearchStrategy.decode(q.research_policy(serving.serving_policy, wide=True, expand=True))
+    policy = replace(strategy, search_recipe="", reader_query=False, image_query=False,
+                     separate_research=True, open_citations=True).encode()
+    def priority(p):
+        links, hints = request_leads(p)
+        age = (now - p.post.created_at.timestamp()) / 3600
+        return (age < 48, bool(links), bool(hints), -age)
+    width = min(16, max(1, args.workers))
+    saved = previews(args.log, visible)[:width]
+    selected = list(dict.fromkeys(d.note.post_id for d in saved)) if saved else [
+        p.post.post_id for p in sorted(visible.values(),key=priority,reverse=True)[:width]]
+    with db:
+        db.executemany("INSERT OR IGNORE INTO ranked_once_attempt VALUES(?,?)", [(pid,now) for pid in selected])
+    record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget)
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        if not saved:
+            futures = [pool.submit(assess, visible[pid], args.log, policy, mode="public",
+                       trace_stage="ranked_once", research_model=model, verification_model=model) for pid in selected]
+            for future in futures:
+                try:
+                    draft = future.result()
+                    if selection.scored(draft):
+                        saved.append(draft)
+                except Exception as exc:
+                    record(args.log,event="ranked_draft_error",error=type(exc).__name__)
+        saved.sort(key=lambda d:d.score,reverse=True)
+        record(args.log,event="ranked_shortlist",scores=[d.score for d in saved])
+        checks = [(d,pool.submit(check,visible[d.note.post_id],d,args.public_scope_publisher or (),model,policy))
+                  for d in saved if d.note.post_id in visible]
+        for d, future in checks:
+            pid = d.note.post_id
+            if budget <= 0 or time.time() >= end:
+                break
+            if db.execute("SELECT 1 FROM submissions WHERE mode='public' AND (stage='sending' OR post=?)",(pid,)).fetchone():
+                continue
+            try:
+                result = future.result()
+            except Exception as exc:
+                record(args.log,event="ranked_check_error",error=type(exc).__name__,post_id=pid)
+                continue
+            record(args.log,event="ranked_check",post_id=pid,score=d.score,passed=bool(result))
+            if not result:
+                continue
+            draft, route, checked = result
+            item = visible[pid]
+            if not rising_posts.fresh(item,time.time(),horizon):
+                continue
+            with db:
+                db.execute("INSERT OR IGNORE INTO public_quota_candidates(post,level) VALUES(?,0)",(pid,))
+                db.execute("""UPDATE public_quota_candidates SET score=?,verified=?,scored_digest=?,
+                            review_basis='single_pass',last_attempt=?,attempts=attempts+1 WHERE post=?""",
+                           (draft.score,route,selection.digest(draft),time.time(),pid))
+                trial = rsi.Trial(serving.generation,args.model,policy,"",q.ARM)
+                remember(db,"public",item,trial,(draft,None,q.ARM,draft),"public/"+args.model+"/"+q.ARM)
+            token = q.current_review.set((item,draft,route,checked))
+            try:
+                flush(db,args.log,"public",selected_post=pid)
+            finally:
+                q.current_review.reset(token)
+            state = db.execute("SELECT stage FROM submissions WHERE mode='public' AND post=?",(pid,)).fetchone()
+            if state and state[0] == "confirmed":
+                budget -= 1
+            elif state and state[0] in ("sending","ready"):
+                break
+    return len(selected)

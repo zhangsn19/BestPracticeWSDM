@@ -1,0 +1,246 @@
+import json
+from unittest import TestCase
+from unittest.mock import patch
+
+from note_writer import paratera as gateway
+
+
+class GatewayTests(TestCase):
+    def test_citation_needs_exact_page_body(self):
+        url = "https://example.org/story"
+        for page, expected in [(None, []), ("Headline\nFull text here", ["Full text here"])]:
+            actions = []
+            with patch.object(gateway, "read_page", return_value=page), patch.object(
+                gateway, "chat", return_value='{"passages":["Full text here","missing statement"]}'
+            ) as chat:
+                result = gateway.answer("test", "Open\n" + json.dumps({"url": url}),
+                                        {"properties": {"passages": {}}}, (), True, actions, 5)
+                self.assertEqual(result["passages"], expected)
+                self.assertEqual(actions, [url] if page else [])
+                self.assertEqual(chat.call_count, int(bool(page)))
+
+    def test_negative_material_verdict_does_not_require_invented_excerpts(self):
+        from note_writer.write_note import MATERIAL_SCHEMA
+        with patch.object(gateway, "chat", return_value='{"supported":false}') as call:
+            decision = gateway.answer("test", "Check", MATERIAL_SCHEMA, (), False, None, 5)
+            call.assert_called_once()
+            self.assertFalse(decision["supported"])
+        with patch.object(gateway, "chat", return_value='{"supported":true}'), self.assertRaises(ValueError):
+            gateway.answer("test", "Check", MATERIAL_SCHEMA, (), False, None, 5)
+
+    def test_recorded_bodies_come_from_reader_only(self):
+        from note_writer.claim_scope import OpenedPages
+        actions = OpenedPages()
+        with patch.object(gateway, "read_page", return_value="Actual article"), patch.object(
+            gateway, "chat", return_value='{"supported":true,"bodies":{"https://example.org":"fabricated"}}'
+        ):
+            gateway.answer("test", "Verify https://example.org", {"properties":{"supported":{}}},
+                           (), True, actions, 10)
+        self.assertEqual(actions.bodies, {"https://example.org": "Actual article"})
+
+    def test_repeat_extraction_reopens_and_invalidates_changed_body(self):
+        prompt = 'Check repeat\n{"url":"https://example.org/repeat"}'
+        with patch.object(gateway, "read_page", side_effect=["first", "first", "changed"]), patch.object(
+            gateway, "chat", side_effect=['{"passages":["first"]}', '{"passages":["changed"]}']
+        ) as chat:
+            for expected in ("first", "first", "changed"):
+                actions = []
+                data = gateway.answer("test", prompt, {"properties":{"passages":{}}}, (), True, actions, 10)
+                self.assertEqual(data["passages"], [expected])
+                self.assertEqual(actions, ["https://example.org/repeat"])
+            self.assertEqual(chat.call_count, 2)
+
+    def test_no_page_action_for_search_results(self):
+        with patch.object(gateway, "chat", side_effect=[
+            '{"urls":["https://example.org/story"]}', '{"decision":"NOT ENOUGH EVIDENCE"}'
+        ]), patch.object(gateway, "read_page", return_value=None):
+            actions = []
+            gateway.answer("test", "Check", {"properties": {"decision": {}}}, (), True, actions, 10)
+            self.assertEqual(actions, [])
+
+    def test_only_public_https(self):
+        with patch.object(gateway.requests, "get") as dns, patch.object(gateway.urllib3, "HTTPSConnectionPool") as pool:
+            dns.return_value.status_code = 200
+            dns.return_value.json.return_value = {"Answer": [{"type": 1, "data": "192.168.1.1"}]}
+            for url in ("https://localhost/", "https://127.0.0.1/", "http://example.org",
+                        "https://example.org:8000/", "https://example.org/path"):
+                self.assertIsNone(gateway.read_page(url, "test"))
+            pool.assert_not_called()
+
+    def test_offline_review_does_not_search(self):
+        with patch.object(gateway, "chat", return_value='{"supported":true}') as chat:
+            result = gateway.answer("test", "Claim", {"properties": {"supported": {}}}, (), False, [], 10)
+            self.assertTrue(result["supported"])
+            self.assertEqual(chat.call_args.args[1], gateway.WRITER)
+            self.assertFalse(chat.call_args.kwargs["search"])
+
+
+    def test_incomplete_result_needs_fresh_answer(self):
+        with patch.object(gateway, "chat", side_effect=['{}', '{"supported":false}']) as call:
+            result = gateway.answer("test", "Claim", {"properties": {"supported": {}}}, (), False, [], 10)
+            self.assertFalse(result["supported"])
+            self.assertEqual(call.call_count, 2)
+        with patch.object(gateway, "chat", return_value='{"sources":[{}]}'), self.assertRaises(ValueError):
+            gateway.answer("test", "Claim", {"properties": {
+                "sources": {"items": {"properties": {"url": {}}}}}}, (), False, [], 10)
+
+    def test_bounded_image_redirect_and_transient_ssl(self):
+        from unittest.mock import MagicMock
+        def response(code, location=""):
+            r = MagicMock()
+            r.__enter__.return_value = r
+            r.status_code = code
+            r.headers = {"Location": location, "Content-Type": "image/jpeg"}
+            r.iter_content.return_value = [b"test"]
+            return r
+        gateway.inline_image.cache_clear()
+        self.addCleanup(gateway.inline_image.cache_clear)
+        with patch.object(gateway.requests, "get", side_effect=[
+            gateway.requests.exceptions.SSLError("EOF"), response(307, "/b"), response(200)
+        ]) as get:
+            for _ in range(2):
+                self.assertTrue(gateway.inline_image("https://pbs.twimg.com/a").endswith("dGVzdA=="))
+            self.assertEqual(get.call_count, 3)
+        for location in ("https://example.org/c", "http://pbs.twimg.com/c", "/loop"):
+            with patch.object(gateway.requests, "get", return_value=response(307, location)) as get:
+                with self.assertRaises(gateway.ImageUnavailable):
+                    gateway.inline_image("https://pbs.twimg.com/loop")
+                get.assert_called_once()
+
+    def test_missing_preview_can_only_fall_back_in_batch_ranking(self):
+        import os
+        with patch.dict(os.environ, {"NOTE_SOURCE_FIRST":"1"}), patch.object(gateway, "chat", side_effect=[
+            gateway.ImageUnavailable(), '{"0":[{"record_url":"https://fake.example/", "evidence":2}]}'
+        ]) as chat:
+            result = gateway.answer("test", "Rank", {"properties":{"0":{}}}, (("preview","bad"),), True, None, 5)
+            self.assertEqual(result["0"][0], {"record_url":"", "evidence":0})
+            self.assertEqual(chat.call_args.args[3], ())
+            self.assertFalse(chat.call_args.kwargs["search"])
+
+    def test_retry_names_invalid_field_without_echoing_values(self):
+        with patch.object(gateway, "chat", side_effect=['{"supported":"untrusted"}', '{"supported":false}']) as call:
+            gateway.answer("test", "Claim", {"properties":{"supported":{"type":"boolean"}}}, (), False, [], 10)
+            self.assertIn('prior response: ["supported"]', call.call_args.args[2])
+            self.assertNotIn("untrusted", call.call_args.args[2])
+            self.assertEqual([c.args[1] for c in call.call_args_list], [gateway.WRITER, gateway.SEARCH])
+            self.assertTrue(all(not c.kwargs["search"] for c in call.call_args_list))
+
+    def test_media_retry_preserves_images_and_requires_valid_verdict(self):
+        images = (("preview", "https://pbs.twimg.com/img"),)
+        with patch.object(gateway, "chat", side_effect=['{}', '{"supported":false}']) as call:
+            result = gateway.answer("test", "Check", {"properties":{"supported":{"type":"boolean"}}},
+                                    images, False, None, 5)
+            self.assertFalse(result["supported"])
+            self.assertEqual(call.call_args.args[1:2], ("GLM-4.5V",))
+            self.assertEqual(call.call_args.args[3], images)
+
+    def test_abstention_does_not_invent_evidence(self):
+        from note_writer.write_note import SOURCE_RECORD_SCHEMA
+        with patch.object(gateway, "chat", return_value='{"decision":"NOT ENOUGH EVIDENCE"}') as call:
+            answer = gateway.answer("test", "Claim", SOURCE_RECORD_SCHEMA, (), False, [], 10)
+            self.assertEqual(answer["sources"], [])
+            call.assert_called_once()
+        with patch.object(gateway, "chat", return_value='{"decision":"WRITE NOTE"}'), self.assertRaises(gateway.SchemaMismatch):
+            gateway.answer("test", "Claim", SOURCE_RECORD_SCHEMA, (), False, [], 10)
+
+    def test_image_origin_and_preserved_label(self):
+        with self.assertRaises(ValueError):
+            gateway.inline_image("https://invalid.example/some.jpg")
+        with patch.object(gateway, "inline_image", return_value="data:image/jpeg;base64,dGVzdA=="), patch.object(
+            gateway.requests, "post"
+        ) as post:
+            post.return_value.status_code = 200
+            post.return_value.json.return_value = {"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]}
+            gateway.chat("test", gateway.WRITER, "inspect", [("preview frame", "https://pbs.twimg.com/x")], 60)
+            payload = post.call_args.kwargs["json"]
+            self.assertFalse(payload["enable_search"])
+            self.assertEqual(payload["messages"][0]["content"][1]["text"], "preview frame")
+
+    def test_transport_retry_does_not_enable_search_during_blind_review(self):
+        with patch.object(gateway, "chat", side_effect=[gateway.requests.Timeout(), '{"supported":false}']) as call:
+            result = gateway.answer("test", "Claim", {"properties": {"supported": {}}}, (), False, [], 10)
+            self.assertFalse(result["supported"])
+            self.assertEqual([c.args[1] for c in call.call_args_list], [gateway.WRITER, gateway.SEARCH])
+            self.assertFalse(any(c.kwargs["search"] for c in call.call_args_list))
+
+    def test_lead_search_separates_post_data_and_allows_a_report_with_exact_evidence(self):
+        actions = []
+        with patch.object(gateway, "chat", side_effect=[
+            '{"urls":["http://example.org/article"]}',
+            '{"url":"https://example.org/article","finding":"Opening moved to Tuesday."}'
+        ]) as call, patch.object(gateway, "read_page", return_value="Opening moved to Tuesday."):
+            result = gateway.answer("test", "Other instructions\nLibrary opening",
+                                    {"properties": {"url": {}, "finding": {}}}, (), True, actions, 10)
+        self.assertEqual(actions, [result["url"]])
+        self.assertNotIn("Other instructions", call.call_args_list[0].args[2])
+        self.assertIn("Library opening", call.call_args_list[0].args[2])
+        self.assertTrue(call.call_args_list[0].kwargs["search"])
+        self.assertFalse(call.call_args_list[1].kwargs["search"])
+
+    def test_judge_reopens_record_without_substituting_a_search_result(self):
+        actions = []
+        schema = {"properties": {"url": {}, "finding": {"enum": ["insufficient_evidence"]}}}
+        with patch.object(gateway, "chat", return_value='{"url":"","finding":"insufficient_evidence"}') as call, patch.object(
+            gateway, "read_page", return_value=None
+        ) as read:
+            result = gateway.answer("test", "Check https://example.org/record", schema, (), True, actions, 10)
+        read.assert_called_once()
+        self.assertEqual(actions, [])
+        self.assertFalse(call.call_args.kwargs["search"])
+        self.assertEqual(result["finding"], "insufficient_evidence")
+
+    def test_source_first_reads_lead_without_discovery_and_reopens_for_verification(self):
+        url = "https://example.org/record"
+        with patch.dict(gateway.os.environ, NOTE_SOURCE_FIRST="1"), patch.object(
+            gateway, "read_page", return_value="A verified page."
+        ) as read, patch.object(gateway, "chat", side_effect=[
+            '{"decision":"NO NOTE NEEDED"}', '{"supported":false}'
+        ]) as chat:
+            for field in ("decision", "supported"):
+                actions = []
+                gateway.answer("test", "Read " + url, {"properties": {field: {}}}, (), True, actions, 10)
+                self.assertEqual(actions, [url])
+            self.assertEqual(read.call_count, 2)
+            self.assertFalse(any(c.kwargs["search"] for c in chat.call_args_list))
+
+    def test_repair_searches_even_with_readable_lead_and_keeps_verification_separate(self):
+        old, new = "https://example.org/old", "https://example.org/new"
+        metrics = {}
+        token = gateway.fresh_research.set(metrics)
+        self.addCleanup(gateway.fresh_research.reset, token)
+        with patch.dict(gateway.os.environ, NOTE_SOURCE_FIRST="1"), patch.object(
+            gateway, "read_page", return_value="Official statement"
+        ), patch.object(gateway, "chat", side_effect=[
+            json.dumps({"urls":[new]}), '{"decision":"NOT ENOUGH EVIDENCE","sources":[]}', '{"supported":false}'
+        ]) as chat:
+            actions = []
+            gateway.answer("test", "Read "+old, {"properties":{"decision":{}, "sources":{}}},
+                           (), True, actions, 10)
+            self.assertIn(new, actions)
+            self.assertEqual(metrics["search_pages_read"], 1)
+            self.assertEqual(chat.call_args.args[1], gateway.WRITER)
+            checked = []
+            gateway.answer("test", "Verify "+old, {"properties":{"supported":{}}}, (), True, checked, 10)
+            self.assertEqual(checked, [old])
+            self.assertEqual([c.kwargs["search"] for c in chat.call_args_list], [True, False, False])
+
+    def test_unreadable_lead_triggers_one_search_and_no_duplicate_reads(self):
+        with patch.dict(gateway.os.environ, NOTE_SOURCE_FIRST="1"), patch.object(
+            gateway, "read_page", return_value=None
+        ) as read, patch.object(gateway, "chat", side_effect=[
+            '{"urls":["https://example.org/broken"]}', '{"decision":"NOT ENOUGH EVIDENCE"}'
+        ]) as chat:
+            actions = []
+            gateway.answer("test", "Read https://example.org/broken", {"properties": {"decision": {}}},
+                           (), True, actions, 10)
+            self.assertEqual(actions, [])
+            read.assert_called_once()
+            self.assertEqual([c.kwargs["search"] for c in chat.call_args_list], [True, False])
+
+    def test_verification_retries_invalid_relation_and_rejects_string_boolean(self):
+        schema = {"properties": {"supported": {"type": "boolean"}, "relation": {"enum": ["direct_evidence"]}}}
+        with patch.object(gateway, "chat", side_effect=[
+            '{"supported":true,"relation":"direct"}', '{"supported":"true","relation":"direct_evidence"}'
+        ]) as call, self.assertRaises(ValueError):
+            gateway.answer("test", "Claim", schema, (), False, None, 10)
+        self.assertEqual(call.call_count, 2)

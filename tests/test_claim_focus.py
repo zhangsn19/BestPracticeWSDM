@@ -187,6 +187,20 @@ class ClaimTests(TestCase):
         self.assertEqual(result.outcome, "NO NOTE NEEDED")
         self.assertIsNone(route)
 
+    def test_expanded_gap_gets_one_narrow_proposal_but_no_unverified_send(self):
+        assess = Mock(side_effect=[Draft("NOT ENOUGH EVIDENCE"), scored(1.8, "A narrow correction.")])
+        with patch.object(quota, "verify_positive", return_value=None) as verify:
+            result, route = quota._study_claimed(self.sourced(), None,
+                quota.research_policy("", wide=True, expand=True), assess, (), None,
+                wide=True, expand=True, rank_pairs=True)
+        self.assertEqual(assess.call_count, 2)
+        retry = quota.rsi.ResearchStrategy.decode(assess.call_args.args[2])
+        self.assertTrue(retry.separate_research)
+        self.assertTrue(retry.open_citations)
+        self.assertTrue(verify.call_args.kwargs["final"])
+        self.assertIsNone(route)
+        self.assertEqual(result.outcome, "unverified")
+
     def test_high_score_cannot_override_missing_source_check(self):
         assess = Mock(side_effect=[scored(1.4, "First."), scored(.8, "Other record.")])
         with patch.object(quota, "verify_positive", side_effect=[None, "gateway_pages"]):

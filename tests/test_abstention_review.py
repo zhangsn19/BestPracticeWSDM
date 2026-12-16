@@ -237,6 +237,44 @@ class ReviewIntegrationTests(TestCase):
         self.step(posts)
         self.ask.assert_not_called()
 
+    def test_expanded_recheck_scores_both_outcomes_and_excludes_errors_and_receipts(self):
+        now = time.time()
+        posts = [item(str(i)) for i in range(6)]
+        pace = {p.post.post_id: rising_posts.Pace("rising", 2000, 1) for p in posts}
+        for post in posts:
+            self.seed(post)
+        self.db.execute("UPDATE public_quota_candidates SET outcome='NOT ENOUGH EVIDENCE' WHERE post IN ('1','2','3')")
+        self.db.execute("UPDATE public_quota_candidates SET outcome='error' WHERE post='4'")
+        self.db.execute("INSERT INTO submissions(post,mode,stage) VALUES('3','public','confirmed')")
+        self.db.execute("CREATE TABLE IF NOT EXISTS quota_record_probe(post TEXT PRIMARY KEY, checked REAL, ratings TEXT)")
+        self.db.execute("INSERT INTO quota_record_probe VALUES('2',?,?)", (now, json.dumps(
+            dict(evidence=.9, issue=1., clarity=.8, direct=True))))
+        selected = reviews.pending(self.db, posts, pace, now, 48*3600, ranked=True, log=self.args.log, width=3)
+        rows = json.loads(self.args.log.read_text())["ranked"]
+        self.assertEqual({r["post_id"] for r in rows}, {"0", "1", "2", "5"})
+        self.assertEqual([p.post.post_id for p, _ in selected[:2]], ["2", "1"])
+        self.assertGreater(rows[1]["priority"], rows[2]["priority"])
+        self.assertGreater(rows[-1]["priority"], 0)
+        self.assertEqual(len(selected), 3)
+        self.ask.side_effect = lambda *a, **kw: dict(finding="insufficient_evidence")
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            self.assertFalse(reviews.reconsider(self.db, self.args.log, workers, selected, "fixture", now+600, 48*3600))
+        self.assertEqual(len(reviews.pending(self.db, posts, pace, now, 48*3600, ranked=True)), 1)
+        self.assess.assert_not_called()
+        self.submit.assert_not_called()
+
+    def test_failed_research_can_reenter_full_writer_only_after_independent_review(self):
+        self.seed(self.post)
+        self.db.execute("UPDATE public_quota_candidates SET outcome='NOT ENOUGH EVIDENCE'")
+        self.args.public_multi_agent = self.args.public_expand_review = True
+        self.assess.return_value = Draft(NO_NOTE_NEEDED)
+        with patch.object(quota, "candidates", return_value=[]):
+            self.step()
+        self.assertEqual(self.ask.call_count, 2)
+        self.assertTrue(self.assess.called)
+        self.flush.assert_not_called()
+        self.submit.assert_not_called()
+
     def test_extended_window_reopens_screened_abstentions_until_48_hours(self):
         posts = [item(str(h), h*3600) for h in (30, 42, 49)]
         pace = {p.post.post_id: rising_posts.Pace("rising", 1500, 1) for p in posts}

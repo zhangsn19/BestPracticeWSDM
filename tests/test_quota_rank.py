@@ -80,7 +80,7 @@ class RankingTests(TestCase):
         self.assertEqual(probe.call_count, 2)
         self.assertEqual(probe.call_args.args[0], self.posts[:1])
 
-    def test_expanded_last_slot_goes_to_highest_quality_after_batch_completes(self):
+    def test_expanded_last_slot_sends_before_slow_worker_completes(self):
         from threading import Event
         first_ready = Event()
         args = SimpleNamespace(public_research_on_quota=True, workers=2, quota_batch_slots=1,
@@ -89,10 +89,8 @@ class RankingTests(TestCase):
         def study(item, *args, **kwargs):
             self.assertTrue(kwargs["rank_pairs"])
             pid = item.post.post_id
-            if pid == "0":
-                first_ready.set()
-            else:
-                self.assertTrue(first_ready.wait(timeout=2))
+            if pid == "1" and not first_ready.wait(timeout=2):
+                raise TimeoutError("publication waited for slow worker")
             note = ProposedMisleadingNote(post_id=pid, note_text="Test https://example.org",
                                           misleading_tags=["factual_error"])
             draft = Draft("positive", note, score=3 if pid == "0" else .05)
@@ -102,6 +100,8 @@ class RankingTests(TestCase):
             return draft, "review"
 
         def send(db, log, mode, selected_post):
+            self.assertFalse(first_ready.is_set())
+            first_ready.set()
             db.execute("INSERT INTO submissions(mode,post,stage,send_attempted) VALUES(?,?,'confirmed',1)",
                        (mode, selected_post))
 
@@ -113,7 +113,7 @@ class RankingTests(TestCase):
             rising_posts.observe(self.db, self.posts, self.now)
             quota.step(self.db, args, self.posts, Mock(), Mock(), flush, self.now+100, 1)
         self.assertEqual(studies.call_count, 2)
-        flush.assert_called_once_with(self.db, None, "public", selected_post="1")
+        flush.assert_called_once_with(self.db, None, "public", selected_post="0")
 
     def test_full_post_keeps_other_worker_result_but_ambiguous_write_stops(self):
         for stage, count in (("rejected", 2), ("sending", 1)):
