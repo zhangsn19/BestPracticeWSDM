@@ -117,7 +117,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
         # bounds this recovery pass to one additional attempt per post.
         db.execute("CREATE TABLE IF NOT EXISTS ranked_evidence_retry_wide(post TEXT PRIMARY KEY, checked REAL)")
         wide_done = {row[0] for row in db.execute("SELECT post FROM ranked_evidence_retry_wide")}
-        revisit = (attempted - done - wide_done) & evidence_candidates(args.log)
+        revisit = (attempted - wide_done) & evidence_candidates(args.log)
     recovery = set()
     if os.getenv("NOTE_BROAD_NEWS") == "1" and os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
         db.execute("CREATE TABLE IF NOT EXISTS ranked_broad_retry(post TEXT PRIMARY KEY, checked REAL)")
