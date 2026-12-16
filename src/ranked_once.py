@@ -39,7 +39,7 @@ def previews(log, visible):
     return sorted(found.values(), key=lambda d: d.score, reverse=True)
 
 
-def check(post, draft, hosts, model, policy):
+def check(post, draft, hosts, model, policy, log=None):
     note = draft.note
     if (not selection.scored(draft) or note.post_id != post.post.post_id or not selection.intact(post)
             or not note.trustworthy_sources or not note.misleading_tags or not citation_links(note.note_text)
@@ -47,6 +47,11 @@ def check(post, draft, hosts, model, policy):
         return None
     audit = {}
     route = q.verify_positive(post, note, hosts, model=model, audit=audit, final=True)
+    if log is not None:
+        record(log, event="ranked_evidence_review", post_id=note.post_id,
+               relation=audit.get("relation"), supported=audit.get("supported"),
+               opened=audit.get("all_citations_checked"), scope_failure=audit.get("scope_failure"),
+               claims=audit.get("claim_verdict"))
     if not (route and audit.get("supported") is True and audit.get("all_citations_checked") is True
             and audit.get("relation") in selection.DIRECT):
         return None
@@ -114,6 +119,21 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
                      if row.get("event") == "alternate_research" and row.get("pages_read") == 0}
             done = (done - empty) | news_done
         revisit = (attempted - done) & evidence_candidates(args.log)
+    recovery = set()
+    if os.getenv("NOTE_BROAD_NEWS") == "1" and os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
+        db.execute("CREATE TABLE IF NOT EXISTS ranked_broad_retry(post TEXT PRIMARY KEY, checked REAL)")
+        finished = {row[0] for row in db.execute("SELECT post FROM ranked_broad_retry")}
+        unresolved = set()
+        for row in q.read_events(args.log):
+            if row.get("event") == "alternate_research":
+                pid = row.get("post_id")
+                if row.get("pages_read") == 0:
+                    unresolved.add(pid)
+                else:
+                    unresolved.discard(pid)
+        recovery = ((unresolved & evidence_candidates(args.log)) | retryable(args.log)) & (attempted - finished)
+        revisit.update(recovery & unresolved)
+        retries.update(recovery - unresolved)
     seen = (attempted - retries - revisit) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
     visible = {p.post.post_id:p for p in posts if p.post.post_id not in seen
                and selection.intact(p) and rising_posts.fresh(p, now, horizon)}
@@ -132,13 +152,16 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     selected = list(dict.fromkeys(d.note.post_id for d in saved)) if saved else [
         p.post.post_id for p in sorted(visible.values(),key=priority,reverse=True)[:width]]
     with db:
+        if recovery:
+            db.executemany("INSERT OR IGNORE INTO ranked_broad_retry VALUES(?,?)",
+                           [(pid, now) for pid in selected if pid in recovery])
         if revisit:
             if os.getenv("NOTE_NEWS_LOOKUP") == "1":
                 db.executemany("INSERT OR IGNORE INTO ranked_news_retry VALUES(?,?)",
                                [(pid, now) for pid in selected if pid in revisit])
             db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry VALUES(?,?)",
                            [(pid, now) for pid in selected if pid in revisit])
-        if retries:
+        if retries and os.getenv("NOTE_WATCH_QUOTA") == "1":
             db.executemany("INSERT OR IGNORE INTO ranked_once_retry VALUES(?,?)",
                            [(pid, now) for pid in selected if pid in retries])
         db.executemany("INSERT OR IGNORE INTO ranked_once_attempt VALUES(?,?)", [(pid,now) for pid in selected])
@@ -147,7 +170,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     with ThreadPoolExecutor(max_workers=width) as pool:
         def review(draft):
             return pool.submit(check, visible[draft.note.post_id], draft,
-                               args.public_scope_publisher or (), model, policy)
+                               args.public_scope_publisher or (), model, policy, args.log)
         checks = [(d, review(d)) for d in saved if d.note.post_id in visible]
         if not saved:
             futures = [pool.submit(research, assess, visible[pid], args.log, policy, model, pid in revisit)

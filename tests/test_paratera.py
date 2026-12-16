@@ -76,6 +76,16 @@ class GatewayTests(TestCase):
             self.assertEqual(result["decision"], "NOT ENOUGH EVIDENCE")
             self.assertEqual(actions, [])
 
+    def test_alternate_verification_preserves_media_and_stays_offline(self):
+        with patch.dict(gateway.os.environ, NOTE_GLM_REVIEW="1"), patch.object(
+            gateway, "chat", return_value='{"subject_match":"unresolved"}'
+        ) as chat:
+            for media, expected in [((), "GLM-5.1"), ((("frame","url"),), "GLM-4.5V")]:
+                gateway.answer("test", "Review", {"properties":{"subject_match":{}}}, media, False, [], 10)
+                self.assertEqual(chat.call_args.args[1], expected)
+                self.assertEqual(chat.call_args.args[3], media)
+                self.assertFalse(chat.call_args.kwargs["search"])
+
     def test_citation_needs_exact_page_body(self):
         url = "https://example.org/story"
         for page, expected in [(None, []), ("Headline\nFull text here", ["Full text here"])]:
