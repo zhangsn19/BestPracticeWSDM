@@ -9,6 +9,7 @@ from hashlib import sha256
 import public_quota as q
 import public_rank
 import quota_selection as selection
+import rising_posts
 import rsi
 from data_models import ProposedMisleadingNote
 from draft import Draft, QuotaReview
@@ -42,12 +43,12 @@ def previews(log, visible):
 def check(post, draft, hosts, model, policy, log=None):
     note = draft.note
     if not selection.scored(draft):
-        return None
+        return None, None, time.monotonic(), 0.0
     if note.post_id != post.post.post_id:
         if log is not None:
             record(log, event="ranked_evidence_review", post_id=note.post_id,
                    passed=False, failure="post_identity_mismatch", priority=0.0)
-        return None
+        return None, None, time.monotonic(), 0.0
     if (not note.trustworthy_sources or not note.misleading_tags or not citation_links(note.note_text)
             or not 0 < len(URL_PATTERN.sub("", note.note_text).strip()) <= 280):
         if log is not None:
@@ -55,23 +56,29 @@ def check(post, draft, hosts, model, policy, log=None):
                    passed=False, failure="draft_quality", priority=public_rank.draft_priority(
                        draft.score, len(citation_links(note.note_text)), 0, False,
                        selection.intact(post), False))
-        return None
+        return None, None, time.monotonic(), public_rank.draft_priority(
+            draft.score, len(citation_links(note.note_text)), 0, False,
+            selection.intact(post), False)
     audit = {}
     route = q.verify_positive(post, note, hosts, model=model, audit=audit, final=True)
+    review_priority = public_rank.draft_priority(
+        draft.score, len(citation_links(note.note_text)),
+        len(audit.get("opened_citations", [])), audit.get("supported") is True,
+        selection.intact(post), audit.get("all_citations_checked") is True)
     if log is not None:
-        review_priority = public_rank.draft_priority(
-            draft.score, len(citation_links(note.note_text)),
-            len(audit.get("opened_citations", [])), audit.get("supported") is True,
-            selection.intact(post), audit.get("all_citations_checked") is True)
         record(log, event="ranked_evidence_review", post_id=note.post_id,
                relation=audit.get("relation"), supported=audit.get("supported"),
                opened=audit.get("all_citations_checked"), scope_failure=audit.get("scope_failure"),
                claims=audit.get("claim_verdict"), priority=review_priority)
     if not (route and audit.get("supported") is True and audit.get("all_citations_checked") is True
             and audit.get("relation") in selection.DIRECT):
-        return None
+        return None, route, time.monotonic(), review_priority
     review = QuotaReview(selection.digest(draft), draft.score, route, audit["relation"], "single_pass", policy)
-    return replace(draft, quota_review=review, all_citations_opened=True), route, time.monotonic()
+    priority = public_rank.draft_priority(
+        draft.score, len(citation_links(note.note_text)),
+        len(audit.get("opened_citations", [])), audit.get("supported") is True,
+        selection.intact(post), audit.get("all_citations_checked") is True)
+    return replace(draft, quota_review=review, all_citations_opened=True), route, time.monotonic(), priority
 
 
 def retryable(log):
@@ -165,16 +172,27 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     if not visible:
         return 0
     model = args.public_quota_model or args.model
+    rising_posts.observe(db, posts, now)
+    pace = rising_posts.measure(db, posts, now, horizon)
     strategy = rsi.ResearchStrategy.decode(q.research_policy(serving.serving_policy, wide=True, expand=True))
     policy = replace(strategy, search_recipe="", reader_query=False, image_query=False,
                      separate_research=True, open_citations=True).encode()
     def priority(p):
         links, hints = request_leads(p)
         age = (now - p.post.created_at.timestamp()) / 3600
+        velocity = pace.get(p.post.post_id)
+        growth = 0.0
+        if velocity:
+            recent = velocity.recent_rate or 0.0
+            acceleration = velocity.acceleration or 0.0
+            growth = .6 * public_rank.logistic((acceleration - .1) * 8) + \
+                     .4 * public_rank.logistic((recent - 1000) / 1000)
+            if velocity.state == "unknown":
+                growth *= .25
         return public_rank.priority(
             age_hours=age, has_source_lead=bool(links),
             has_reader_hint=bool(hints), context_complete=selection.intact(p),
-            early_growth=bool(getattr(p, "growth_rate", 0)))
+            early_growth=growth)
     width = min(16, max(1, args.workers))
     saved = previews(args.log, {k:v for k,v in visible.items() if k not in revisit})[:width]
     selected = list(dict.fromkeys(d.note.post_id for d in saved)) if saved else [
@@ -211,23 +229,30 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
                         checks.append((draft, review(draft)))
                 except Exception as exc:
                     record(args.log,event="ranked_draft_error",error=type(exc).__name__)
-        checks.sort(key=lambda pair: pair[0].score, reverse=True)
-        record(args.log,event="ranked_shortlist",scores=[d.score for d, _ in checks])
-        for d, future in checks:
+        reviewed = []
+        for draft, future in checks:
+            try:
+                result = future.result()
+            except Exception as exc:
+                record(args.log,event="ranked_check_error",error=type(exc).__name__,post_id=draft.note.post_id)
+                continue
+            rank_score = result[3] if result else public_rank.draft_priority(
+                draft.score, len(citation_links(draft.note.note_text)), 0, False,
+                selection.intact(visible[draft.note.post_id]), False)
+            reviewed.append((rank_score, draft, result))
+        reviewed.sort(key=lambda item: (item[0], item[1].score), reverse=True)
+        record(args.log,event="ranked_shortlist",scores=[{"score": d.score, "priority": rank}
+                                                         for rank, d, _ in reviewed])
+        for rank, d, result in reviewed:
             pid = d.note.post_id
             if budget <= 0 or time.time() >= end:
                 break
             if db.execute("SELECT 1 FROM submissions WHERE mode='public' AND (stage='sending' OR post=?)",(pid,)).fetchone():
                 continue
-            try:
-                result = future.result()
-            except Exception as exc:
-                record(args.log,event="ranked_check_error",error=type(exc).__name__,post_id=pid)
+            record(args.log,event="ranked_check",post_id=pid,score=d.score,passed=bool(result[0]))
+            if not result[0]:
                 continue
-            record(args.log,event="ranked_check",post_id=pid,score=d.score,passed=bool(result))
-            if not result:
-                continue
-            draft, route, checked = result
+            draft, route, checked, _ = result
             item = visible[pid]
             with db:
                 db.execute("INSERT OR IGNORE INTO public_quota_candidates(post,level) VALUES(?,0)",(pid,))

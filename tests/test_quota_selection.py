@@ -366,3 +366,30 @@ class SelectionTests(TestCase):
         self.final.assert_not_called()
         self.send.assert_not_called()
         self.assertEqual(db.execute("SELECT stage FROM submissions").fetchone()[0], "ready")
+
+
+class ContinuousPriorityTests(TestCase):
+    def test_candidate_score_is_continuous_and_never_zeroes_old_posts(self):
+        import public_rank
+        recent = public_rank.priority(age_hours=1, has_source_lead=True, has_reader_hint=True,
+                                      context_complete=True, early_growth=.8)
+        old = public_rank.priority(age_hours=200, has_source_lead=False, has_reader_hint=False,
+                                   context_complete=False, early_growth=0)
+        self.assertGreater(recent, old)
+        self.assertGreater(old, 0)
+        self.assertLessEqual(recent, 1)
+
+    def test_draft_score_uses_source_and_evidence_signals(self):
+        import public_rank
+        strong = public_rank.draft_priority(60, 2, 2, True, True, True)
+        weak = public_rank.draft_priority(-30, 2, 0, False, False, False)
+        self.assertGreater(strong, weak)
+
+    def test_nonfinite_inputs_do_not_crash_or_produce_nan(self):
+        import math
+        import public_rank
+        self.assertTrue(math.isfinite(public_rank.priority(
+            age_hours=1e300, has_source_lead=False, has_reader_hint=False,
+            context_complete=False, early_growth=float("nan"))))
+        self.assertTrue(math.isfinite(public_rank.draft_priority(
+            float("nan"), 1, 0, False, False, False)))
