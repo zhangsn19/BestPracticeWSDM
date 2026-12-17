@@ -208,7 +208,7 @@ def answer(key, prompt, schema, images, search, actions, timeout):
         limit = 3 if os.getenv("NOTE_RECOVER_EVIDENCE") == "1" else 2
         if "coverage" in schema["properties"] and "sources" in schema["properties"]:
             # Bound discovery latency. A failed optional query can fall back to supplied URLs.
-            limit = 1 if web or "query" in shape["properties"] else 2
+            limit = 1 if "query" in shape["properties"] else 2
         if not web and os.getenv("NOTE_GLM_REVIEW") == "1" and (
             "scope_checks" in shape["properties"] or "subject_match" in shape["properties"]
         ):
@@ -235,6 +235,25 @@ def answer(key, prompt, schema, images, search, actions, timeout):
                 if attempt + 1 == limit:
                     raise
             else:
+                # Recover representation differences only. A positive verdict
+                # still needs the full schema and independent source checks.
+                if isinstance(result.get("decision"), str) and "decision" in shape["properties"]:
+                    label = " ".join(result["decision"].upper().replace("_", " ").split())
+                    if label in shape["properties"]["decision"].get("enum", []):
+                        result["decision"] = label
+                for name in ("sources", "urls", "source_ids"):
+                    field = shape["properties"].get(name, {})
+                    value = result.get(name)
+                    if "items" in field and not isinstance(value, list) and _complete_fields(value, field["items"]):
+                        result[name] = [value]
+                if (result.get("decision") in ("NO NOTE NEEDED", "NOT ENOUGH EVIDENCE")
+                        and "items" in shape["properties"].get("sources", {})):
+                    items = shape["properties"]["sources"]["items"]
+                    sources = result.get("sources")
+                    result["sources"] = [s for s in sources if _complete_fields(s, items)] if isinstance(sources, list) else []
+                    for field in ("post_claim", "material_difference"):
+                        if not isinstance(result.get(field), str):
+                            result[field] = ""
                 # An explicit negative needs no fabricated citations. Do not coerce
                 # a string or missing verdict into a valid decision.
                 if (result.get("supported") is False and "scope_checks" in shape["properties"]

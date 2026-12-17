@@ -6,6 +6,21 @@ from note_writer import paratera as gateway
 
 
 class GatewayTests(TestCase):
+    def test_recover_single_source_and_malformed_abstention(self):
+        from note_writer.write_note import SOURCE_RECORD_SCHEMA
+        for decision, source, expected in [
+            ("not_enough_evidence", [None, {"url":"missing quote"}], []),
+            ("write_note", {"url":"https://example.com", "support":"text"},
+             [{"url":"https://example.com", "support":"text"}])
+        ]:
+            raw = json.dumps(dict(decision=decision, post_claim="claim", material_difference="detail",
+                                  sources=source, abstention_reason=""))
+            with patch.object(gateway, "chat", return_value=raw) as chat:
+                result = gateway.answer("test", "Review", SOURCE_RECORD_SCHEMA, (), False, None, 5)
+                self.assertEqual(result["sources"], expected)
+                self.assertEqual(result["decision"], decision.upper().replace("_", " "))
+                chat.assert_called_once()
+
     def test_input_refusal_is_not_retried(self):
         with patch.object(gateway.requests, "post") as send:
             send.return_value.status_code = 400

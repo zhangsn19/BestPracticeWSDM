@@ -18,6 +18,24 @@ def verify(note, checks, text, *, fluent=True):
 
 
 class ClaimScopeTests(TestCase):
+    def test_excerpt_preserves_numbers_and_negation(self):
+        text = "“A &amp; B” approved 12 件。東京 都"
+        note = "The request passed."
+        def match(quote):
+            return verify(note, [check(note, "fact", quote)], text)
+        self.assertIsNone(match('"A & B" approved 12 件。東京都'))
+        self.assertEqual(match('approved 2 件。東京都'), "unmatched_excerpt")
+        self.assertEqual(match('not approved 12 件。東京都'), "unmatched_excerpt")
+
+    def test_video_and_chatbot_do_not_prove_an_event_absent(self):
+        text = "The race did not take place."
+        self.assertEqual(verify(text, [check(text, "fact", basis="direct_observation")], ""),
+                         "unsupported_inference")
+        link = "https://x.com/grok/status/42"
+        self.assertEqual(rejection(text + " " + link, dict(fluent=True, scope_checks=[
+            check(text, "fact", text, source=link)]), [dict(url=link, text=text)], OpenedPages()),
+            "chatbot_only")
+
     def test_foreign_fragment_stops_before_model_call(self):
         with patch("note_writer.write_note.get_grok_search_json_response") as ask:
             self.assertFalse(_verify_note("受付について", "確認は受付で行います。 stray tokenは不要です。 " + URL))

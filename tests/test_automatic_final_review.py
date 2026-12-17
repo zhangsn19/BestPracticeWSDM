@@ -71,6 +71,43 @@ class AutomaticFinalReviewTests(TestCase):
     def send(self, pid="10"):
         compete.send_next_ready(self.db, self.log, "public", selected_post=pid)
 
+    def test_ranked_stream_flushes_before_slow_research_and_scores_abstentions(self):
+        from threading import Event
+        from types import SimpleNamespace
+        from draft import Draft
+        import ranked_once
+        import json
+
+        sent = Event()
+        observed = []
+        def assess(item, *args, **kwargs):
+            if item.post.post_id == "11":
+                return Draft("nonpositive", self.note.model_copy(update={"post_id": "11"}), -.3, True)
+            if item.post.post_id == "12":
+                observed.append(sent.wait(3))
+                return Draft("NOT ENOUGH EVIDENCE", evidence={"strength": 0.})
+            return Draft("NOT ENOUGH EVIDENCE", evidence={"strength": .6})
+
+        def check(post, note, hosts, *, model, audit, final):
+            audit.update(supported=True, all_citations_checked=True, relation="direct_evidence")
+            return "gateway_pages"
+
+        args = SimpleNamespace(log=self.log, model="fixture", public_quota_model=None,
+                               workers=3, public_scope_publisher=[])
+        with patch.object(public_quota, "verify_positive", check):
+            ranked_once.run(self.db, args, [self.post(i) for i in ("11", "12", "13")],
+                            assess, lambda *a: None, lambda *a, **kw: sent.set(),
+                            self.now+100, SimpleNamespace(serving_policy="", generation=1), 2, 96*3600)
+        self.assertEqual(observed, [True])
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()]
+        scores = {r["post_id"]:r for r in rows if r["event"] == "ranked_candidate_score"}
+        self.assertEqual(len(scores), 3)
+        self.assertIsNone(scores["12"]["x_score"])
+        self.assertGreater(scores["12"]["priority"], 0)
+        weights = ranked_once.retry_weights(self.log)
+        self.assertEqual(weights["12"], scores["12"]["priority"])
+        self.assertGreater(weights["13"], weights["12"])
+
     def test_verified_original_and_exact_text_reach_panel_then_submit_and_audit(self):
         def verified(post, note, hosts, *, audit, final):
             audit.update(claim_verdict="supported", claim_review={

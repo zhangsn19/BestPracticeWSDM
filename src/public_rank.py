@@ -74,3 +74,17 @@ def draft_priority(model_score, source_count, opened_count, evidence_supported,
     coverage = min(1.0, max(0, opened_count) / max(1, source_count))
     return round(.35 * quality + .20 * coverage + .20 * bool(evidence_supported)
                  + .15 * bool(context_complete) + .10 * bool(citation_match), 6)
+
+def research_priority(initial, outcome, evidence, model_score=None):
+    """Local queue score even without a Note. Never substitute it for X's evaluation."""
+    strength = (evidence or {}).get("strength", 0.)
+    if type(strength) not in (int, float) or not 0 <= strength <= 1:
+        strength = 0.
+    # Retain some discovery value even when no page opened. Favor partial
+    # corrections over a search that found no material dispute.
+    progress = {"NO NOTE NEEDED": .05, "NOT ENOUGH EVIDENCE": .25,
+                "error": .30, "DRAFT FAILED EVIDENCE CHECK": .45}.get(outcome, .35)
+    if type(model_score) in (int, float) and isfinite(model_score):
+        progress = .6 + .4 * logistic(model_score / 20)
+    value = .30 * initial + .45 * strength + .25 * progress
+    return round(value * (.35 if outcome == "NO NOTE NEEDED" else 1.), 6)

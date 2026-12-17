@@ -2,7 +2,7 @@
 import json
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import replace
 from hashlib import sha256
 
@@ -134,6 +134,8 @@ def retry_weights(log):
             evidence = row.get("evidence")
             weights[pid] = (.55 * base + .45 * evidence["strength"]
                             if evidence and outcome != "error" else base)
+        elif event == "ranked_candidate_score":
+            weights[pid] = row["priority"]
         elif event == "ranked_evidence_review":
             weights[pid] = .5 * weights.get(pid, .6) + .5 * float(row.get("priority") or 0)
         elif event == "submission_error" and row.get("reason") == "post_full":
@@ -208,7 +210,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
     strategy = rsi.ResearchStrategy.decode(q.research_policy(serving.serving_policy, wide=True, expand=True))
     policy = replace(strategy, search_recipe="", reader_query=False, image_query=False,
                      separate_research=True, open_citations=True).encode()
-    def priority(p):
+    def initial(p):
         links, hints = request_leads(p)
         age = (now - p.post.created_at.timestamp()) / 3600
         velocity = pace.get(p.post.post_id)
@@ -224,9 +226,11 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
             age_hours=age, has_source_lead=bool(links),
             has_reader_hint=bool(hints), context_complete=selection.intact(p),
             early_growth=growth)
-        return round(base * (weights.get(p.post.post_id, .6) if scored_retry and p.post.post_id in revisit else 1.), 6)
+        return base
     width = min(16, max(1, args.workers))
-    priorities = {pid: priority(p) for pid, p in visible.items()}
+    initial_scores = {pid: initial(p) for pid, p in visible.items()}
+    priorities = {pid: round(score * weights.get(pid, .6), 6) if pid in revisit and scored_retry else score
+                  for pid, score in initial_scores.items()}
     saved = [] if scored_retry and attempted else previews(args.log, {k:v for k,v in visible.items() if k not in revisit})[:width]
     selected = list(dict.fromkeys(d.note.post_id for d in saved)) if saved else sorted(
         priorities, key=priorities.get, reverse=True)[:width]
@@ -250,37 +254,8 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
         db.executemany("INSERT OR IGNORE INTO ranked_once_attempt VALUES(?,?)", [(pid,now) for pid in selected])
     record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget,
            alternate=len(revisit.intersection(selected)), available_alternate=len(revisit.intersection(visible)))
-    with ThreadPoolExecutor(max_workers=width) as pool:
-        narrow = policy
-        def review(draft):
-            return pool.submit(check, visible[draft.note.post_id], draft,
-                               args.public_scope_publisher or (), model,
-                               narrow if draft.note.post_id in revisit else policy, args.log)
-        checks = [(d, review(d)) for d in saved if d.note.post_id in visible]
-        if not saved:
-            narrow = replace(rsi.ResearchStrategy.decode(policy), instruction=(
-                "Find one material correction to the central claim using one reliable original record. "
-                "Write one short sentence in the post language and its URL. Preserve qualifiers. "
-                "Omit secondary claims and unsupported conclusions. If the central claim cannot be "
-                "corrected or materially clarified, abstain.")).encode() if weights else policy
-            futures = [pool.submit(research, assess, visible[pid], args.log, narrow if pid in revisit else policy, model, pid in revisit)
-                       for pid in selected]
-            for future in as_completed(futures):
-                try:
-                    draft = future.result()
-                    if selection.scored(draft) and draft.note.post_id in visible:
-                        checks.append((draft, review(draft)))
-                except Exception as exc:
-                    record(args.log,event="ranked_draft_error",error=type(exc).__name__)
-        reviewed = []
-        for draft, future in checks:
-            try:
-                result = future.result()
-            except Exception as exc:
-                record(args.log,event="ranked_check_error",error=type(exc).__name__,post_id=draft.note.post_id)
-                continue
-            rank_score = result[3]
-            reviewed.append((rank_score, draft, result))
+    def publish_ready(reviewed):
+        nonlocal budget
         reviewed.sort(key=lambda item: (item[0], item[1].score), reverse=True)
         record(args.log,event="ranked_shortlist",scores=[{"post_id": d.note.post_id, "score": d.score,
                                                           "priority": rank, "evidence": d.evidence}
@@ -288,7 +263,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
         for rank, d, result in reviewed:
             pid = d.note.post_id
             if budget <= 0 or time.time() >= end:
-                break
+                return False
             if db.execute("SELECT 1 FROM submissions WHERE mode='public' AND (stage='sending' OR post=?)",(pid,)).fetchone():
                 continue
             record(args.log,event="ranked_check",post_id=pid,score=d.score,passed=bool(result[0]))
@@ -312,5 +287,66 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
             if state and state[0] == "confirmed":
                 budget -= 1
             elif state and state[0] in ("sending","ready"):
-                break
+                return False
+        return budget > 0
+
+    narrow = policy
+    if not saved and weights:
+        narrow = replace(rsi.ResearchStrategy.decode(policy), instruction=(
+            "Find one material correction to the central claim using one reliable original record. "
+            "Write one short sentence in the post language and its URL. Preserve qualifiers. "
+            "Omit secondary claims and unsupported conclusions. If the central claim cannot be "
+            "corrected or materially clarified, abstain.")).encode()
+
+    pending = {}
+    ready = []
+    deadline = None
+    with ThreadPoolExecutor(max_workers=width) as pool:
+        def review(draft):
+            pid = draft.note.post_id
+            job = pool.submit(check, visible[pid], draft, args.public_scope_publisher or (),
+                              model, narrow if pid in revisit else policy, args.log)
+            pending[job] = (pid, draft)
+
+        for draft in saved:
+            if draft.note.post_id in visible:
+                review(draft)
+        if not saved:
+            for pid in selected:
+                job = pool.submit(research, assess, visible[pid], args.log,
+                                  narrow if pid in revisit else policy, model, pid in revisit)
+                pending[job] = (pid, None)
+        # Coalesce near-simultaneous reviews for score ordering. Only the
+        # coordinator touches SQLite, submission state and quota.
+        while pending:
+            timeout = None if deadline is None else max(0., deadline - time.monotonic())
+            done, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
+            for job in done:
+                pid, draft = pending.pop(job)
+                try:
+                    result = job.result()
+                except Exception as exc:
+                    record(args.log, event="ranked_check_error" if draft else "ranked_draft_error",
+                           error=type(exc).__name__, post_id=pid)
+                    if draft:
+                        continue
+                    result = Draft("error")
+                if draft is None:
+                    score = public_rank.research_priority(initial_scores[pid], result.outcome,
+                                                          result.evidence, result.score)
+                    record(args.log, event="ranked_candidate_score", post_id=pid, outcome=result.outcome,
+                           priority=score, evidence=result.evidence, x_score=result.score)
+                    if selection.scored(result) and result.note.post_id == pid:
+                        review(result)
+                else:
+                    ready.append((result[3], draft, result))
+                    if deadline is None:
+                        deadline = time.monotonic() + .25
+            if ready and (not pending or time.monotonic() >= deadline):
+                if not publish_ready(ready):
+                    for job in pending:
+                        job.cancel()
+                    break
+                ready.clear()
+                deadline = None
     return len(selected)
