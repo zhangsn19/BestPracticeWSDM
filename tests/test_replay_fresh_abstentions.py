@@ -1,5 +1,6 @@
 from datetime import UTC, datetime
 from pathlib import Path
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
@@ -24,9 +25,9 @@ class FreshAbstentionTests(TestCase):
     def test_freeze_keeps_missing_context_but_excludes_existing_drafts_and_submissions(
         self,
     ):
-        with TemporaryDirectory() as d:
+        with TemporaryDirectory() as d, ExitStack() as connections:
             db = rsi.connect(Path(d) / "test.sqlite")
-            self.addCleanup(db.close)
+            connections.callback(db.close)
             compete.initialize(db)
             db.execute(
                 "INSERT INTO experiments VALUES(1,'test',NULL,'','','screen','public')"

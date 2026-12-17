@@ -35,3 +35,4 @@ class Draft:
     revision_focus: str | None = None
     source_gap: str | None = None
     source_target: str | None = None
+    evidence: dict | None = None

@@ -2,6 +2,7 @@ import json
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import TestCase
@@ -139,9 +140,9 @@ class PriorityPassageTests(TestCase):
         self.assertEqual(prior["states"][urls[1]], "request_error")
 
     def test_source_identification_and_blinded_draft_links(self):
-        with TemporaryDirectory() as folder:
+        with TemporaryDirectory() as folder, ExitStack() as connections:
             db = connect(Path(folder) / "test.db")
-            self.addCleanup(db.close)
+            connections.callback(db.close)
             compete.initialize(db)
             for post, positive in (("1", 0), ("2", 1), ("3", 0)):
                 db.execute(

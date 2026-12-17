@@ -1,6 +1,7 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
@@ -21,10 +22,10 @@ class PriorityQueryTests(TestCase):
         self.assertTrue(a.use_attached_media)
 
     def test_concrete_completed_gaps_and_recheck_eligibility(self):
-        with TemporaryDirectory() as folder:
+        with TemporaryDirectory() as folder, ExitStack() as connections:
             path = Path(folder)
             db = rsi.connect(path / "team.db")
-            self.addCleanup(db.close)
+            connections.callback(db.close)
             compete.initialize(db)
             for post, level, outcome in (
                 ("specific", 2, "NOT ENOUGH EVIDENCE"),

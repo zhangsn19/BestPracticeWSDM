@@ -1,5 +1,6 @@
 import hashlib
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -71,7 +72,7 @@ class PublicRevisionTrialTests(TestCase):
         self.assertIn("Earlier wording", candidates["5"][0])
         self.db.execute("DELETE FROM learning_examples")
         self.db.commit()
-        with sqlite3.connect(self.dbpath) as other:
+        with closing(sqlite3.connect(self.dbpath)) as other, other:
             trial.activate(other, self.model, self.trait, self.now + 3)
             self.assertEqual(
                 trial.pending(other, self.model, self.trait, self.now + 4), candidates

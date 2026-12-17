@@ -21,6 +21,47 @@ from note_writer.write_note import NO_NOTE_NEEDED
 
 
 class SoftRankTests(TestCase):
+    def test_rules_alone_cannot_resolve_population_claim(self):
+        from note_writer import write_note
+        review = dict(impact="qualification", claim_type="population_or_effect",
+                      finding_type="rule_only", relation="direct_evidence",
+                      target_claim="Most households will pay more", cited_finding="Tax brackets changed",
+                      supported=True)
+        audit = {}
+        with patch.object(write_note, "get_grok_search_json_response", return_value=review):
+            self.assertFalse(write_note._verify_note(review["target_claim"], review["cited_finding"],
+                                                     material_review=audit))
+        self.assertEqual(audit["impact"], "background")
+        self.assertEqual(audit["scope_failure"], "claim_mismatch")
+
+    def test_evidence_rewards_distinct_opened_sources_only(self):
+        import public_rank
+        a, b = "https://a.example/report", "https://b.example/statement"
+        record = dict(sources=[dict(url=a, support="first"), dict(url=b, support="first")],
+                      relevance=95, reliability=90, coverage=80)
+        self.assertEqual(public_rank.evidence_scores(record, [])["strength"], 0)
+        one = public_rank.evidence_scores(record, [a])
+        self.assertEqual(public_rank.evidence_scores(record, [a, b]), one)
+        record["sources"][1]["support"] = "second"
+        two = public_rank.evidence_scores(record, [a, b])
+        self.assertGreater(two["strength"], one["strength"])
+        self.assertLess(public_rank.combined_priority(.9, two, .2),
+                        public_rank.combined_priority(.7, one))
+        self.assertLess(public_rank.combined_priority(.9, two, claim_verdict="unsupported"),
+                        public_rank.combined_priority(.7, one, claim_verdict="supported"))
+
+    def test_partial_evidence_improves_retry_rank_without_dropping_zero(self):
+        import ranked_once
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.jsonl"
+            log.write_text("".join(json.dumps(dict(event="draft_attempt", mode="public",
+                post_id=str(i), outcome="NOT ENOUGH EVIDENCE", evidence={"strength": value}))
+                + "\n" for i, value in enumerate((0., .35, .8))))
+            weights = ranked_once.retry_weights(log)
+            self.assertGreater(weights["0"], 0)
+            self.assertLess(weights["0"], weights["1"])
+            self.assertLess(weights["1"], weights["2"])
+
     def test_priority_is_continuous_and_older_posts_remain_rankable(self):
         import public_rank
         fresh = public_rank.priority(age_hours=1, has_source_lead=True, has_reader_hint=True,

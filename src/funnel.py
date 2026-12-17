@@ -3,6 +3,7 @@
 import argparse
 import json
 import sqlite3
+from contextlib import closing
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
@@ -199,7 +200,7 @@ def summarize(directory):
     path = directory / "competition.sqlite3"
     if not path.exists():
         return report
-    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db, db:
         submitted = {
             p
             for (p,) in db.execute(

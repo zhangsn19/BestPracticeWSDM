@@ -63,22 +63,22 @@ def check(post, draft, hosts, model, policy, log=None):
     route = q.verify_positive(post, note, hosts, model=model, audit=audit, final=True)
     review_priority = public_rank.draft_priority(
         draft.score, len(citation_links(note.note_text)),
-        len(audit.get("opened_citations", [])), audit.get("supported") is True,
+        len(set(audit.get("opened_citations", [])) | set(audit.get("direct_records", []))), audit.get("supported") is True,
         selection.intact(post), audit.get("all_citations_checked") is True)
+    impact = audit.get("impact")
+    relevance = {"background": .2, "unresolved": .35}.get(impact, 1.)
+    review_priority = public_rank.combined_priority(review_priority, draft.evidence, relevance,
+                                                   audit.get("claim_verdict"))
     if log is not None:
         record(log, event="ranked_evidence_review", post_id=note.post_id,
                relation=audit.get("relation"), supported=audit.get("supported"),
                opened=audit.get("all_citations_checked"), scope_failure=audit.get("scope_failure"),
-               claims=audit.get("claim_verdict"), priority=review_priority)
+               claims=audit.get("claim_verdict"), impact=impact, priority=review_priority)
     if not (route and audit.get("supported") is True and audit.get("all_citations_checked") is True
             and audit.get("relation") in selection.DIRECT):
         return None, route, time.monotonic(), review_priority
     review = QuotaReview(selection.digest(draft), draft.score, route, audit["relation"], "single_pass", policy)
-    priority = public_rank.draft_priority(
-        draft.score, len(citation_links(note.note_text)),
-        len(audit.get("opened_citations", [])), audit.get("supported") is True,
-        selection.intact(post), audit.get("all_citations_checked") is True)
-    return replace(draft, quota_review=review, all_citations_opened=True), route, time.monotonic(), priority
+    return replace(draft, quota_review=review, all_citations_opened=True), route, time.monotonic(), review_priority
 
 
 def retryable(log):
@@ -118,6 +118,29 @@ def recoverable_candidates(log):
     return {pid for pid, allowed in latest.items() if pid and allowed}
 
 
+def retry_weights(log):
+    """Prioritize incomplete drafts over unsupported leads, then apparent non-issues."""
+    weights = {}
+    if not log.is_file():
+        return weights
+    for row in q.read_events(log):
+        pid, event = row.get("post_id"), row.get("event")
+        if not pid or row.get("mode", "public") != "public":
+            continue
+        if event == "draft_attempt":
+            outcome = row.get("outcome")
+            base = {"NOT ENOUGH EVIDENCE": .48, "NO NOTE NEEDED": .22,
+                    "error": .65, "positive": .94, "nonpositive": .78}.get(outcome, .58)
+            evidence = row.get("evidence")
+            weights[pid] = (.55 * base + .45 * evidence["strength"]
+                            if evidence and outcome != "error" else base)
+        elif event == "ranked_evidence_review":
+            weights[pid] = .5 * weights.get(pid, .6) + .5 * float(row.get("priority") or 0)
+        elif event == "submission_error" and row.get("reason") == "post_full":
+            weights[pid] = 0.
+    return weights
+
+
 def research(assess, post, log, policy, model, alternate):
     from note_writer.paratera import fresh_research
     metrics = {"alternate": True} if alternate else None
@@ -131,19 +154,19 @@ def research(assess, post, log, policy, model, alternate):
             record(log, event="alternate_research", post_id=post.post.post_id, **metrics)
 
 
-def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon):
+def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon, *, pace=None):
     now = time.time()
     db.execute("CREATE TABLE IF NOT EXISTS ranked_once_attempt(post TEXT PRIMARY KEY, checked REAL)")
     attempted = {row[0] for row in db.execute("SELECT post FROM ranked_once_attempt")}
+    scored_retry = os.getenv("NOTE_SCORE_RETRY", "1") == "1"
     retries = set()
-    if os.getenv("NOTE_WATCH_QUOTA") == "1":
+    if not scored_retry and os.getenv("NOTE_WATCH_QUOTA") == "1":
         db.execute("CREATE TABLE IF NOT EXISTS ranked_once_retry(post TEXT PRIMARY KEY, checked REAL)")
         retried = {row[0] for row in db.execute("SELECT post FROM ranked_once_retry")}
         retries = (attempted - retried) & retryable(args.log)
     revisit = set()
-    if os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
+    if not scored_retry and os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
         db.execute("CREATE TABLE IF NOT EXISTS ranked_evidence_retry(post TEXT PRIMARY KEY, checked REAL)")
-        done = {row[0] for row in db.execute("SELECT post FROM ranked_evidence_retry")}
         # A wider retry pass can revisit earlier abstentions. The selection history
         # still prevents concurrent duplicate work, while a separate round table
         # bounds this recovery pass to one additional attempt per post.
@@ -151,7 +174,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
         wide_done = {row[0] for row in db.execute("SELECT post FROM ranked_evidence_retry_wide")}
         revisit = (attempted - wide_done) & recoverable_candidates(args.log)
     recovery = set()
-    if os.getenv("NOTE_BROAD_NEWS") == "1" and os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
+    if not scored_retry and os.getenv("NOTE_BROAD_NEWS") == "1" and os.getenv("NOTE_RECOVER_EVIDENCE") == "1":
         db.execute("CREATE TABLE IF NOT EXISTS ranked_broad_retry(post TEXT PRIMARY KEY, checked REAL)")
         finished = {row[0] for row in db.execute("SELECT post FROM ranked_broad_retry")}
         unresolved = set()
@@ -165,6 +188,13 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
         recovery = ((unresolved & recoverable_candidates(args.log)) | retryable(args.log)) & (attempted - finished)
         revisit.update(recovery & unresolved)
         retries.update(recovery - unresolved)
+    weights = {}
+    if scored_retry:
+        db.execute("CREATE TABLE IF NOT EXISTS ranked_narrow_retry(post TEXT PRIMARY KEY, checked REAL)")
+        # Cool down repeats instead of permanently removing a post on the second attempt.
+        done = {row[0] for row in db.execute("SELECT post FROM ranked_narrow_retry WHERE checked>?", (now-21600,))}
+        weights = retry_weights(args.log)
+        revisit = {pid for pid in attempted - done if weights.get(pid, .6) > 0}
     seen = (attempted - retries - revisit) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
     # Every unsubmitted, in-quota post remains rankable. Age, lead availability,
     # and missing context lower priority smoothly instead of deleting candidates.
@@ -172,8 +202,9 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     if not visible:
         return 0
     model = args.public_quota_model or args.model
-    rising_posts.observe(db, posts, now)
-    pace = rising_posts.measure(db, posts, now, horizon)
+    if pace is None:
+        rising_posts.observe(db, posts, now)
+        pace = rising_posts.measure(db, posts, now, horizon)
     strategy = rsi.ResearchStrategy.decode(q.research_policy(serving.serving_policy, wide=True, expand=True))
     policy = replace(strategy, search_recipe="", reader_query=False, image_query=False,
                      separate_research=True, open_citations=True).encode()
@@ -189,21 +220,26 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
                      .4 * public_rank.logistic((recent - 1000) / 1000)
             if velocity.state == "unknown":
                 growth *= .25
-        return public_rank.priority(
+        base = public_rank.priority(
             age_hours=age, has_source_lead=bool(links),
             has_reader_hint=bool(hints), context_complete=selection.intact(p),
             early_growth=growth)
+        return round(base * (weights.get(p.post.post_id, .6) if scored_retry and p.post.post_id in revisit else 1.), 6)
     width = min(16, max(1, args.workers))
-    saved = previews(args.log, {k:v for k,v in visible.items() if k not in revisit})[:width]
-    selected = list(dict.fromkeys(d.note.post_id for d in saved)) if saved else [
-        p.post.post_id for p in sorted(visible.values(),key=priority,reverse=True)[:width]]
+    priorities = {pid: priority(p) for pid, p in visible.items()}
+    saved = [] if scored_retry and attempted else previews(args.log, {k:v for k,v in visible.items() if k not in revisit})[:width]
+    selected = list(dict.fromkeys(d.note.post_id for d in saved)) if saved else sorted(
+        priorities, key=priorities.get, reverse=True)[:width]
     record(args.log, event="public_candidate_priorities",
-           items=[{"post_id": pid, "priority": priority(visible[pid])} for pid in selected])
+           items=[{"post_id": pid, "priority": priorities[pid]} for pid in selected])
     with db:
         if recovery:
             db.executemany("INSERT OR IGNORE INTO ranked_broad_retry VALUES(?,?)",
                            [(pid, now) for pid in selected if pid in recovery])
-        if revisit:
+        if scored_retry:
+            db.executemany("INSERT OR REPLACE INTO ranked_narrow_retry VALUES(?,?)",
+                           [(pid, now) for pid in selected if pid in revisit])
+        elif revisit:
             db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry_wide VALUES(?,?)",
                            [(pid, now) for pid in selected if pid in revisit])
             db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry VALUES(?,?)",
@@ -215,12 +251,19 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
     record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget,
            alternate=len(revisit.intersection(selected)), available_alternate=len(revisit.intersection(visible)))
     with ThreadPoolExecutor(max_workers=width) as pool:
+        narrow = policy
         def review(draft):
             return pool.submit(check, visible[draft.note.post_id], draft,
-                               args.public_scope_publisher or (), model, policy, args.log)
+                               args.public_scope_publisher or (), model,
+                               narrow if draft.note.post_id in revisit else policy, args.log)
         checks = [(d, review(d)) for d in saved if d.note.post_id in visible]
         if not saved:
-            futures = [pool.submit(research, assess, visible[pid], args.log, policy, model, pid in revisit)
+            narrow = replace(rsi.ResearchStrategy.decode(policy), instruction=(
+                "Find one material correction to the central claim using one reliable original record. "
+                "Write one short sentence in the post language and its URL. Preserve qualifiers. "
+                "Omit secondary claims and unsupported conclusions. If the central claim cannot be "
+                "corrected or materially clarified, abstain.")).encode() if weights else policy
+            futures = [pool.submit(research, assess, visible[pid], args.log, narrow if pid in revisit else policy, model, pid in revisit)
                        for pid in selected]
             for future in as_completed(futures):
                 try:
@@ -236,12 +279,11 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
             except Exception as exc:
                 record(args.log,event="ranked_check_error",error=type(exc).__name__,post_id=draft.note.post_id)
                 continue
-            rank_score = result[3] if result else public_rank.draft_priority(
-                draft.score, len(citation_links(draft.note.note_text)), 0, False,
-                selection.intact(visible[draft.note.post_id]), False)
+            rank_score = result[3]
             reviewed.append((rank_score, draft, result))
         reviewed.sort(key=lambda item: (item[0], item[1].score), reverse=True)
-        record(args.log,event="ranked_shortlist",scores=[{"score": d.score, "priority": rank}
+        record(args.log,event="ranked_shortlist",scores=[{"post_id": d.note.post_id, "score": d.score,
+                                                          "priority": rank, "evidence": d.evidence}
                                                          for rank, d, _ in reviewed])
         for rank, d, result in reviewed:
             pid = d.note.post_id
@@ -259,7 +301,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon)
                 db.execute("""UPDATE public_quota_candidates SET score=?,verified=?,scored_digest=?,
                             review_basis='single_pass',last_attempt=?,attempts=attempts+1 WHERE post=?""",
                            (draft.score,route,selection.digest(draft),time.time(),pid))
-                trial = rsi.Trial(serving.generation,args.model,policy,"",q.ARM)
+                trial = rsi.Trial(serving.generation,args.model,narrow if pid in revisit else policy,"",q.ARM)
                 remember(db,"public",item,trial,(draft,None,q.ARM,draft),"public/"+args.model+"/"+q.ARM)
             token = q.current_review.set((item,draft,route,checked))
             try:

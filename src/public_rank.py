@@ -1,5 +1,47 @@
 """Smooth pre-write ranking. Signals prioritize effort and never establish facts."""
 from math import exp, isfinite
+from urllib.parse import urlsplit
+
+
+def evidence_scores(record, opened):
+    """Only credit opened pages with supporting text. One publisher counts once."""
+    def unit(name):
+        value = record.get(name)
+        if type(value) not in (int, float) or not 0 <= value <= 100:
+            return 0.
+        return value / 100
+
+    publishers, passages = set(), set()
+    opened = set(opened)
+    for source in record.get("sources") or ():
+        if not isinstance(source, dict):
+            continue
+        url, quote = source.get("url"), source.get("support")
+        if not isinstance(url, str) or url not in opened or not isinstance(quote, str):
+            continue
+        try:
+            host = (urlsplit(url).hostname or "").removeprefix("www.")
+        except ValueError:
+            continue
+        excerpt = " ".join(quote.casefold().split())
+        if host and excerpt and excerpt not in passages:
+            publishers.add(host)
+            passages.add(excerpt)
+    count = len(publishers)
+    quantity = 1 - .45 ** count
+    relevance = unit("relevance") if count else 0.
+    reliability = unit("reliability") if count else 0.
+    coverage = unit("coverage") if count else 0.
+    strength = (.20 * quantity + .30 * relevance + .20 * reliability + .30 * coverage)
+    return dict(sources=count, quantity=round(quantity, 4), relevance=relevance,
+                reliability=reliability, coverage=coverage, strength=round(strength, 4))
+
+
+def combined_priority(review, evidence, relevance=1., claim_verdict=None):
+    """Apply claim relevance to the entire score, including source quality."""
+    combined = .7 * review + .3 * evidence["strength"] if evidence else review
+    support = 1. if claim_verdict in (None, "supported") else .4
+    return round(combined * relevance * support, 6)
 
 
 def logistic(x):

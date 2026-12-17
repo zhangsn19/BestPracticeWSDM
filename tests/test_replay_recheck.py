@@ -3,6 +3,7 @@ from argparse import Namespace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -23,10 +24,10 @@ class ReplayRecheckTests(TestCase):
     def test_only_verified_completed_replay_positives_receive_one_fresh_test_assessment(
         self, assess, submit, feed, receipts
     ):
-        with TemporaryDirectory() as folder:
+        with TemporaryDirectory() as folder, ExitStack() as connections:
             root = Path(folder)
             db = rsi.connect(root / "db")
-            self.addCleanup(db.close)
+            connections.callback(db.close)
             compete.initialize(db)
             trial = rsi.policy(db, "fixture")
             policy = rsi.ResearchStrategy(TRAITS["evidence_detail"]).encode()

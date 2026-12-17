@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from contextlib import closing
 import time
 from argparse import Namespace
 from datetime import UTC, datetime
@@ -1049,7 +1050,7 @@ class CompetitionTests(TestCase):
         def result(post, log, hint, **kw):
             pid = post.post.post_id
             if hint == "qualification candidate":
-                with sqlite3.connect(self.root / "test.db") as reader:
+                with closing(sqlite3.connect(self.root / "test.db")) as reader, reader:
                     at_shadow_start[pid] = (
                         reader.execute("SELECT note_id FROM submissions WHERE mode='public' AND post=?", (pid,)).fetchone(),
                         reader.execute("SELECT challenger FROM pairs WHERE model='fixture' AND post=?", (pid,)).fetchone(),
@@ -1108,7 +1109,7 @@ class CompetitionTests(TestCase):
     def test_legacy_mixed_experiment_can_seed_public_without_using_its_results(self):
         import sqlite3
         path = self.root / "old.db"
-        with sqlite3.connect(path) as old:
+        with closing(sqlite3.connect(path)) as old, old:
             old.executescript("""
                 CREATE TABLE experiments (generation INTEGER PRIMARY KEY,model TEXT,parent INTEGER,incumbent TEXT,challenger TEXT,phase TEXT);
                 INSERT INTO experiments VALUES(1,'fixture',NULL,'old','winner','promoted');

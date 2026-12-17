@@ -33,6 +33,7 @@ import public_post_priority
 import public_precheck_pilot
 import public_priority_ties
 import public_quota
+import public_rank
 import quota_selection
 import public_reach_monitor
 import public_reach_pace
@@ -532,6 +533,7 @@ def assess(
     page_actions = []
     citation_trace = []
     research_urls = []
+    evidence = {} if trace_stage in ("ranked_once", "alternate_evidence") else None
     query_counts = {}
     excerpt_counts = {}
     record_counts = {}
@@ -560,6 +562,7 @@ def assess(
         citation_trace=citation_trace,
         verification_input=verification_input,
         research_urls=research_urls,
+        **({"evidence_scores": evidence} if evidence is not None else {}),
         query_counts=query_counts,
         open_citations=strategy.open_citations,
         use_cited_excerpts=strategy.use_cited_excerpts,
@@ -571,6 +574,8 @@ def assess(
         revision_hint=revision_hint,
         revision_source_scope=revision_source_scope,
     )
+    if evidence == {} and not result.error:
+        evidence.update(public_rank.evidence_scores({}, ()))
     text = result.note.note_text if result.note else result.draft
     shadow = (
         public_draft_ranker.shadow_prediction(Path(log).with_name("public-draft-ranker.json"), text)
@@ -633,6 +638,7 @@ def assess(
     record(
         log,
         event="draft_attempt",
+        **({"evidence": evidence} if evidence else {}),
         mode=mode,
         post_id=post.post.post_id,
         stage=stage,
@@ -669,6 +675,7 @@ def assess(
         tuple(research_urls),
         all_citations_opened,
         abstention_reason=reason,
+        evidence=evidence or None,
     )
 
 

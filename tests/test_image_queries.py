@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -43,11 +44,12 @@ class ImageQueryTests(TestCase):
     ):
         with (
             TemporaryDirectory() as tmp,
+            ExitStack() as connections,
             patch("compete.time.time", return_value=self.now),
         ):
             root = Path(tmp)
             db = rsi.connect(root / "writer.db")
-            self.addCleanup(db.close)
+            connections.callback(db.close)
             compete.initialize(db)
             trial = replace(rsi.policy(db, "fixture", mode="public"), phase="quality")
             posts = []
@@ -292,10 +294,10 @@ class ImageQueryTests(TestCase):
     def test_recheck_requires_two_verified_prechecks_and_keeps_assignment_attribution(
         self, submit
     ):
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, ExitStack() as connections:
             root = Path(tmp)
             db = rsi.connect(root / "db")
-            self.addCleanup(db.close)
+            connections.callback(db.close)
             compete.initialize(db)
             model = "test-image"
             with db:

@@ -73,12 +73,13 @@ class SlotPriorityTests(TestCase):
 
     def test_prospective_uses_only_available_forecasts_on_new_disjoint_arrivals(self):
         from pathlib import Path
+        from contextlib import ExitStack
         from tempfile import TemporaryDirectory
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, ExitStack() as connections:
             db = rsi.connect(Path(tmp) / "competition.sqlite3")
             compete.initialize(db)
-            self.addCleanup(db.close)
+            connections.callback(db.close)
             # Fit started at 10. Pair c/d is decided too late, e/f has an earlier submission,
             # g/h is a valid switch. A qualification overlap and an older fit are held out.
             for p, seen, tag, judged, fit in [

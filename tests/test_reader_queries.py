@@ -4,6 +4,7 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
@@ -21,11 +22,11 @@ class ReaderQueryTests(TestCase):
     def test_readonly_cohorts_fresh_searches_feedback_and_disjoint_replication(
         self, page, assess
     ):
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, ExitStack() as connections:
             root = Path(tmp)
             path = root / "writer.db"
             db = rsi.connect(path)
-            self.addCleanup(db.close)
+            connections.callback(db.close)
             compete.initialize(db)
             trial = rsi.policy(db, "fixture", mode="public")
             now = time.time()
@@ -74,7 +75,7 @@ class ReaderQueryTests(TestCase):
             )
             db.commit()
             ro = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-            self.addCleanup(ro.close)
+            connections.callback(ro.close)
             page.return_value = (posts, None)
             prior = root / "prior"
             prior.write_text(

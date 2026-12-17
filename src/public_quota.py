@@ -1432,7 +1432,8 @@ def step(db, args, posts, assess, remember, flush, end, available_jobs, *, next_
             listed = [p for p in listed if rising_posts.fresh(p, now, HORIZON)]
     if expand and os.getenv("NOTE_RANKED_ONCE") == "1":
         import ranked_once
-        return ranked_once.run(db, args, listed, assess, remember, flush, end, serving, budget, horizon)
+        return ranked_once.run(db, args, listed, assess, remember, flush, end, serving, budget, horizon,
+                               pace=pace)
     # Rank the whole visible feed. A single early arrival must not starve other workers.
     compare = wide and getattr(args, "public_multi_agent", False)
     width = min(16, max(10, args.workers)) if compare else 10
