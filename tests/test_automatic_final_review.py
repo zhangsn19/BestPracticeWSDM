@@ -175,6 +175,44 @@ class AutomaticFinalReviewTests(TestCase):
         self.assertEqual([c.args[0].post_id for c in self.submit.call_args_list],["12","11"])
         self.panel.assert_not_called()
 
+    def test_explicit_material_qualification_uses_both_reviews_and_the_exact_draft(self):
+        from dataclasses import replace
+        import ranked_once
+        from draft import Draft
+        from quota_selection import eligible
+
+        item = self.post("11")
+        note = self.note.model_copy(update={"post_id": "11"})
+        base = dict(
+            relation="documented_limitation", impact="qualification", explicit_spans=True,
+            supported=True, all_citations_checked=True, claim_verdict="supported",
+            claim_review=dict(verdict="supported", subject_match="established",
+                              material_correction="The museum opens at noon, on Sundays only."),
+        )
+        def run(**updates):
+            def verify(*args, audit, **kwargs):
+                audit.update(dict(base, **updates))
+                return "gateway_pages"
+            draft = Draft("nonpositive", note, -.4, True)
+            with patch.object(public_quota, "verify_positive", verify):
+                return ranked_once.check(item, draft, (), "fixture", "policy")
+
+        approved, route, checked, rank = run()
+        self.assertTrue(eligible(approved, route, wide=True))
+        self.assertFalse(eligible(approved, route, wide=False))
+        self.assertLess(rank, run(relation="direct_evidence")[3])
+        self.assertFalse(eligible(replace(approved, note=note.model_copy(update={"note_text": "Other"})),
+                                  route, wide=True))
+        token = public_quota.current_review.set((item, approved, route, checked))
+        self.addCleanup(public_quota.current_review.reset, token)
+        self.assertTrue(public_quota.fresh_approval(note, item))
+        for changes in (dict(explicit_spans=False), dict(claim_verdict="insufficient"),
+                        dict(impact="background"), dict(relation="silence_only"), dict(claim_review={}),
+                        dict(citation_mismatch="excerpt_mismatch"), dict(all_citations_checked=False),
+                        dict(claim_review=dict(base["claim_review"], subject_match="different"))):
+            with self.subTest(changes=changes):
+                self.assertIsNone(run(**changes)[0])
+
     def test_recoverable_rejections_remain_rankable_after_first_pass(self):
         import ranked_once
         from unittest.mock import patch

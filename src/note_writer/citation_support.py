@@ -5,6 +5,7 @@ import re
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
+from html import unescape
 from urllib.parse import quote, urlsplit
 
 from note_writer.llm_util import get_grok_search_json_response
@@ -83,6 +84,50 @@ def normalized(text):
     return " ".join(unicodedata.normalize("NFC", text).split())
 
 
+def display_key(text):
+    """Compare printed wording without changing case, signs, dashes or numbers."""
+    return normalized(text).translate(str.maketrans("“”‘’", "\"\"''"))
+
+
+def excerpt_key(text):
+    """An HTML-rendered quotation must still be continuous within its own source."""
+    text = re.sub(r"&(?:amp|quot|apos|nbsp|lt|gt|#\d+|#x[\da-fA-F]+);",
+                  lambda m: unescape(m.group()), text)
+    return re.sub(r"(?<=[ぁ-ヿ一-鿿]) +(?=[ぁ-ヿ一-鿿])", "", display_key(text).replace("\u200b", ""))
+
+
+def contains_excerpt(body, excerpt):
+    """Require a continuous quote without clipping a sign, decimal or percentage at its edges."""
+    if not excerpt:
+        return False
+    if not (excerpt[0].isdigit() or excerpt[-1].isdigit()):
+        return excerpt in body
+    left = r"(?<![\d+−±<>≤≥≈~-])(?<!\d[.,٫٬])" if excerpt[0].isdigit() else ""
+    right = r"(?![\d%％‰]|[.,٫٬]\d)" if excerpt[-1].isdigit() else ""
+    return re.search(left + re.escape(excerpt) + right, body) is not None
+
+
+def span_end(prose, cursor, span):
+    """Consume the next literal span, allowing a missing clause separator only at its boundary."""
+    if not span:
+        return None
+    rest = prose[cursor:].lstrip()
+    start = len(prose) - len(rest)
+    if cursor and not rest.startswith(span):
+        separator = re.match(r"(?:[.,;] |[。；，] ?)", rest)
+        if not separator or (prose[cursor - 1].isdigit() and span[0].isdigit()):
+            return None
+        start += separator.end()
+    if not prose.startswith(span, start):
+        return None
+    end = start + len(span)
+    # Do not make separate claims from the two halves of a word or a number.
+    if (end < len(prose) and span[-1].isalnum() and prose[end].isalnum()
+            and not re.search(r"[ぁ-ヿ一-鿿]", prose[end - 1:end + 1])):
+        return None
+    return end
+
+
 def prose_only(text):
     for url in citation_links(text):
         text = text.replace(url, " ")
@@ -113,24 +158,21 @@ def linked_percentage_missing(prose, claims):
 
 def match_claims(text, citations, material, visuals, result):
     """Check literal span coverage, cited URL identity, and quotes at the claimed location."""
-    prose = prose_only(text)
-    covered = [False] * len(prose)
+    prose, cursor = display_key(prose_only(text)), 0
     used = set()
     if not isinstance(result.get("claims"), list) or not result["claims"]:
         return "missing_claims"
     for claim in result["claims"]:
-        span = normalized(claim["wording"])
-        if not span or span not in prose or not claim["evidence"]:
+        span = display_key(claim["wording"])
+        end = span_end(prose, cursor, span)
+        if end is None or not claim["evidence"]:
+            if end is None and span and span in prose[:cursor]:
+                return "duplicate_claim"
             return "unmapped_wording"
-        # Match successive occurrences separately when a phrase occurs twice.
-        start = next((m.start() for m in re.finditer(re.escape(span), prose)
-                      if not all(covered[m.start():m.end()])), None)
-        if start is None:
-            return "duplicate_claim"
-        covered[start:start + len(span)] = [True] * len(span)
+        cursor = end
         for item in claim["evidence"]:
             source, location = item["source"], item["location"]
-            excerpt = normalized(item["excerpt"])
+            excerpt = excerpt_key(item["excerpt"])
             if not excerpt:
                 return "missing_excerpt"
             if location in visuals and source == visuals[location]:
@@ -139,11 +181,10 @@ def match_claims(text, citations, material, visuals, result):
                 continue
             if source not in citations or location not in material.get(source, {}):
                 return "source_or_location_mismatch"
-            if excerpt not in normalized(material[source][location]):
+            if not contains_excerpt(excerpt_key(material[source][location]), excerpt):
                 return "excerpt_mismatch"
             used.add(source)
-    if any(not seen and (ch.isalnum() or unicodedata.category(ch).startswith("S"))
-           for seen, ch in zip(covered, prose, strict=True)):
+    if prose[cursor:] not in ("", ".", "。"):
         return "unmapped_wording"
     if used != set(citations):
         return "unused_citation"
@@ -213,7 +254,8 @@ def review_claims(original, note_text, records, images, audit, *, model=None, re
         "connective words, attribution and qualifiers. For EACH span use only its printed citation(s). "
         "Give exact source URL, exact location key and a continuous verbatim excerpt in the source language "
         "which establishes the assertion in context. Copy punctuation exactly. Use separate evidence "
-        "entries for separate passages. For a visible detail, copy the image_sources KEY to location "
+        "entries for separate passages, even within one location. Never translate names or insert "
+        "ellipses to join quotes. For a visible detail, copy the image_sources KEY to location "
         "and its VALUE to source. Describe only what is visible. If there is no matching evidence, "
         "return insufficient with an empty evidence array. The original's own image establishes only "
         "what the post displays. A preview frame cannot prove a sequence. Never supply missing facts. "
@@ -227,7 +269,9 @@ def review_claims(original, note_text, records, images, audit, *, model=None, re
         "A source explicitly requiring one of a closed list of conditions can establish that another "
         "condition alone is insufficient. It cannot establish that a person never meets both. "
         "An illustrative or incomplete list cannot establish this inference. "
-        "Check the author's actual meaning at posting time. In live events distinguish the "
+        "Check the author's actual meaning at posting time. If the draft only updates a status "
+        "that was correctly described at that time, return unsupported. Distinguish a later "
+        "event from a later source documenting an earlier error. In live events distinguish the "
         "running score from season records and final results. A personal observation does not "
         "necessarily assert a typical value. Check time, units, denominator, comparison and "
         "causal wording. When a percentage is applied to a total require a passage establishing "
@@ -236,7 +280,10 @@ def review_claims(original, note_text, records, images, audit, *, model=None, re
         "Recruitment counts alone cannot establish a subgroup's sample size. An unpublished "
         "count does not imply an upper bound. Distinguish the "
         "absence of proof from proof of absence. Case closure alone does not establish innocence, "
-        "and an investigation alone does not establish wrongdoing. Reject speculative motives. Distinguish the "
+        "and the provenance of a rumor does not establish that a source mentioned every detail "
+        "added in the post. Verify each attributed detail independently. A vote tally alone does "
+        "not answer a statement about merits, motives or what people have read. "
+        "An investigation alone does not establish wrongdoing. Reject speculative motives. Distinguish the "
         "words of the original speaker from subsequent reporting. For a claim about silence or absence "
         "require a complete relevant record or a direct investigation. Allow arithmetic supported by "
         "labeled table entries. If a material clause is contradicted or the correction misses the premise, "
@@ -258,7 +305,8 @@ def review_claims(original, note_text, records, images, audit, *, model=None, re
         prompt = (
             "Check exact quotations carefully. For short passages copy the entire relevant passage "
             "verbatim from the numbered location, preserving punctuation, spelling and case. "
-            "Do not combine locations into a single excerpt. If the source does not establish the "
+            "Use multiple evidence objects for separate quotes from the same location. Never use "
+            "ellipses to combine them. If the source does not establish the "
             "specific claim, return insufficient or unsupported.\n" + prompt
         )
 

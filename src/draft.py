@@ -18,6 +18,7 @@ class QuotaReview:
     basis: str
     policy: str
     quality: float | None = None
+    verified_qualification: bool = False
 
 
 @dataclass

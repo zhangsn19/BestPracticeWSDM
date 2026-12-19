@@ -526,6 +526,7 @@ def assess(
     revision_source_scope=None,
     record_shadow_db=None,
     score_audit_db=None,
+    reader_posts=(),
 ):
     strategy = rsi.ResearchStrategy.decode(hint)
     if image_inputs is None:
@@ -549,6 +550,7 @@ def assess(
             + json.dumps({"previous_draft": failed_evidence}, ensure_ascii=False)
         ),
         use_request_suggestions=strategy.use_request_suggestions,
+        **({"reader_posts": reader_posts} if reader_posts else {}),
         use_attached_media=strategy.use_attached_media,
         separate_research=strategy.separate_research,
         search_recipe=strategy.search_recipe,
@@ -567,7 +569,7 @@ def assess(
         open_citations=strategy.open_citations,
         use_cited_excerpts=strategy.use_cited_excerpts,
         excerpt_counts=excerpt_counts,
-        use_official_x_records=strategy.use_official_x_records,
+        use_official_x_records=strategy.use_official_x_records or bool(reader_posts),
         record_counts=record_counts,
         research_model=research_model,
         **({"verification_model": verification_model} if verification_model else {}),

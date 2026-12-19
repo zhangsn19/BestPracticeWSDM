@@ -59,18 +59,31 @@ def intact(post):
     )
 
 
+def verified_qualification(audit):
+    """A limitation needs both an explicit record and independent, grounded claim review."""
+    review = audit.get("claim_review") or {}
+    return (audit.get("relation") == "documented_limitation" and audit.get("impact") == "qualification"
+            and audit.get("supported") is True and audit.get("all_citations_checked") is True
+            and audit.get("explicit_spans") is True and audit.get("claim_verdict") == "supported"
+            and not audit.get("scope_failure") and not audit.get("citation_mismatch")
+            and review.get("subject_match") == "established" and review.get("verdict") == "supported"
+            and bool((review.get("material_correction") or "").strip()))
+
+
 def eligible(draft, route, *, wide):
     if not route or not scored(draft):
         return False
     review = draft.quota_review
     if review and (review.digest != digest(draft) or review.score != draft.score or review.route != route):
         return False
+    if review and review.basis == "single_pass":
+        grounded = (review.relation in DIRECT or
+                    (review.relation == "documented_limitation" and review.verified_qualification is True))
+        return wide and grounded and draft.all_citations_opened
     if draft.outcome == "positive":
         return True
     if not review:
         return False
-    if review.basis == "single_pass":
-        return wide and review.relation in DIRECT and draft.all_citations_opened
     if review.basis == PRIMARY:
         return draft.score >= REVIEW_FLOOR and review.relation in DIRECT
     if review.basis in {EXPANDED, SOURCED}:

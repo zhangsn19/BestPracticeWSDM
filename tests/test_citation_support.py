@@ -67,6 +67,37 @@ class CitationSupportTests(TestCase):
         verdict, audit = self.check(result)
         self.assertEqual((verdict, audit["citation_mismatch"]), ("insufficient", "unmapped_wording"))
 
+    def test_display_quotes_can_vary_but_excerpts_stay_continuous(self):
+        self.note = f"Ana’s rank was “Master”; the final score was 3–2. {self.a} {self.b}"
+        self.records[0]["passages"] = ["Ana’s rank was &quot;Master&quot;"]
+        result = deepcopy(self.valid)
+        result["claims"][0]["wording"] = 'Ana\'s rank was "Master"'
+        result["claims"][1]["wording"] = "the final score was 3–2"
+        proof = result["claims"][0]["evidence"][0]
+        proof["excerpt"] = 'Ana\'s rank was “Master”'
+        self.assertEqual(self.check(result)[0], "supported")
+        for quote in ('Ana’s ... “Master”', 'Ana’s rank “Master”', 'Ana’s rank was “Junior”'):
+            with self.subTest(quote=quote):
+                proof["excerpt"] = quote
+                verdict, audit = self.check(result)
+                self.assertEqual((verdict, audit["citation_mismatch"]), ("insufficient", "excerpt_mismatch"))
+
+    def test_claims_cannot_overlap_reorder_or_drop_quantifiers_and_symbols(self):
+        for text, spans in [
+            ("The rate is 1.5%.", ["The rate is 1", "5%"]),
+            ("The rate is 15%.", ["The rate is 15", "."]),
+            ("It was −5.", ["It was", "5."]),
+            ("Only Ana won.", ["Ana won.", "Only"]),
+            ("Only Ana won.", ["Only Ana", "Ana won."]),
+            ("Ana cannot sign.", ["Ana can", "not sign."]),
+        ]:
+            with self.subTest(text=text, spans=spans):
+                self.note = f"{text} {self.a} {self.b}"
+                result = deepcopy(self.valid)
+                for claim, span in zip(result["claims"], spans, strict=True):
+                    claim["wording"] = span
+                self.assertEqual(self.check(result)[0], "insufficient")
+
     def test_single_fresh_extraction_must_match_the_same_records(self):
         bad = deepcopy(self.valid)
         bad["claims"][1]["evidence"][0]["excerpt"] = "Paraphrased result"

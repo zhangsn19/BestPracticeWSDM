@@ -14,8 +14,9 @@ import rsi
 from data_models import ProposedMisleadingNote
 from draft import Draft, QuotaReview
 from iterate import record
+from note_writer import reader_value
 from note_writer.reader_sources import request_leads
-from note_writer.source_records import citation_links
+from note_writer.source_records import citation_links, reader_post_batch
 from note_writer.write_note import URL_PATTERN
 
 
@@ -66,18 +67,26 @@ def check(post, draft, hosts, model, policy, log=None):
         len(set(audit.get("opened_citations", [])) | set(audit.get("direct_records", []))), audit.get("supported") is True,
         selection.intact(post), audit.get("all_citations_checked") is True)
     impact = audit.get("impact")
-    relevance = {"background": .2, "unresolved": .35}.get(impact, 1.)
+    relevance = {"background": .2, "later_update_only": .2, "unresolved": .35}.get(impact, 1.)
+    qualification = selection.verified_qualification(audit)
+    if audit.get("relation") == "documented_limitation":
+        relevance *= .9 if qualification else .4
+    utility = reader_value.score(audit.get("reader"))
     review_priority = public_rank.combined_priority(review_priority, draft.evidence, relevance,
-                                                   audit.get("claim_verdict"))
+                                                   audit.get("claim_verdict"), reader_score=utility)
     if log is not None:
         record(log, event="ranked_evidence_review", post_id=note.post_id,
                relation=audit.get("relation"), supported=audit.get("supported"),
                opened=audit.get("all_citations_checked"), scope_failure=audit.get("scope_failure"),
-               claims=audit.get("claim_verdict"), impact=impact, priority=review_priority)
+               claims=audit.get("claim_verdict"), impact=impact, priority=review_priority,
+               draft_hash=selection.digest(draft), reader_score=utility,
+               verified_qualification=qualification, citation_mismatch=audit.get("citation_mismatch"),
+               reader={k: audit["reader"][k] for k in reader_value.WEIGHTS} if utility is not None else None)
     if not (route and audit.get("supported") is True and audit.get("all_citations_checked") is True
-            and audit.get("relation") in selection.DIRECT):
+            and (audit.get("relation") in selection.DIRECT or qualification)):
         return None, route, time.monotonic(), review_priority
-    review = QuotaReview(selection.digest(draft), draft.score, route, audit["relation"], "single_pass", policy)
+    review = QuotaReview(selection.digest(draft), draft.score, route, audit["relation"], "single_pass", policy,
+                         verified_qualification=qualification)
     return replace(draft, quota_review=review, all_citations_opened=True), route, time.monotonic(), review_priority
 
 
@@ -123,9 +132,25 @@ def retry_weights(log):
     weights = {}
     if not log.is_file():
         return weights
+    # Evaluation events lack a mode. Bind them to the matching public
+    # attempt before using an explicit X refusal as a retry signal.
+    pending = {}
+    ineligible = set()
     for row in q.read_events(log):
         pid, event = row.get("post_id"), row.get("event")
-        if not pid or row.get("mode", "public") != "public":
+        if not pid:
+            continue
+        if event in ("evaluation", "evaluation_error"):
+            pending[pid] = row
+            continue
+        if event == "draft_attempt":
+            evaluation = pending.pop(pid, {})
+            if (row.get("mode") == "public" and evaluation.get("mode", "public") == "public"):
+                if evaluation.get("event") == "evaluation":
+                    ineligible.discard(pid)
+                elif evaluation.get("reason") == "IneligibleEvaluationError":
+                    ineligible.add(pid)
+        if row.get("mode", "public") != "public":
             continue
         if event == "draft_attempt":
             outcome = row.get("outcome")
@@ -140,16 +165,31 @@ def retry_weights(log):
             weights[pid] = .5 * weights.get(pid, .6) + .5 * float(row.get("priority") or 0)
         elif event == "submission_error" and row.get("reason") == "post_full":
             weights[pid] = 0.
+    # Apply once after scoring so a strong draft cannot erase ineligibility.
+    # A later feed can still retry the post. Never relax the live X checks.
+    for pid in ineligible.intersection(weights):
+        weights[pid] *= .5
     return weights
 
 
-def research(assess, post, log, policy, model, alternate):
+def retry_links(log, selected):
+    """Carry forward only URLs from a hash-matched prior attempt, never its wording or approval."""
+    links = {}
+    if selected:
+        for draft in previews(log, selected):
+            links.setdefault(draft.note.post_id, tuple(dict.fromkeys(citation_links(draft.note.note_text)))[:2])
+    return links
+
+
+def research(assess, post, log, policy, model, alternate, reader_posts=(), prior_urls=()):
     from note_writer.paratera import fresh_research
     metrics = {"alternate": True} if alternate else None
     token = fresh_research.set(metrics)
     try:
         return assess(post, log, policy, mode="public", trace_stage="alternate_evidence" if alternate else "ranked_once",
-                      research_model=model, verification_model=model)
+                      research_model=model, verification_model=model,
+                      **({"prior_urls": prior_urls} if prior_urls else {}),
+                      **({"reader_posts": reader_posts} if reader_posts else {}))
     finally:
         fresh_research.reset(token)
         if alternate:
@@ -312,12 +352,19 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
             if draft.note.post_id in visible:
                 review(draft)
         if not saved:
+            reader_posts = {}
+            previous = retry_links(args.log, revisit.intersection(selected))
+            if os.getenv("NOTE_SOURCE_FIRST") == "1":
+                stats = {}
+                reader_posts = reader_post_batch([visible[pid] for pid in selected], stats)
+                record(args.log, event="reader_post_lookup", candidates=len(reader_posts), **stats)
             for pid in selected:
                 job = pool.submit(research, assess, visible[pid], args.log,
-                                  narrow if pid in revisit else policy, model, pid in revisit)
+                                  narrow if pid in revisit else policy, model, pid in revisit,
+                                  reader_posts.get(pid, ()), previous.get(pid, ()))
                 pending[job] = (pid, None)
-        # Coalesce near-simultaneous reviews for score ordering. Only the
-        # coordinator touches SQLite, submission state and quota.
+        # Compare completed drafts against other already scored contenders.
+        # Never wait for a new search or let a failed review start the clock.
         while pending:
             timeout = None if deadline is None else max(0., deadline - time.monotonic())
             done, _ = wait(pending, timeout=timeout, return_when=FIRST_COMPLETED)
@@ -338,11 +385,14 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
                            priority=score, evidence=result.evidence, x_score=result.score)
                     if selection.scored(result) and result.note.post_id == pid:
                         review(result)
-                else:
+                elif result[0]:
                     ready.append((result[3], draft, result))
-                    if deadline is None:
-                        deadline = time.monotonic() + .25
-            if ready and (not pending or time.monotonic() >= deadline):
+                else:
+                    record(args.log, event="ranked_check", post_id=pid, score=draft.score, passed=False)
+            if ready and deadline is None:
+                deadline = time.monotonic() + min(4., max(0., end - time.time() - 2.))
+            comparing = any(candidate is not None for _, candidate in pending.values())
+            if ready and (not comparing or time.monotonic() >= deadline):
                 if not publish_ready(ready):
                     for job in pending:
                         job.cancel()

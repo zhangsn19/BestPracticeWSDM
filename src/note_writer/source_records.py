@@ -12,7 +12,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import requests
 
 from cnapi.xurl_util import run_xurl
-from note_writer.reader_sources import cited_statuses, status_id
+from note_writer.reader_sources import cited_statuses, request_leads, status_id
 from public_source_index import tokens
 from source_history import URL
 
@@ -270,6 +270,32 @@ def records_for(target, links, prose, posts, pages):
                     {"url": url, "type": "publisher page", "passages": passages}
                 )
     return records
+
+
+def reader_post_batch(posts, counts):
+    """Resolve eligible reader links in one X lookup, keeping each candidate isolated."""
+    links = {p.post.post_id: cited_statuses(p.post.post_id, request_leads(p)[0]) for p in posts}
+    ids = {pid for urls in links.values() for pid in urls}
+    counts.update(requested=len(ids), returned=0, lookup_failed=False)
+    if not ids:
+        return {}
+    try:
+        texts = x_texts(ids)
+    except (requests.RequestException, subprocess.SubprocessError, OSError, RuntimeError,
+            ValueError, KeyError, TypeError):
+        counts["lookup_failed"] = True
+        return {}
+    counts["returned"] = len(texts)
+    result = {}
+    for target, urls in links.items():
+        for pid, url in urls.items():
+            source = texts.get(pid)
+            handle = urlsplit(url).path.split("/")[1].lower()
+            if (not source or not source.get("author") or not source.get("posted_utc")
+                    or handle not in ("i", source["author"].lower()) or source["author"].lower() == "grok"):
+                continue
+            result.setdefault(target, []).append({"url": url, **source})
+    return result
 
 
 def official_x_records(target, links, counts=None):

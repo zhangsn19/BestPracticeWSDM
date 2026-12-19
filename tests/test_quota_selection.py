@@ -50,6 +50,34 @@ class SoftRankTests(TestCase):
         self.assertLess(public_rank.combined_priority(.9, two, claim_verdict="unsupported"),
                         public_rank.combined_priority(.7, one, claim_verdict="supported"))
 
+    def test_retry_weight_tracks_eligibility_separately_from_evidence(self):
+        from ranked_once import retry_weights
+
+        with TemporaryDirectory() as tmp:
+            log = Path(tmp) / "run.jsonl"
+            def emit(event, pid, **fields):
+                with log.open("a") as f:
+                    print(json.dumps(dict(event=event, post_id=pid, **fields)), file=f)
+
+            for pid, reason in (("sports", "IneligibleEvaluationError"),
+                                ("weather", "ReadTimeout"), ("film", "SchemaMismatch")):
+                emit("evaluation_error", pid, reason=reason)
+                emit("draft_attempt", pid, mode="public", outcome="error")
+                emit("ranked_candidate_score", pid, priority=.8)
+            emit("evaluation_error", "museum", reason="IneligibleEvaluationError")
+            emit("draft_attempt", "museum", mode="test", outcome="error")
+            emit("ranked_candidate_score", "museum", priority=.8)
+            emit("submission_error", "closed", reason="post_full")
+            weights = retry_weights(log)
+            self.assertGreater(weights["sports"], 0)
+            self.assertLess(weights["sports"], weights["weather"])
+            self.assertEqual([weights[k] for k in ("weather", "film", "museum", "closed")],
+                             [.8, .8, .8, 0.])
+            emit("evaluation", "sports", claim_opinion_score=-1)
+            emit("draft_attempt", "sports", mode="public", outcome="nonpositive")
+            emit("ranked_candidate_score", "sports", priority=.8)
+            self.assertEqual(retry_weights(log)["sports"], .8)
+
     def test_partial_evidence_improves_retry_rank_without_dropping_zero(self):
         import ranked_once
         with TemporaryDirectory() as tmp:
