@@ -6,6 +6,27 @@ from note_writer import paratera as gateway
 
 
 class GatewayTests(TestCase):
+    def test_media_review_uses_a_compact_contract_and_never_accepts_echoed_schema(self):
+        shape = {"type":"object","properties":{
+            "verdict":{"type":"string","enum":["supported","insufficient"]},
+            "subject_match":{"type":"string","enum":["established","unresolved"]},
+            "claims":{"type":"array","items":{"type":"object","properties":{"wording":{"type":"string"}}}},
+        }}
+        images = (("frame","https://example.com/frame"),)
+        valid = {"verdict":"insufficient","subject_match":"unresolved","claims":[]}
+        with patch.object(gateway, "chat", side_effect=[json.dumps(shape), json.dumps(valid)]) as chat:
+            self.assertEqual(gateway.answer("test", "Original data", shape, images, False, None, 60), valid)
+            for call in chat.call_args_list:
+                prompt = call.args[2]
+                self.assertIn("Original data", prompt)
+                self.assertIn("insufficient", prompt)
+                self.assertIn("wording", prompt)
+                self.assertNotIn('"properties":', prompt)
+                self.assertEqual(call.args[3], images)
+            self.assertNotEqual(chat.call_args_list[0].args[1], chat.call_args_list[1].args[1])
+        with patch.object(gateway, "chat", return_value=json.dumps(shape)), self.assertRaises(gateway.SchemaMismatch):
+            gateway.answer("test", "Original data", shape, images, False, None, 60)
+
     def test_recover_single_source_and_malformed_abstention(self):
         from note_writer.write_note import SOURCE_RECORD_SCHEMA
         for decision, source, expected in [

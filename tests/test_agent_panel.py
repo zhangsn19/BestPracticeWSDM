@@ -355,6 +355,20 @@ class AgentPanelTests(TestCase):
                 self.claim["evidence"][0]["excerpt"] = self.coverage["C1"]["source_span"] = quote
                 self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "withhold")
 
+    def test_action_count_does_not_establish_number_of_successes(self):
+        for count in ("three", "7"):
+            self.dated_vote()
+            text = f"Their {count} attempts succeeded."
+            excerpt = f"They made {count} attempts and succeeded."
+            self.note.note_text = text + " https://venue.example/rules"
+            self.claim["wording"] = self.judge["note_span"] = text
+            self.claim["evidence"][0]["excerpt"] = excerpt
+            report = self.coverage["C1"]
+            report.update(note_span=text, source_span=excerpt, date_basis="none")
+            self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "withhold")
+            self.claim["evidence"][0]["excerpt"] = report["source_span"] = text
+            self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "approved")
+
     def test_primary_review_requires_the_decisive_reference_to_be_the_verified_primary_body(self):
         self.dated_vote()
         source = self.claim["evidence"][0]

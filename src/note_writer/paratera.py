@@ -239,6 +239,19 @@ def expand_passage_ids(result, indexed):
                 item["excerpt"] = passage
 
 
+def _field_contract(shape):
+    """Describe the expected values without giving a vision model a schema to echo."""
+    if "enum" in shape:
+        return "one of " + json.dumps(shape["enum"], ensure_ascii=False)
+    if "properties" in shape:
+        return "object(" + ", ".join(
+            f"{key}: {_field_contract(field)}" for key, field in shape["properties"].items()
+        ) + ")"
+    if "items" in shape:
+        return "array of " + _field_contract(shape["items"])
+    return shape.get("type", "value")
+
+
 def answer(key, prompt, schema, images, search, actions, timeout):
     from note_writer.llm_util import _parse_object
 
@@ -248,6 +261,10 @@ def answer(key, prompt, schema, images, search, actions, timeout):
         instruction = "\nReturn ONLY one valid JSON object following this JSON schema exactly:\n"
         fields = json.dumps(list(shape["properties"]))
         request = task + instruction + json.dumps(shape)
+        if attachments and not web:
+            request = (task + "\nReturn one JSON object with your actual findings. Do not output a schema. "
+                       "Supply values for every field, using the exact names and choices below. "
+                       "Each array contains items of the stated type.\n" + _field_contract(shape))
         limit = 3 if os.getenv("NOTE_RECOVER_EVIDENCE") == "1" else 2
         if "coverage" in schema["properties"] and "sources" in schema["properties"]:
             # Bound discovery latency. A failed optional query can fall back to supplied URLs.

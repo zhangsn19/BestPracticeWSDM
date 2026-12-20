@@ -129,6 +129,8 @@ EVIDENCE_TASK = (
     "explained in reason, none for no numbers. "
     "For percentages, check what was actually counted in the analyzed subgroup. "
     "Check the numerator, denominator and units. Do not generalize a sample to a population. "
+    "Distinguish how many attempts were made from how many reached the reported outcome. "
+    "A separate statement of success does not imply every attempt succeeded. Count words as well as digits. "
     "A lack of published totals proves no upper bound. A partial quotation cannot establish what "
     "was never said or what happened privately. A true but unrelated comparison, a typical value "
     "used to refute a personal observation, or an invented stronger claim is a scope_mismatch. "
@@ -170,7 +172,7 @@ JUDGE_TASK = (
 def _request(task, schema, data, images, model, *, search=False):
     return get_grok_search_json_response(
         INSTRUCTIONS + task + "\n" + json.dumps(data, ensure_ascii=False),
-        schema, search=search, images=images, model_override=model, timeout=60,
+        schema, search=search, images=images, model_override=model, timeout=45,
     )
 
 
@@ -215,6 +217,23 @@ def _quotes_claim(claim, span, prose):
     return bool(wording) and wording in quoted and quoted in prose
 
 
+def _collapsed_count(phrase, passage):
+    """Catch an action count silently recast as the number of outcomes."""
+    # A count followed by a conjunction and a second action does not by
+    # itself count how many objects participated in that second action.
+    # Restrict this check to detectable deletions in matching source text.
+    claim = display_key(phrase).casefold()
+    text = display_key(passage).casefold()
+    count = (r"(?:\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+             r"both|several|many|multiple|all|every|each|dozens|hundreds|thousands)")
+    pattern = rf"\b({count}(?:\s+[\w-]+){{1,3}}),?\s+(?:and|then|y|et|und)\s+(?:then\s+)?([\w-]+)\b"
+    for match in re.finditer(pattern, text):
+        merged = " ".join(match.groups())
+        if merged in claim and merged not in text:
+            return True
+    return False
+
+
 def _supported(claim, report, prose):
     if report["finding"] != "supported":
         return False
@@ -225,6 +244,8 @@ def _supported(claim, report, prose):
     source = claim["evidence"][report["reference"]]
     span = excerpt_key(report["source_span"])
     if not contains_excerpt(excerpt_key(source["excerpt"]), span):
+        return False
+    if _collapsed_count(claim["wording"], span):
         return False
     # Match the selected event, not a different row, a URL or a publication header.
     number = r"(?<!\d)[+−-]?\d+(?:[.,]\d+)*(?:\s*[%％‰])?"
