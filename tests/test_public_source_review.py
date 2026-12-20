@@ -54,6 +54,25 @@ class SourceReviewTests(TestCase):
             )
         return post
 
+    def test_quoted_claim_cannot_be_the_target_of_an_author_only_reaction(self):
+        post = self.insert("1")
+        post.post.text = "What a disgrace. https://t.co/external"
+        post.quoted_post = post.post.model_copy(update={"post_id": "2", "text": "The passenger was released."})
+        note = ProposedMisleadingNote(post_id="1", misleading_tags=["factual_error"],
+                                      note_text="The defendant was detained. https://example.org/report")
+
+        def verified(*args, page_actions, material_review, **kwargs):
+            page_actions.append("https://example.org/report")
+            material_review.update(target_claim="The passenger was released.", relation="direct_evidence")
+            return True
+
+        with patch.object(review, "_verify_note", verified), patch.object(review, "review_claims", return_value="supported"):
+            audit = {}
+            self.assertIsNone(review.verify_positive(post, note, (), final=True, audit=audit))
+            self.assertEqual(audit["scope_failure"], "claim_mismatch")
+            post.post.text = "The passenger was released. Here is the announcement."
+            self.assertEqual(review.verify_positive(post, note, (), final=True, audit={}), "gateway_pages")
+
     def lookup(self, elapsed, head=(), db=None):
         self.args.public_corpus = False
         self.args.public_source_review = True

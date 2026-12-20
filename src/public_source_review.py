@@ -198,6 +198,14 @@ def verify_positive(post, note, hosts, *, model=None, audit=None, final=False, r
     if not supported or not all_checked:
         return None
     if final:
+        # The material reader sees all roles together. A quotation found only
+        # in another author's text cannot establish the post's own assertion.
+        target = audit.get("target_claim")
+        if (target and not agent_panel.author_contains(post.post.text, target)
+                and any(other and agent_panel.author_contains(other.text, target)
+                        for other in (post.quoted_post, post.in_reply_to_post))):
+            audit.update(scope_failure="claim_mismatch", supported=False, reason="quoted_target_only")
+            return None
         if require_primary and audit.get("relation") not in {"direct_evidence", "complete_record"}:
             audit["reason"] = "indirect_evidence"
             return None

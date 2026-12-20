@@ -37,14 +37,17 @@ class AgentPanelTests(TestCase):
             "score": "PRIVATE_SCORE", "cited_finding": "WRITER_HINT",
         }
         self.context = {"verdict": "potentially_misleading", "author_meaning": "Unconditional eligibility",
+                        "author_spans": ["All residents can enter."],
                         "target_kind": "standing_rule", "reason": "The venue lists a restriction."}
         self.coverage = {"C1": {
+            "event_link": "same_context",
             "finding": "supported", "reference": "C1.E1", "reason": "The rule applies here.",
             "relation": "qualification", "record_kind": "standing_rule", "timing": "established",
             "note_span": self.claim["wording"], "source_span": "Only pass holders may enter.",
             "alignment": "matched", "date_basis": "none", "figures": "none",
         }}
         self.judge = {"verdict": "approve", "central_claim": "C1", "reader_change": "Residents also need a pass.",
+                      "author_span": "All residents can enter.",
                       "source_kind": "firsthand",
                       "effect": "qualifies", "surviving_scenario": "none", "note_span": self.claim["wording"],
                       "reason": "Visitors learn what they must bring."}
@@ -60,22 +63,66 @@ class AgentPanelTests(TestCase):
         self.assertEqual(self.ask.call_count, 3)
         requests = self.ask.call_args_list
         self.assertEqual([r.kwargs["search"] for r in requests], [False, False, False])
-        for r in requests:
+        for i, r in enumerate(requests):
             self.assertEqual(r.kwargs["model_override"], "mock-model")
-            self.assertIn("preview frame", r.kwargs["images"][0][0])
+            if i:
+                self.assertIn("preview frame", r.kwargs["images"][0][0])
+            else:
+                self.assertFalse(r.kwargs["images"])
             for hidden in ("PRIVATE_SCORE", "WRITER_HINT", "READER_INPUT", "reader.example"):
                 self.assertNotIn(hidden, r.args[0])
         original, challenge, decision = [json.loads(r.args[0].split("\n")[-1]) for r in requests]
-        self.assertEqual(set(original), {"post", "quoted_post", "in_reply_to_post"})
+        self.assertEqual(original, {"post": challenge["original"]["post"]})
+        self.assertEqual(set(challenge["original"]), {"post", "quoted_post", "in_reply_to_post"})
         self.assertNotIn(self.claim["wording"], requests[0].args[0])
         self.assertNotIn("venue.example", requests[0].args[0])
         claims = {"C1": {"wording": self.claim["wording"], "evidence": {"C1.E1": self.claim["evidence"][0]}}}
-        self.assertEqual(challenge, {"original": original, "note": self.note.note_text, "claims": claims})
+        self.assertEqual(challenge["note"], self.note.note_text)
+        self.assertEqual(challenge["claims"], claims)
         self.assertEqual(decision, dict(challenge, context=self.context, coverage=self.coverage, decisive_claims=["C1"]))
         self.assertEqual(self.audit["agent_panel"], {
             "decisive_claims": ["C1"], "context": self.context, "evidence": self.coverage, "judge": self.judge, "decision": "approved",
             "draft_hash": sha256(self.note.note_text.encode()).hexdigest(),
         })
+
+    def test_reaction_cannot_inherit_an_assertion_from_a_quote_or_reply(self):
+        self.post.post.text = "What a disgrace. https://t.co/123"
+        for other in (self.post.quoted_post, self.post.in_reply_to_post):
+            other.text = "All residents can enter."
+            with self.subTest(other=other.post_id):
+                self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "withhold")
+                self.assertEqual(self.audit["reason"], "panel_author_span")
+                self.assertNotIn("judge", self.audit["agent_panel"])
+
+    def test_author_reader_cannot_select_a_url_or_invent_a_claim(self):
+        self.post.post.text = "Agreed! https://t.co/abc"
+        for spans in ([], ["https://t.co/abc"], ["Agreed!", "Anyone can enter."]):
+            with self.subTest(spans=spans):
+                self.assertEqual(self.run_panel(dict(self.context, author_spans=spans),
+                                               self.coverage, self.judge), "withhold")
+                self.assertEqual(self.audit["reason"], "panel_author_span")
+
+    def test_only_one_of_multiple_author_assertions_needs_correction(self):
+        self.post.post.text = "The museum reopened. All residents can enter. How nice!"
+        context = dict(self.context, author_spans=["The museum reopened.", "All residents can enter."])
+        self.assertEqual(self.run_panel(context, self.coverage, self.judge), "approved")
+        for target in ("How nice!", "Entrance update.", "residents"):
+            with self.subTest(target=target):
+                self.assertEqual(self.run_panel(context, self.coverage, dict(self.judge, author_span=target)), "withhold")
+                self.assertEqual(self.audit["reason"], "panel_target_mismatch")
+
+    def test_prior_incident_involving_one_participant_cannot_supply_the_other_identity(self):
+        self.post.post.text = "The passenger from the train incident was released."
+        self.context.update(author_spans=[self.post.post.text], author_meaning=self.post.post.text, target_kind="event")
+        wording = "The defendant had threatened a student at a school two years earlier."
+        self.note.note_text = wording + " https://venue.example/rules"
+        self.claim.update(wording=wording)
+        self.claim["evidence"][0]["excerpt"] = wording
+        self.coverage["C1"].update(relation="direct", record_kind="event_record", note_span=wording,
+                                    source_span=wording, event_link="unlinked")
+        self.judge.update(author_span=self.post.post.text, note_span=wording)
+        self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "withhold")
+        self.assertEqual(self.audit["agent_panel"]["failed_claims"], ["C1"])
 
     def test_clear_interpretation_or_evidence_veto_cannot_be_overridden(self):
         for role, verdict, count in (
@@ -233,6 +280,8 @@ class AgentPanelTests(TestCase):
         ]:
             with self.subTest(post=post):
                 self.post.post.text = post
+                self.context["author_spans"] = [post]
+                self.judge["author_span"] = post
                 self.context["author_meaning"] = post
                 self.note.note_text = f"{correction} {background} https://venue.example/rules"
                 self.audit["claim_review"]["claims"] = [
@@ -249,6 +298,7 @@ class AgentPanelTests(TestCase):
 
     def test_true_history_cannot_resolve_a_new_event(self):
         self.post.post.text = "The performer died yesterday."
+        self.context["author_spans"] = [self.post.post.text]
         self.note.note_text = "Born in 1958. Active since 1979. https://example.org/profile"
         self.context["target_kind"] = "event"
         self.context["author_meaning"] = "The performer died yesterday."
@@ -278,6 +328,8 @@ class AgentPanelTests(TestCase):
 
     def test_event_with_direct_source_can_pass(self):
         self.post.post.text = "The venue cancelled the show."
+        self.context["author_spans"] = [self.post.post.text]
+        self.judge["author_span"] = self.post.post.text
         self.context.update(target_kind="event", author_meaning="The show was cancelled.")
         self.note.note_text = "The show went ahead. https://venue.example/archive"
         self.claim.update(wording="The show went ahead.")
@@ -291,6 +343,8 @@ class AgentPanelTests(TestCase):
 
     def dated_vote(self):
         self.post.post.text = "North approved the proposal before the hearing."
+        self.context["author_spans"] = [self.post.post.text]
+        self.judge["author_span"] = self.post.post.text
         wording = "On 12 April, North approved it by 8 votes."
         excerpt = "Published 17 April. North held a hearing on 10 April. On 12 April, North approved it by 8 votes."
         self.claim.update(wording=wording)

@@ -16,7 +16,7 @@ from note_writer.citation_support import (
     prose_only,
 )
 from note_writer.llm_util import get_grok_search_json_response
-from note_writer.write_note import CORRECTION_TEST, attached_images
+from note_writer.write_note import CORRECTION_TEST, URL_PATTERN, attached_images
 
 REVIEW_TIMEOUT = 120
 GROUNDED = ("firsthand", "attributed_report")
@@ -37,15 +37,18 @@ CONTEXT = _schema(
 
 
 CONTEXT["properties"]["target_kind"] = {"type": "string", "enum": ["event", "standing_rule", "other"]}
+CONTEXT["properties"]["author_spans"] = {"type": "array", "items": STRING}
+CONTEXT["required"].append("author_spans")
 
 RELATIONS = ["direct", "qualification", "background", "proxy", "unresolved"]
 TIMING = ["established", "time_independent", "gap"]
 
 
-def synthesis_schema(claims):
+def synthesis_schema(claims, targets):
     fields = _schema(["approve", "withhold", "unresolved"], "reader_change", "reason")["properties"]
     return object_schema({
         **fields, "central_claim": {"type": "string", "enum": [*claims, "none"]},
+        "author_span": {"type": "string", "enum": [*targets, ""]},
         "source_kind": {"type": "string", "enum": [*GROUNDED, "unresolved"]},
         "note_span": STRING, "surviving_scenario": {"type": "string", "enum": [
             "none", "only_with_added_condition", "same_premise", "uncertain",
@@ -71,6 +74,9 @@ def evidence_schema(claims):
             "alignment": {"type": "string", "enum": [
                 "matched", "different_subject", "different_event", "wrong_stage", "unresolved",
             ]},
+            "event_link": {"type": "string", "enum": [
+                "same_context", "documented_link", "unlinked", "unresolved",
+            ]},
             "date_basis": {"type": "string", "enum": [
                 "event", "reporting", "none", "publication_only", "mismatch", "unresolved",
             ]},
@@ -89,7 +95,11 @@ CONTEXT_TASK = (
     "an occurrence can assert that the occurrence took place. Check that premise in context. "
     "Classify the disputed assertion itself as event for an occurrence or change of state, "
     "standing_rule for general conditions or schedules, other otherwise. "
-    "Read the original post in its language, with its quote, reply and attachments. Describe the "
+    "Read only the author's own text. Return up to three distinct checkable assertions in author_spans. "
+    "Copy each complete assertion verbatim as a continuous span in its original language, without URLs. "
+    "A caption naming an event, person or place may make a factual assertion. Reactions, insults and "
+    "moral judgments alone do not. Do not infer facts or endorsement from links or unseen content. "
+    "Preserve attribution when the author reports someone else's statement. Return [] if none. Describe the "
     "strongest fair reading of what the author personally asserts. Read for meaning without external "
     "search. An independent evidence reviewer checks the facts. Use checkable_premise for a clear, "
     "material assertion whose truth needs external evidence. Specify the actual disputed predicate "
@@ -121,6 +131,12 @@ EVIDENCE_TASK = (
     "time and scope. In source_span copy the shortest complete continuous passage "
     "of the selected reference establishing this clause. Exclude unrelated events and metadata. "
     "Check alignment of actors, roles, occasion and procedural stage. Do not transfer an outcome, "
+    "victim identity or allegation between incidents. Use event_link=same_context for facts about the "
+    "same event or rule. A shared participant does not identify another person in a different case. "
+    "Use documented_link only if source_span explicitly connects the relevant people and incidents "
+    "and that connection changes the author's actual claim. Otherwise return unlinked or unresolved. "
+    "A partial list cannot establish absence. Distinguish currencies and preserve uncertainty. "
+    "Never use a multi-year aggregate to disprove a single year's rate. Do not transfer a "
     "date or figure between events. In date_basis use event for an explicit event or observation "
     "time, reporting for a date expressly attributed to publication in the Note, none for no date "
     "claim, publication_only if only a publication or update date is given for a claimed event time. "
@@ -140,6 +156,10 @@ EVIDENCE_TASK = (
 )
 JUDGE_TASK = (
     CORRECTION_TEST +
+    "For approval, select exactly one of context.author_spans as author_span. On rejection use an empty "
+    "string. Consider the full quote, reply and media now. They may narrow or negate the author's assertion "
+    "but cannot supply a missing one. Do not treat a quoted allegation as the author's own assertion. "
+    "If two events share a participant, establish the identities and roles of the other people separately. "
     "Test the specific misleading implication addressed by the Note, including one item in a list. "
     "Explain the strongest counterexample in reason. Classify surviving_scenario as same_premise "
     "if the impression survives under the original conditions, uncertain if unclear, or none if ruled out. "
@@ -179,18 +199,31 @@ def _request(task, schema, data, images, model, *, search=False):
 def _ask(task, schema, data, images, model, *, search=False):
     result = _request(task, schema, data, images, model, search=search)
     verdicts = schema["properties"]["verdict"]["enum"]
-    if (not isinstance(result, dict) or set(result) != set(schema["required"])
-            or not all(isinstance(v, str) for v in result.values())):
+    if not isinstance(result, dict) or set(result) != set(schema["required"]):
+        raise ValueError("Invalid panel response")
+    if schema is CONTEXT:
+        spans = result["author_spans"]
+        if not isinstance(spans, list) or len(spans) > 3 or not all(isinstance(s, str) for s in spans):
+            raise ValueError("Invalid author spans")
+    strings = [v for k, v in result.items() if k != "author_spans"]
+    if not all(isinstance(v, str) for v in strings):
         raise ValueError("Invalid panel response")
     # An explicit veto stands even if the reviewer has no passage to quote.
     allowed = CHECKABLE if schema is CONTEXT else (verdicts[0],)
     if result["verdict"] not in verdicts or (result["verdict"] in allowed
-                                             and not all(v.strip() for v in result.values())):
+                                             and not all(v.strip() for v in strings)):
         raise ValueError("Incomplete panel response")
     if schema is CONTEXT and result["verdict"] in allowed and (
             result["target_kind"] not in CONTEXT["properties"]["target_kind"]["enum"]):
         raise ValueError("Unknown target kind")
     return result
+
+
+def author_contains(text, span):
+    """A model may quote a reply or join words from opposite sides of a link."""
+    target = display_key(span)
+    return (sum(ch.isalnum() for ch in target) >= 2 and not URL_PATTERN.search(target)
+            and any(contains_excerpt(display_key(part), target) for part in URL_PATTERN.split(text)))
 
 
 def _coverage(case, images, model):
@@ -237,7 +270,8 @@ def _collapsed_count(phrase, passage):
 def _supported(claim, report, prose):
     if report["finding"] != "supported":
         return False
-    if (not _quotes_claim(claim, report["note_span"], prose)
+    if (report["event_link"] not in ("same_context", "documented_link")
+            or not _quotes_claim(claim, report["note_span"], prose)
             or report["alignment"] != "matched" or report["date_basis"] not in ("event", "reporting", "none")
             or report["figures"] in ("mismatch", "unresolved")):
         return False
@@ -330,7 +364,7 @@ def review(post, note, audit, *, model=None, parallel=False, timeout=REVIEW_TIME
         # Workers see neither the other report nor the mutable audit. A veto is
         # final even when the other reviewer errors or is still reading.
         calls = {
-            "context": partial(_ask, CONTEXT_TASK, CONTEXT, original, images, model),
+            "context": partial(_ask, CONTEXT_TASK, CONTEXT, {"post": original["post"]}, (), model),
             "evidence": partial(_coverage, case, images, model),
         }
         batches = [calls] if parallel else [[name] for name in calls]
@@ -348,6 +382,9 @@ def review(post, note, audit, *, model=None, parallel=False, timeout=REVIEW_TIME
                 if role == "context":
                     if report["verdict"] not in CHECKABLE:
                         return finish("withhold", "panel_context")
+                    spans = report["author_spans"]
+                    if not spans or not all(author_contains(post.post.text, s) for s in spans):
+                        return finish("withhold", "panel_author_span")
                 else:
                     gaps = [key for key, check in report.items() if not _supported(claims[key], check, prose)]
                     if gaps:
@@ -376,7 +413,8 @@ def review(post, note, audit, *, model=None, parallel=False, timeout=REVIEW_TIME
         role = "judge"
         data = dict(case, context=context, coverage=coverage, decisive_claims=decisive)
         remaining()
-        judge = worker.submit(_ask, JUDGE_TASK, synthesis_schema(claims), data, images, model)
+        targets = list(dict.fromkeys(context["author_spans"]))
+        judge = worker.submit(_ask, JUDGE_TASK, synthesis_schema(claims, targets), data, images, model)
         decision = panel[role] = judge.result(timeout=remaining())
         if decision["verdict"] == "approve" and decision["central_claim"] not in claims:
             raise ValueError("Missing central correction")
@@ -389,6 +427,8 @@ def review(post, note, audit, *, model=None, parallel=False, timeout=REVIEW_TIME
         worker.shutdown(wait=False, cancel_futures=True)
     if decision["verdict"] != "approve":
         return finish("withhold", "panel_judge")
+    if decision["author_span"] not in targets:
+        return finish("withhold", "panel_target_mismatch")
     if decision["source_kind"] not in GROUNDED:
         return finish("withhold", "panel_source_unresolved")
     key = decision["central_claim"]

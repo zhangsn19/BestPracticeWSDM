@@ -147,11 +147,14 @@ class AutomaticFinalReviewTests(TestCase):
         self.verify.side_effect = verified
         self.panel.side_effect = self.run_panel
         replies = [
-            {"verdict": "potentially_misleading", "author_meaning": "Closed all Sunday", "target_kind": "standing_rule", "reason": "Wrong hours"},
+            {"verdict": "potentially_misleading", "author_meaning": "Closed all Sunday",
+             "author_spans": ["The museum is closed on Sundays."], "target_kind": "standing_rule", "reason": "Wrong hours"},
             {"C1": {"finding": "supported", "reference": "C1.E1", "reason": "Same museum",
+                    "event_link": "same_context",
                     "alignment": "matched", "date_basis": "none", "figures": "none", "source_span": "Sunday 12–5",
                     "relation": "direct", "record_kind": "standing_rule", "timing": "established", "note_span": "opens at noon on Sundays"}},
             {"verdict": "approve", "central_claim": "C1", "reader_change": "Sunday access is possible.",
+             "author_span": "The museum is closed on Sundays.",
              "source_kind": "firsthand",
              "effect": "refutes", "surviving_scenario": "none", "note_span": "opens at noon on Sundays",
              "reason": "Corrects the published hours"},
