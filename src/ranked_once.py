@@ -11,6 +11,7 @@ import public_rank
 import quota_selection as selection
 import rising_posts
 import rsi
+import writer_session
 from data_models import ProposedMisleadingNote
 from draft import Draft, QuotaReview
 from iterate import record
@@ -239,11 +240,18 @@ def retry_links(log, selected):
     return links
 
 
-def research(assess, post, log, policy, model, alternate, reader_posts=(), prior_urls=()):
+def research(assess, post, log, policy, model, alternate, reader_posts=(), prior_urls=(), *, helper_blocks=None):
     from note_writer.paratera import fresh_research
     metrics = {"alternate": True} if alternate else None
     token = fresh_research.set(metrics)
     try:
+        if helper_blocks is not None:
+            leads, _ = request_leads(post)
+            urls = tuple(dict.fromkeys([*prior_urls, *leads]))[:2]
+            if urls:
+                direct = writer_session.direct(post, log, urls, model, helper_blocks)
+                if direct:
+                    return direct
         return assess(post, log, policy, mode="public", trace_stage="alternate_evidence" if alternate else "ranked_once",
                       research_model=model, verification_model=model,
                       **({"prior_urls": prior_urls} if prior_urls else {}),
@@ -256,6 +264,7 @@ def research(assess, post, log, policy, model, alternate, reader_posts=(), prior
 
 def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon, *, pace=None):
     now = time.time()
+    helpers = writer_session.current.get()
     db.execute("CREATE TABLE IF NOT EXISTS ranked_once_attempt(post TEXT PRIMARY KEY, checked REAL)")
     attempted = {row[0] for row in db.execute("SELECT post FROM ranked_once_attempt")}
     scored_retry = os.getenv("NOTE_SCORE_RETRY", "1") == "1"
@@ -297,10 +306,12 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
         done = {row[0] for row in db.execute("SELECT post FROM ranked_narrow_retry WHERE checked>?", (now-21600,))}
         weights = retry_weights(args.log)
         revisit = {pid for pid in attempted - done - retries if weights.get(pid, .6) > 0}
-    seen = (attempted - retries - revisit) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
+    supplied = set(helpers.sources) - helpers.used if helpers else set()
+    seen = (attempted - retries - revisit - supplied) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
     # Every unsubmitted, in-quota post remains rankable. Age, lead availability,
     # and missing context lower priority smoothly instead of deleting candidates.
-    visible = {p.post.post_id:p for p in posts if p.post.post_id not in seen}
+    visible = {p.post.post_id:p for p in posts if p.post.post_id not in seen
+               and (not helpers or rising_posts.fresh(p, now, horizon))}
     if not visible:
         return 0
     model = args.public_quota_model or args.model
@@ -330,7 +341,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
     # Keep two waves in flight. Technical retries compete with fresh discoveries
     # instead of monopolising the whole research pool. One draft per post.
     vetoed = material_vetoes(args.log)
-    reusable = {pid for pid in visible if pid not in attempted or pid in recover or pid in reserves}
+    reusable = {pid for pid in visible if pid not in attempted or pid in recover or pid in reserves} - supplied
     saved = {}
     for draft in previews(args.log, reusable):
         pid = draft.note.post_id
@@ -338,10 +349,12 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
             continue
         if pid in reusable and (pid not in saved or draft.score > saved[pid].score):
             saved[pid] = draft
-    ordering = sorted(priorities, key=priorities.get, reverse=True)
+    ordering = sorted(priorities, key=lambda pid: (pid in supplied, priorities[pid]), reverse=True)
     fast = sorted(saved, key=lambda pid: (public_rank.evaluation_signal(saved[pid].score)
                                          + initial_scores[pid]), reverse=True)[:max(1, width // 2)]
     selected = list(dict.fromkeys(fast + ordering))[:2 * width]
+    if helpers:
+        helpers.used.update(supplied.intersection(selected))
     saved = {k: saved[k] for k in selected if k in saved}
     fresh = [pid for pid in selected if pid not in saved]
     record(args.log, event="public_candidate_priorities",
@@ -367,6 +380,16 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
         db.executemany("INSERT OR IGNORE INTO ranked_once_attempt VALUES(?,?)", [(pid,now) for pid in started])
     record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget,
            alternate=len(revisit.intersection(selected)), available_alternate=len(revisit.intersection(visible)))
+    source_hosts = tuple(dict.fromkeys([*(args.public_scope_publisher or ()),
+                                        *(getattr(args, "public_review_publisher", None) or ())]))
+
+    def review_candidate(item, draft):
+        instruction = narrow if item.post.post_id in revisit else policy
+        result = check(item, draft, source_hosts, model, instruction, args.log)
+        if helpers and result[0] and not writer_session.language_ok(item, result[0], args.log):
+            return None, None, time.monotonic(), result[3]
+        return result
+
     def publish_ready(reviewed):
         nonlocal budget
         reviewed.sort(key=lambda item: (item[0], item[1].score, item[1].note.post_id), reverse=True)
@@ -381,6 +404,14 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
                 return False
             if db.execute("SELECT 1 FROM submissions WHERE mode='public' AND (stage='sending' OR post=?)",(pid,)).fetchone():
                 continue
+            if helpers and time.monotonic() - result[2] >= 100:
+                # A previous send's live receipt check can outlast a runner-up's approval.
+                try:
+                    result = review_candidate(visible[pid], d)
+                except Exception as exc:  # noqa: BLE001 - isolate a failed provider before queueing
+                    record(args.log, event="ranked_check_error", post_id=pid, error=type(exc).__name__,
+                           draft_hash=selection.digest(d))
+                    continue
             record(args.log,event="ranked_check",post_id=pid,score=d.score,passed=bool(result[0]))
             if not result[0]:
                 continue
@@ -430,10 +461,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
             if (pid, selection.digest(draft)) in vetoed:
                 record(args.log, event="ranked_prior_veto", post_id=pid, draft_hash=selection.digest(draft))
                 return
-            source_hosts = tuple(dict.fromkeys([*(args.public_scope_publisher or ()),
-                                                 *(getattr(args, "public_review_publisher", None) or ())]))
-            job = reviewers.submit(check, visible[pid], draft, source_hosts,
-                                   model, narrow if pid in revisit else policy, args.log)
+            job = reviewers.submit(review_candidate, visible[pid], draft)
             pending[job] = (pid, draft)
             scheduled.setdefault(pid, job)
 
@@ -442,6 +470,8 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
         if fresh:
             reader_posts = {}
             previous = retry_links(args.log, revisit.intersection(fresh))
+            if helpers:
+                previous.update({pid: helpers.sources[pid] for pid in supplied.intersection(fresh)})
             if os.getenv("NOTE_SOURCE_FIRST") == "1":
                 stats = {}
                 reader_posts = reader_post_batch([visible[pid] for pid in fresh], stats)
@@ -449,7 +479,8 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
             for pid in fresh:
                 job = pool.submit(research, assess, visible[pid], args.log,
                                   narrow if pid in revisit else policy, model, pid in revisit,
-                                  reader_posts.get(pid, ()), previous.get(pid, ()))
+                                  reader_posts.get(pid, ()), previous.get(pid, ()),
+                                  **({"helper_blocks": vetoed} if helpers else {}))
                 pending[job] = (pid, None)
                 scheduled[pid] = job
         # Compare drafts across both research waves. Do not let the wait for

@@ -46,6 +46,7 @@ import public_slot_priority
 import public_type_shadow
 import qualification_gate
 import receipt_audit
+import writer_session
 import quality
 import replay_recheck
 import research_plan
@@ -1103,7 +1104,15 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
                          and selected_post == note.post_id and not row["send_attempted"]
                          and public_quota.current_review.get() is not None
                          and public_quota.fresh_approval(note, public_source_review.get_original_for_review(note.post_id)))
-                if reuse:
+                if writer_session.current.get() and not reuse:
+                    verdict, audit["reason"] = "retry", "stale_or_changed_ranked_review"
+                elif reuse:
+                    if writer_session.current.get():
+                        original = public_quota.current_review.get()[0]
+                        audit["original"] = {
+                            role: item.text for role in ("post", "quoted_post", "in_reply_to_post")
+                            if (item := getattr(original, role)) is not None
+                        }
                     audit["review_path"] = ("ranked_panel" if public_quota.current_review.get()[1].quota_review.basis == "single_pass"
                                             else "verified_pair")
                     verdict = "approved"
@@ -1276,7 +1285,9 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
         arm=row["arm"],
     )
     if mode == "public":
-        receipt_audit.run(db, log, note_id=note_id, hosts=setting(db, "public_review_publisher_hosts", []))
+        receipts = receipt_audit.run(db, log, note_id=note_id, hosts=setting(db, "public_review_publisher_hosts", []))
+        if writer_session.current.get():
+            writer_session.confirm(receipts, note_id, note, log)
     if quota_driven:
         return min(remaining - 1, available)
 
@@ -2487,7 +2498,7 @@ def run_public_session(db, args):
                                      second_pass_stats=stats)
             ineligible.update(_ineligible_since(args.log, offset))
             # Include deferred drafts still in the eligible feed. They require the same fresh panel.
-            for item in posts:
+            for item in (() if writer_session.current.get() else posts):
                 pid = item.post.post_id
                 if pid in ineligible:
                     continue
@@ -2517,6 +2528,8 @@ def run_public_session(db, args):
                     continue
                 reason = "pool_exhausted"
                 break
+    except writer_session.AuditStop:
+        reason = "inspect_receipt"
     except Exception:
         reason = "error"
         raise
@@ -2834,6 +2847,10 @@ if __name__ == "__main__":
         help="Refresh the local RSI skill's generated feedback reference",
     )
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--writer-helpers", action="store_true",
+                        help="Require a fresh ranked approval, language checks and a matching X receipt per send.")
+    parser.add_argument("--personal-feed-language", help="Non-contest accounts only. Use all or a two-letter code.")
+    parser.add_argument("--personal-sources", type=Path, help="Personal feed only. Optional JSON of source leads.")
     os.umask(0o077)
     args = parser.parse_args()
     if args.public_expand_review and not (args.public_multi_agent and args.public_session_cap):
@@ -2853,4 +2870,14 @@ if __name__ == "__main__":
     args.public_post_priority |= args.public_priority_tiebreak or args.public_quote_priority or args.public_reader_priority or args.public_fresh_reach
     if args.public_corpus:
         args.model = "fullfact-local-v1"
-    run(args)
+    if args.personal_sources and not args.personal_feed_language:
+        parser.error("--personal-sources requires --personal-feed-language")
+    if args.personal_feed_language is not None and not args.writer_helpers:
+        parser.error("--personal-feed-language requires --writer-helpers")
+    if args.writer_helpers:
+        if not args.public_expand_review:
+            parser.error("--writer-helpers requires --public-expand-review")
+        with writer_session.activate(personal_language=args.personal_feed_language, sources=args.personal_sources):
+            run(args)
+    else:
+        run(args)

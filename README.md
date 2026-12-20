@@ -28,6 +28,25 @@ Set `NOTE_RANKED_ONCE=1`, `NOTE_SOURCE_FIRST=1`, `NOTE_SAVE_DRAFTS=1` and `NOTE_
 * Compare approved drafts for up to 25 seconds from the first approval. Stronger X evaluations and measured growth shorten that window to as little as 6.25 seconds. End sooner if enough are ready or all work finishes. The panel has a 120-second deadline. The owner waits up to 270 seconds for research and reviews per round, subject to the session deadline. Late workers cannot publish. Technical failures get one prompt retry before ordinary cooldown. Unstarted work remains eligible.
 * Send serially. Reuse approval for under 120 seconds only for the same original and exact reviewed text. Recheck the account, quota and receipt. After a restart or changed original, the normal full send review applies, including stricter primary-source requirements for older or nonpositive drafts.
 
+### Source checks and receipt reconciliation
+
+Run `uv run --locked python -X utf8 src/writer_report.py` for a read-only quota check. To compare a session with the account's live Notes, add `--log .run/competition.jsonl --since 2026-12-12T12:00:00Z` with your actual log and start time. The report distinguishes exact post and text matches, the local receipt audit and the current X rating. Keep these reports, source files, credentials, logs and databases private.
+
+The following command **publishes real Notes**. Use the intended account's existing database, log, publisher settings and model credentials. The cap is a ceiling on confirmed submissions for this session. X may allow fewer.
+
+```sh
+uv run --locked python -X utf8 src/compete.py --model YOUR_TEAM_MODEL --publish-when-admitted \
+  --public-quota-fill --public-research-on-quota --public-multi-agent --public-expand-review \
+  --public-session-cap 3 --public-max-post-age-hours 48 --workers 16 --writer-helpers --once \
+  --db .run/competition.sqlite3 --log .run/competition.jsonl
+```
+
+`--writer-helpers` enables ranked research, source recovery, panel format recovery and private draft logging. The writer can use up to two reader or prior research links to propose one short, attributed correction. It checks literal spans in the author's text and the source. If no verified proposal is available, ordinary research continues. Proposals still need X evaluation, evidence checks, independent review and language and currency checks. Slow receipts trigger fresh review of aging runners-up. Changed originals or expired approvals cannot authorize a send. An absent, inconsistent or rejected receipt audit ends the session with `inspect_receipt`. Check the published Note before restarting. No automatic deletion occurs.
+
+On Paratera the helper uses GLM-5.1 for direct drafts and text reviews, with Qwen3.6-Plus for image review and numbered passages. Technical failures can incur additional model calls. The configured gateway handles other providers.
+
+Contest sessions use the default feed. Keep both personal options disabled under the [contest rules](https://wsdmcup2027.github.io/). For a separate non-contest deployment, `--personal-feed-language` accepts `all` or a two-letter code and refreshes originals through the same feed. Only that mode accepts `--personal-sources PATH`, a private JSON object mapping eligible post IDs to lists of HTTPS source leads. Every lead still requires verification. Use separate credentials and storage for separate accounts.
+
 ### Standard public session without ranked mode
 
 Run only one writer for the account. Use the persistent database and publisher configuration from your deployment. The following command can publish real Notes and consume model credits. Use `--workers 16` for the largest initial screen.

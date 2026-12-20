@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Dict, List
 from urllib.parse import urlencode
@@ -5,6 +6,8 @@ from urllib.parse import urlencode
 from cnapi.xurl_util import run_xurl
 
 from data_models import Media, Post, PostWithContext, UnavailableReference
+
+personal_feed = ContextVar("personal_feed_language", default=None)
 
 
 def _fetch_posts_eligible_for_notes(
@@ -36,6 +39,8 @@ def _fetch_posts_eligible_for_notes(
         path += "&user.fields=username,name"
     if pagination_token:
         path += "&" + urlencode({"pagination_token": pagination_token})
+    if not test_mode and (language := personal_feed.get()):
+        path += "&" + urlencode({"post_selection": "feed_lang:" + language})
     cmd = [
         "xurl",
         path,
@@ -170,6 +175,18 @@ def get_eligible_page(
 
 def get_original_for_review(post_id: str) -> PostWithContext | None:
     """Read the full current original with its attached media and quoted/replied-to context."""
+    if personal_feed.get():
+        cursor = None
+        seen = set()
+        for _ in range(12):
+            posts, cursor = get_public_page(100, cursor)
+            for post in posts:
+                if post.post.post_id == post_id:
+                    return post
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+        return None
     query = urlencode({
         "ids": post_id,
         "tweet.fields": "author_id,created_at,attachments,referenced_tweets,note_tweet",

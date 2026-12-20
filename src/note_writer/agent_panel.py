@@ -30,6 +30,12 @@ def _schema(verdicts, *fields):
 
 
 CHECKABLE = ("potentially_misleading", "checkable_premise")
+
+
+class IncompleteVeto(ValueError):
+    """The reviewer rejected a claim but omitted ancillary response fields."""
+
+
 CONTEXT = _schema(
     [*CHECKABLE, "accurate_in_context", "no_factual_assertion", "unresolved"],
     "author_meaning", "reason", "target_kind",
@@ -375,6 +381,8 @@ def review(post, note, audit, *, model=None, parallel=False, timeout=REVIEW_TIME
             failure = None
             for job in as_completed(jobs, timeout=remaining()):
                 role = jobs.pop(job)
+                if isinstance(job.exception(), IncompleteVeto):
+                    return finish("withhold", f"panel_{role}")
                 if job.exception() is not None:
                     failure = role, job.exception()
                     continue
@@ -418,6 +426,8 @@ def review(post, note, audit, *, model=None, parallel=False, timeout=REVIEW_TIME
         decision = panel[role] = judge.result(timeout=remaining())
         if decision["verdict"] == "approve" and decision["central_claim"] not in claims:
             raise ValueError("Missing central correction")
+    except IncompleteVeto:
+        return finish("withhold", f"panel_{role}")
     except Exception as exc:  # noqa: BLE001 - Model providers use distinct error types. Never log response bodies.
         if jobs:
             role = next(iter(jobs.values()))
