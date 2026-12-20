@@ -62,9 +62,10 @@ class AutomaticFinalReviewTests(TestCase):
         return note
 
     @staticmethod
-    def approve(post, note, audit):
+    def approve(post, note, audit, *, model=None, parallel=False):
         audit["agent_panel"] = {
             "decision": "approved", "draft_hash": sha256(note.note_text.encode()).hexdigest(),
+            "judge": {"source_kind": "attributed_report"},
         }
         return "approved"
 
@@ -88,13 +89,13 @@ class AutomaticFinalReviewTests(TestCase):
                 return Draft("NOT ENOUGH EVIDENCE", evidence={"strength": 0.})
             return Draft("NOT ENOUGH EVIDENCE", evidence={"strength": .6})
 
-        def check(post, note, hosts, *, model, audit, final):
-            audit.update(supported=True, all_citations_checked=True, relation="direct_evidence")
+        def check(post, note, hosts, *, model, audit, final, require_primary=False):
+            audit.update(supported=True, all_citations_checked=True, relation="direct_evidence", claim_verdict="supported")
             return "gateway_pages"
 
         args = SimpleNamespace(log=self.log, model="fixture", public_quota_model=None,
                                workers=3, public_scope_publisher=[])
-        with patch.object(public_quota, "verify_positive", check):
+        with patch.object(public_quota, "verify_positive", check), patch("ranked_once.COMPARISON_SECONDS", .05, create=True):
             ranked_once.run(self.db, args, [self.post(i) for i in ("11", "12", "13")],
                             assess, lambda *a: None, lambda *a, **kw: sent.set(),
                             self.now+100, SimpleNamespace(serving_policy="", generation=1), 2, 96*3600)
@@ -107,6 +108,31 @@ class AutomaticFinalReviewTests(TestCase):
         weights = ranked_once.retry_weights(self.log)
         self.assertEqual(weights["12"], scores["12"]["priority"])
         self.assertGreater(weights["13"], weights["12"])
+
+    def test_deadline_leaves_unstarted_research_eligible_and_no_late_publish(self):
+        import ranked_once
+        from draft import Draft
+        from threading import Event
+        from types import SimpleNamespace
+        release, finished = Event(), Event()
+        args = SimpleNamespace(log=self.log, model="fixture", public_quota_model=None, workers=1,
+                               public_scope_publisher=[])
+        def assess(*args, **kwargs):
+            release.wait(3)
+            finished.set()
+            return Draft("NO NOTE NEEDED")
+        try:
+            with patch.object(ranked_once, "ROUND_SECONDS", .1):
+                ranked_once.run(self.db, args, [self.post("11"), self.post("12")],
+                                assess, compete.remember, compete.flush, self.now + 100,
+                                SimpleNamespace(serving_policy="", generation=1), 1, 96*3600)
+            self.assertFalse(finished.is_set())
+            self.assertEqual([r[0] for r in self.db.execute("SELECT post FROM ranked_once_attempt")], ["11"])
+            self.assertEqual(ranked_once.retryable(self.log), {"11"})
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(1))
+        self.submit.assert_not_called()
 
     def test_verified_original_and_exact_text_reach_panel_then_submit_and_audit(self):
         def verified(post, note, hosts, *, audit, final):
@@ -123,8 +149,10 @@ class AutomaticFinalReviewTests(TestCase):
         replies = [
             {"verdict": "potentially_misleading", "author_meaning": "Closed all Sunday", "target_kind": "standing_rule", "reason": "Wrong hours"},
             {"C1": {"finding": "supported", "reference": "C1.E1", "reason": "Same museum",
+                    "alignment": "matched", "date_basis": "none", "figures": "none", "source_span": "Sunday 12–5",
                     "relation": "direct", "record_kind": "standing_rule", "timing": "established", "note_span": "opens at noon on Sundays"}},
             {"verdict": "approve", "central_claim": "C1", "reader_change": "Sunday access is possible.",
+             "source_kind": "firsthand",
              "effect": "refutes", "surviving_scenario": "none", "note_span": "opens at noon on Sundays",
              "reason": "Corrects the published hours"},
         ]
@@ -164,8 +192,12 @@ class AutomaticFinalReviewTests(TestCase):
                                workers=4, public_scope_publisher=[])
         def candidate(pid, score):
             return Draft("nonpositive", self.note.model_copy(update={"post_id":pid}), score, True)
-        def check(post, note, hosts, *, model, audit, final):
-            audit.update(supported=True, all_citations_checked=note.post_id!="14", relation="direct_evidence")
+        primary_checks = set()
+        def check(post, note, hosts, *, model, audit, final, require_primary=False):
+            if require_primary:
+                primary_checks.add(note.post_id)
+            audit.update(supported=True, all_citations_checked=note.post_id!="14",
+                         relation="direct_evidence", claim_verdict="supported")
             return "gateway_pages"
         sample = [candidate("11",-2.5), candidate("12",-.3), candidate("12",-.7), candidate("14",-.1)]
         self.submit.side_effect = [{"data":{"id":"901"}},{"data":{"id":"902"}}]
@@ -173,7 +205,77 @@ class AutomaticFinalReviewTests(TestCase):
             ranked_once.run(self.db,args,[self.post(i) for i in ("11","12","14")],None,compete.remember,
                             compete.flush,self.now+100,SimpleNamespace(serving_policy="",generation=1),2,96*3600)
         self.assertEqual([c.args[0].post_id for c in self.submit.call_args_list],["12","11"])
-        self.panel.assert_not_called()
+        self.assertEqual(primary_checks, set())
+        self.assertEqual({c.args[1].post_id for c in self.panel.call_args_list}, {"11", "12"})
+        self.assertTrue(all(c.kwargs.get("parallel") for c in self.panel.call_args_list))
+
+    def test_single_pass_cannot_bypass_independent_review_or_reuse_wrong_hash(self):
+        import ranked_once
+        from draft import Draft
+        item = self.post("11")
+        note = self.note.model_copy(update={"post_id": "11"})
+        def verified(*args, audit, **kw):
+            audit.update(supported=True, all_citations_checked=True, relation="direct_evidence", claim_verdict="supported")
+            return "gateway_pages"
+        def mismatch(post, note, audit, **kw):
+            audit["agent_panel"] = {"decision": "approved", "draft_hash": "other"}
+            return "approved"
+        with patch.object(public_quota, "verify_positive", verified):
+            def ungrounded(post, note, audit, **kw):
+                audit["agent_panel"] = {"decision": "approved", "draft_hash": sha256(note.note_text.encode()).hexdigest(),
+                                        "judge": {"source_kind": "unresolved"}}
+                return "approved"
+            for decision in (mismatch, ungrounded, lambda *args, **kw: "withhold", lambda *args, **kw: "retry"):
+                self.panel.side_effect = decision
+                result = ranked_once.check(item, Draft("positive", note, .8, True), (), "fixture", "", self.log)
+                self.assertIsNone(result[0])
+
+    def test_across_batches_compare_slow_better_draft_before_spending_last_slot(self):
+        import ranked_once
+        import time
+        from draft import Draft
+        from types import SimpleNamespace
+        compete.save(self.db, "public_expand_review", True)
+        args = SimpleNamespace(log=self.log, model="fixture", public_quota_model=None, workers=2,
+                               public_scope_publisher=[])
+        def assess(post, *args, **kwargs):
+            pid = post.post.post_id
+            if pid == "13":
+                time.sleep(.06)
+            if pid == "12":
+                return Draft("NO NOTE NEEDED")
+            return Draft("positive", self.note.model_copy(update={"post_id":pid}), 2.0 if pid=="13" else .01, True)
+        def verified(*args, audit, **kw):
+            audit.update(supported=True, all_citations_checked=True, relation="direct_evidence", claim_verdict="supported")
+            return "gateway_pages"
+        with patch.object(public_quota, "verify_positive", verified):
+            ranked_once.run(self.db,args,[self.post(i) for i in ("11","12","13")],assess,compete.remember,
+                            compete.flush,self.now+100,SimpleNamespace(serving_policy="",generation=1),1,96*3600)
+        self.assertEqual([c.args[0].post_id for c in self.submit.call_args_list],["13"])
+        self.assertEqual(self.panel.call_count,2)
+        self.assertIn("11", ranked_once.unspent(self.log))
+        self.assertNotIn("13", ranked_once.unspent(self.log))
+
+    def test_recovered_preview_keeps_evidence_and_prior_material_veto_binds_exact_text(self):
+        import ranked_once
+        from iterate import record
+        from quota_selection import digest
+        from draft import Draft
+        preview = self.log.with_name("draft-previews.jsonl")
+        for text in ("A", "B"):
+            note = self.note.model_copy(update={"note_text": text + " https://example.org"})
+            key = digest(Draft("positive", note, .5))
+            record(self.log, event="draft_attempt", mode="public", post_id="10", draft_hash=key,
+                   verified=True, score=.5, evidence={"strength":.72})
+            record(preview, event="draft_preview", note_text=note.note_text, post_id="10", draft_hash=key, score=.5)
+            if text == "A":
+                record(self.log,event="ranked_evidence_review",post_id="10",draft_hash=key,
+                       scope_failure="claim_mismatch",supported=False)
+            else:
+                record(self.log,event="ranked_check_error",post_id="10",draft_hash=key,error="ReadTimeout")
+        drafts = ranked_once.previews(self.log, {"10"})
+        self.assertEqual([d.note.note_text for d in drafts], ["B https://example.org"])
+        self.assertEqual(drafts[0].evidence, {"strength":.72})
 
     def test_explicit_material_qualification_uses_both_reviews_and_the_exact_draft(self):
         from dataclasses import replace

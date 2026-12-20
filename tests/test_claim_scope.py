@@ -19,6 +19,25 @@ def verify(note, checks, text, *, fluent=True):
 
 class ClaimScopeTests(TestCase):
     @patch("note_writer.write_note.get_grok_search_json_response")
+    def test_group_name_does_not_turn_eligibility_into_a_prevalence_claim(self, ask):
+        post = "Residents get parking and pool access."
+        note = "Pool access also requires a permit."
+        ask.return_value = dict(
+            fluent=True, supported=True, relation="direct_evidence", impact="qualification",
+            claim_type="rule_or_entitlement", finding_type="rule_only",
+            target_claim=post, cited_finding=note, reach_claim="Residents", reach_finding="",
+            scope_checks=[check(note, "fact", note)],
+        )
+        def verify_post():
+            return _verify_note(post, note + " " + URL, material_review={},
+                                source_records=[dict(url=URL, text=note)])
+        self.assertTrue(verify_post())
+        ask.return_value.update(claim_type="population_or_effect")
+        self.assertFalse(verify_post())
+        ask.return_value.update(claim_type="rule_or_entitlement", impact="background")
+        self.assertFalse(verify_post())
+
+    @patch("note_writer.write_note.get_grok_search_json_response")
     def test_observable_actions_alone_do_not_resolve_intent(self, ask):
         note = "Eight witnesses signed the letter."
         ask.return_value = dict(

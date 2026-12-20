@@ -19,7 +19,16 @@ For a live RSI deployment, start a single writer with `uv run --locked python sr
 
 Add `--learn-from-feedback` to design experiments from official receipts, paired results and blinded diagnoses of scored drafts. Add `--skill-memory PATH` to refresh the installed RSI skill's `references/feedback.md` at the end of each page. The research backend processes the post and draft for diagnosis. The strategy designer sees aggregate outcomes and can change a search procedure, writing instruction or research input. The writer tests the change before adopting it. [RSI skill](.agents/skills/note-writer-rsi/SKILL.md)
 
-### One fully automated public session
+### Ranked, fully automated public session
+
+Set `NOTE_RANKED_ONCE=1`, `NOTE_SOURCE_FIRST=1`, `NOTE_SAVE_DRAFTS=1` and `NOTE_SCORE_RETRY=1` in the writer environment. Use the public session command below with `--public-expand-review --public-session-cap N --workers 16 --once`. Replace `N` with a positive cap. Keep the same account database, private log and publisher configuration. This mode can publish real Notes.
+
+* Research up to two waves of 16 posts. Freshness has a six-hour half-life plus a slower tail. Measured impression growth helps both discovery and final ranking. A single view count carries no growth bonus. Evidence gaps, negative X evaluations and earlier abstentions lower priority without erasing the original.
+* Open the cited sources and verify each factual claim. The context reader and evidence reviewer then work independently in parallel. An editor checks how the exact wording changes a reader's understanding. A directly supported report that names its source can qualify, with a 6% ranking discount relative to firsthand evidence. The system keeps the X score separate from reader status. A prior substantive veto blocks the same text on the same post, while a new draft can compete.
+* Compare approved drafts for at most 25 seconds from the first approval, ending sooner if enough are ready. The panel has a 120-second deadline. The owner waits up to 270 seconds for research and reviews per round, subject to the session deadline. Late workers cannot publish. Technical failures get one prompt retry before ordinary cooldown. Unstarted work remains eligible.
+* Send serially. Reuse approval for under 120 seconds only for the same original and exact reviewed text. Recheck the account, quota and receipt. After a restart or changed original, the normal full send review applies, including stricter primary-source requirements for older or nonpositive drafts.
+
+### Standard public session without ranked mode
 
 Run only one writer for the account. Use the persistent database and publisher configuration from your deployment. The following command can publish real Notes and consume model credits. Use `--workers 16` for the largest initial screen.
 

@@ -19,6 +19,8 @@ class QuotaReview:
     policy: str
     quality: float | None = None
     verified_qualification: bool = False
+    panel_digest: str | None = None
+    source_kind: str | None = None
 
 
 @dataclass

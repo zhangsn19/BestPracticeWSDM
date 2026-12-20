@@ -13,7 +13,7 @@ def run_xurl(cmd: List[str], verbose_if_failed: bool = False, *, timeout: float 
     """
     Run `xurl` with OAuth 2.0 auth and return its JSON stdout as a Python dict.
     `cmd` starts with "xurl", e.g. ["xurl", "/2/notes/search/notes_written?test_mode=true"].
-    Currently extremely simple without any retry logic.
+    Subprocess calls default to a 40-second timeout and never retry automatically.
     """
     if not cmd or cmd[0] != "xurl":
         raise ValueError(f"run_xurl expects a command starting with 'xurl', got: {cmd}")
@@ -23,7 +23,8 @@ def run_xurl(cmd: List[str], verbose_if_failed: bool = False, *, timeout: float 
     try:
         # stdin=DEVNULL so xurl can never sit waiting for interactive input.
         completed = subprocess.run(
-            full_cmd, check=True, text=True, capture_output=True, stdin=subprocess.DEVNULL, timeout=timeout
+            full_cmd, check=True, text=True, capture_output=True, stdin=subprocess.DEVNULL,
+            timeout=40 if timeout is None else timeout,
         )
     except subprocess.CalledProcessError as exc:
         if verbose_if_failed:

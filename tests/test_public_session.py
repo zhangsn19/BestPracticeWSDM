@@ -11,6 +11,10 @@ import writer_lock
 
 
 class SessionTests(unittest.TestCase):
+    def test_contest_window_is_bounded_by_end_of_day_anywhere_on_earth(self):
+        self.assertEqual(datetime.fromtimestamp(compete.START, UTC), datetime(2026, 12, 12, 12, tzinfo=UTC))
+        self.assertEqual(datetime.fromtimestamp(compete.END, UTC), datetime(2027, 2, 6, 12, tzinfo=UTC))
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.db = rsi.connect(":memory:")
@@ -57,9 +61,14 @@ class SessionTests(unittest.TestCase):
             dict(event="ranked_check", post_id="2", passed=False),
             dict(event="ranked_check_error", post_id="3", error="SchemaMismatch"),
             dict(event="draft_attempt", mode="public", post_id="4", outcome="NO NOTE NEEDED"),
+            dict(event="ranked_evidence_review", post_id="5", panel="retry", draft_hash="a"),
+            dict(event="ranked_check", post_id="5", passed=False, draft_hash="a"),
+            dict(event="ranked_evidence_review", post_id="6", panel="retry", draft_hash="a"),
+            dict(event="ranked_check", post_id="6", passed=False, draft_hash="b"),
+            dict(event="ranked_draft_error", post_id="7", error="ReadTimeout"),
         ])
         with patch("public_quota.read_events", return_value=rows):
-            self.assertEqual(ranked_once.retryable(self.args.log), {"1", "2", "3"})
+            self.assertEqual(ranked_once.retryable(self.args.log), {"1", "3", "5", "7"})
 
     def test_research_only_latest_public_abstention(self):
         import ranked_once

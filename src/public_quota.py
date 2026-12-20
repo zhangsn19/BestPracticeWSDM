@@ -1043,7 +1043,8 @@ def fresh_approval(note, current):
     single = (draft.quota_review and draft.quota_review.basis == "single_pass"
               and draft.all_citations_opened and quota_selection.eligible(draft, route, wide=True))
     return (0 <= time.monotonic() - started < 120 and draft.note == note
-            and original.post.post_id == note.post_id and (single or _graded(draft, route))
+            and original.post.post_id == note.post_id
+            and (single if draft.quota_review and draft.quota_review.basis == "single_pass" else _graded(draft, route))
             and same_original(original, current))
 
 

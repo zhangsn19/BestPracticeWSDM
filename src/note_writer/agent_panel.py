@@ -2,13 +2,24 @@
 
 import json
 import re
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import partial
 from hashlib import sha256
+from time import monotonic
 
-from note_writer.citation_support import STRING, normalized, object_schema
+from note_writer.citation_support import (
+    STRING,
+    contains_excerpt,
+    display_key,
+    excerpt_key,
+    object_schema,
+    prose_only,
+)
 from note_writer.llm_util import get_grok_search_json_response
 from note_writer.write_note import CORRECTION_TEST, attached_images
+
+REVIEW_TIMEOUT = 120
+GROUNDED = ("firsthand", "attributed_report")
 
 
 def _schema(verdicts, *fields):
@@ -18,8 +29,9 @@ def _schema(verdicts, *fields):
     })
 
 
+CHECKABLE = ("potentially_misleading", "checkable_premise")
 CONTEXT = _schema(
-    ["potentially_misleading", "accurate_in_context", "no_factual_assertion", "unresolved"],
+    [*CHECKABLE, "accurate_in_context", "no_factual_assertion", "unresolved"],
     "author_meaning", "reason", "target_kind",
 )
 
@@ -34,7 +46,10 @@ def synthesis_schema(claims):
     fields = _schema(["approve", "withhold", "unresolved"], "reader_change", "reason")["properties"]
     return object_schema({
         **fields, "central_claim": {"type": "string", "enum": [*claims, "none"]},
-        "note_span": STRING, "surviving_scenario": STRING,
+        "source_kind": {"type": "string", "enum": [*GROUNDED, "unresolved"]},
+        "note_span": STRING, "surviving_scenario": {"type": "string", "enum": [
+            "none", "only_with_added_condition", "same_premise", "uncertain",
+        ]},
         "effect": {"type": "string", "enum": ["refutes", "qualifies", "unchanged", "uncertain"]},
     })
 
@@ -52,6 +67,14 @@ def evidence_schema(claims):
             ]},
             "timing": {"type": "string", "enum": TIMING},
             "reference": {"type": "string", "enum": [*refs, "none"]},
+            "source_span": STRING,
+            "alignment": {"type": "string", "enum": [
+                "matched", "different_subject", "different_event", "wrong_stage", "unresolved",
+            ]},
+            "date_basis": {"type": "string", "enum": [
+                "event", "reporting", "none", "publication_only", "mismatch", "unresolved",
+            ]},
+            "figures": {"type": "string", "enum": ["literal", "equivalent", "none", "mismatch", "unresolved"]},
             "reason": STRING,
         })
     return object_schema(checks)
@@ -67,8 +90,11 @@ CONTEXT_TASK = (
     "Classify the disputed assertion itself as event for an occurrence or change of state, "
     "standing_rule for general conditions or schedules, other otherwise. "
     "Read the original post in its language, with its quote, reply and attachments. Describe the "
-    "strongest fair reading of what the author personally asserts. Check contemporary records for "
-    "counterevidence. Consider the exact posting time, especially scores during a live event versus "
+    "strongest fair reading of what the author personally asserts. Read for meaning without external "
+    "search. An independent evidence reviewer checks the facts. Use checkable_premise for a clear, "
+    "material assertion whose truth needs external evidence. Specify the actual disputed predicate "
+    "in author_meaning. Use unresolved if you cannot determine what the post means or crucial context "
+    "is missing. Consider the exact posting time, especially scores during a live event versus "
     "season records or final results. Do not attribute a quoted claim to someone questioning it. "
     "Identify irony, opinion, genuine questions and personal observations. Use potentially_misleading "
     "only for a concrete factual impression that could materially mislead a reasonable reader. "
@@ -92,7 +118,16 @@ EVIDENCE_TASK = (
     "decisive reference ID, or use none for a gap. Explain which qualifications must be preserved. "
     "Do not borrow support from another claim or infer missing facts. "
     "Check each factual clause and implication against the same subject, "
-    "time and scope. For percentages, check what was actually counted in the analyzed subgroup. "
+    "time and scope. In source_span copy the shortest complete continuous passage "
+    "of the selected reference establishing this clause. Exclude unrelated events and metadata. "
+    "Check alignment of actors, roles, occasion and procedural stage. Do not transfer an outcome, "
+    "date or figure between events. In date_basis use event for an explicit event or observation "
+    "time, reporting for a date expressly attributed to publication in the Note, none for no date "
+    "claim, publication_only if only a publication or update date is given for a claimed event time. "
+    "In figures include dates and identifiers. Use literal for the same numbers in the same order "
+    "with matching labels, equivalent only for a verifiable reordering, conversion or calculation "
+    "explained in reason, none for no numbers. "
+    "For percentages, check what was actually counted in the analyzed subgroup. "
     "Check the numerator, denominator and units. Do not generalize a sample to a population. "
     "A lack of published totals proves no upper bound. A partial quotation cannot establish what "
     "was never said or what happened privately. A true but unrelated comparison, a typical value "
@@ -103,15 +138,23 @@ EVIDENCE_TASK = (
 )
 JUDGE_TASK = (
     CORRECTION_TEST +
-    "In surviving_scenario give the strongest plausible way the misleading impression survives "
-    "the actual observations, or exactly none if ruled out. For qualifications test the misleading "
-    "implication, even if the literal text remains true. Copy the complete decisive clause including all limits verbatim from "
+    "Test the specific misleading implication addressed by the Note, including one item in a list. "
+    "Explain the strongest counterexample in reason. Classify surviving_scenario as same_premise "
+    "if the impression survives under the original conditions, uncertain if unclear, or none if ruled out. "
+    "Use only_with_added_condition when the outcome is still possible ONLY with a separate requirement "
+    "the Note explicitly documents. This qualifies a claim of sufficiency. It does not refute the "
+    "possibility of the outcome. If the extra requirement is automatic or already acknowledged, withhold. "
+    "Copy the complete decisive clause including all limits verbatim from "
     "the Note into note_span, excluding links. Do not supply a stronger conclusion yourself. "
     "Select refutes for a contradiction, qualifies for a material restriction, unchanged if the "
     "misleading impression survives or uncertain for a gap. "
     "Synthesize the context reader's interpretation and the evidence coverage report. "
     "Decide whether this exact Note would materially improve readers' understanding of the original. "
     "Choose only from decisive_claims. "
+    "Classify the decisive source as firsthand for an original record or observation, attributed_report "
+    "for reliable reporting or a fact check explicitly tracing the specific finding to a named record, "
+    "witness or institution, unresolved otherwise. Do not count rumor, an opinion, unsupported estimates "
+    "or a page repeating the disputed claim. Preserve any attribution needed to avoid overstating certainty. "
     "For approval, identify the central correction by its claim ID in central_claim and describe "
     "the specific change in a reader's understanding in reader_change. Use none if no claim applies. "
     "A supported side detail "
@@ -133,15 +176,18 @@ def _request(task, schema, data, images, model, *, search=False):
 
 def _ask(task, schema, data, images, model, *, search=False):
     result = _request(task, schema, data, images, model, search=search)
-    positive, *vetoes = schema["properties"]["verdict"]["enum"]
+    verdicts = schema["properties"]["verdict"]["enum"]
     if (not isinstance(result, dict) or set(result) != set(schema["required"])
             or not all(isinstance(v, str) for v in result.values())):
         raise ValueError("Invalid panel response")
     # An explicit veto stands even if the reviewer has no passage to quote.
-    if result["verdict"] not in vetoes and (
-        result["verdict"] != positive or not all(v.strip() for v in result.values())
-    ):
+    allowed = CHECKABLE if schema is CONTEXT else (verdicts[0],)
+    if result["verdict"] not in verdicts or (result["verdict"] in allowed
+                                             and not all(v.strip() for v in result.values())):
         raise ValueError("Incomplete panel response")
+    if schema is CONTEXT and result["verdict"] in allowed and (
+            result["target_kind"] not in CONTEXT["properties"]["target_kind"]["enum"]):
+        raise ValueError("Unknown target kind")
     return result
 
 
@@ -154,12 +200,42 @@ def _coverage(case, images, model):
         fields = schema["properties"][key]["properties"]
         if (not isinstance(report, dict) or set(report) != set(fields)
                 or not all(isinstance(v, str) for v in report.values())
-                or any(report[k] not in fields[k]["enum"] for k in ("finding", "reference", "relation", "timing", "record_kind"))):
+                or any(report[k] not in field["enum"] for k, field in fields.items() if "enum" in field)):
             raise ValueError("Invalid evidence report")
         if report["finding"] == "supported" and (
-                report["reference"] == "none" or not report["reason"].strip() or not report["note_span"].strip()):
+                report["reference"] == "none" or not report["reason"].strip()
+                or not report["note_span"].strip() or not report["source_span"].strip()):
             raise ValueError("Approval missing source or reason")
     return reports
+
+
+def _quotes_claim(claim, span, prose):
+    wording = display_key(claim["wording"]).rstrip(".,;:!?。，；：！？")
+    quoted = display_key(span)
+    return bool(wording) and wording in quoted and quoted in prose
+
+
+def _supported(claim, report, prose):
+    if report["finding"] != "supported":
+        return False
+    if (not _quotes_claim(claim, report["note_span"], prose)
+            or report["alignment"] != "matched" or report["date_basis"] not in ("event", "reporting", "none")
+            or report["figures"] in ("mismatch", "unresolved")):
+        return False
+    source = claim["evidence"][report["reference"]]
+    span = excerpt_key(report["source_span"])
+    if not contains_excerpt(excerpt_key(source["excerpt"]), span):
+        return False
+    # Match the selected event, not a different row, a URL or a publication header.
+    number = r"(?<!\d)[+−-]?\d+(?:[.,]\d+)*(?:\s*[%％‰])?"
+    values = re.findall(number, claim["wording"])
+    if report["figures"] == "none":
+        return not values
+    if report["figures"] == "literal":
+        # Consume each match once, in order, including repeated quantities.
+        source_values = iter(re.findall(number, span))
+        return all(value in source_values for value in values)
+    return True  # Conversions and arithmetic require the reviewers' semantic check.
 
 
 def _answers_target(kind, check, claim):
@@ -171,7 +247,10 @@ def _answers_target(kind, check, claim):
     # to check timing. Require evidence about the occurrence itself.
     if check["record_kind"] not in ("event_record", "dated_observation") or check["timing"] != "established":
         return False
-    excerpt = claim["evidence"][check["reference"]]["excerpt"].strip()
+    source = claim["evidence"][check["reference"]]
+    if source["location"] in ("posted_utc", "author"):
+        return False
+    excerpt = source["excerpt"].strip()
     return not re.search(r"(?i)\b\d{4}\s*[-–—]\s*(?:present|current|ongoing|now|至今)?[.\s|*]*$", excerpt)
 
 
@@ -186,8 +265,16 @@ def _mapped(claims):
     )
 
 
-def review(post, note, audit, *, model=None, parallel=False):
+def review(post, note, audit, *, model=None, parallel=False, timeout=REVIEW_TIMEOUT):
     """Run after claim verification. A substantive veto is final for this draft."""
+    deadline = monotonic() + timeout
+
+    def remaining():
+        seconds = deadline - monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
     panel = audit["agent_panel"] = {"draft_hash": sha256(note.note_text.encode()).hexdigest()}
 
     def finish(decision, reason=None):
@@ -213,51 +300,92 @@ def review(post, note, audit, *, model=None, parallel=False):
         for i, claim in enumerate(evidence["claims"], 1)
     }
     case = {"original": original, "note": note.note_text, "claims": claims}
+    prose = display_key(prose_only(note.note_text))
+    primary = "primary_source" in evidence or "central_claim" in evidence
     role = "context"
+    jobs = {}
+    worker = ThreadPoolExecutor(max_workers=2)
     try:
-        # Both reviewers see immutable inputs and neither sees the other's answer.
-        with ThreadPoolExecutor(max_workers=1) if parallel else nullcontext() as worker:
-            pending = worker.submit(_coverage, case, images, model) if worker else None
-            context = panel[role] = _ask(CONTEXT_TASK, CONTEXT, original, images, model, search=True)
-            if context["verdict"] != "potentially_misleading":
-                return finish("withhold", "panel_context")
-            if context["target_kind"] not in CONTEXT["properties"]["target_kind"]["enum"]:
-                raise ValueError("Unknown target kind")
-            role = "evidence"
-            coverage = panel[role] = pending.result() if pending else _coverage(case, images, model)
-        gaps = [key for key, check in coverage.items() if check["finding"] != "supported"]
-        if gaps:
-            panel["failed_claims"] = gaps
-            return finish("withhold", "panel_evidence")
+        # Workers see neither the other report nor the mutable audit. A veto is
+        # final even when the other reviewer errors or is still reading.
+        calls = {
+            "context": partial(_ask, CONTEXT_TASK, CONTEXT, original, images, model),
+            "evidence": partial(_coverage, case, images, model),
+        }
+        batches = [calls] if parallel else [[name] for name in calls]
+        for batch in batches:
+            role = next(iter(batch))
+            remaining()
+            jobs = {worker.submit(calls[name]): name for name in batch}
+            failure = None
+            for job in as_completed(jobs, timeout=remaining()):
+                role = jobs.pop(job)
+                if job.exception() is not None:
+                    failure = role, job.exception()
+                    continue
+                report = panel[role] = job.result()
+                if role == "context":
+                    if report["verdict"] not in CHECKABLE:
+                        return finish("withhold", "panel_context")
+                else:
+                    gaps = [key for key, check in report.items() if not _supported(claims[key], check, prose)]
+                    if gaps:
+                        panel["failed_claims"] = gaps
+                        return finish("withhold", "panel_evidence")
+            if failure:
+                role, error = failure
+                raise error
+        context, coverage = panel["context"], panel["evidence"]
         relevant = [key for key, check in coverage.items() if check["relation"] in ("direct", "qualification")]
         if not relevant:
             return finish("withhold", "panel_no_correction")
+        if primary:
+            relevant = [
+                key for key in relevant
+                if claims[key]["wording"] == evidence.get("central_claim")
+                and (ref := claims[key]["evidence"][coverage[key]["reference"]])["source"] == evidence.get("primary_source")
+                and (ref["location"] == "text" or ref["location"].startswith(("page ", "passage ")))
+            ]
+            if not relevant:
+                return finish("withhold", "panel_primary_mismatch")
         decisive = [key for key in relevant if _answers_target(context["target_kind"], coverage[key], claims[key])]
-        panel["decisive_claims"] = decisive
         if not decisive:
             return finish("withhold", "panel_time_gap")
+        panel["decisive_claims"] = decisive
         role = "judge"
-        decision = panel[role] = _ask(JUDGE_TASK, synthesis_schema(claims),
-                                     dict(case, context=context, coverage=coverage, decisive_claims=decisive), images, model)
+        data = dict(case, context=context, coverage=coverage, decisive_claims=decisive)
+        remaining()
+        judge = worker.submit(_ask, JUDGE_TASK, synthesis_schema(claims), data, images, model)
+        decision = panel[role] = judge.result(timeout=remaining())
         if decision["verdict"] == "approve" and decision["central_claim"] not in claims:
             raise ValueError("Missing central correction")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - Model providers use distinct error types. Never log response bodies.
+        if jobs:
+            role = next(iter(jobs.values()))
         panel["error"] = type(exc).__name__
         return finish("retry", f"panel_{role}_error")
+    finally:
+        worker.shutdown(wait=False, cancel_futures=True)
     if decision["verdict"] != "approve":
         return finish("withhold", "panel_judge")
+    if decision["source_kind"] not in GROUNDED:
+        return finish("withhold", "panel_source_unresolved")
     key = decision["central_claim"]
     if key not in decisive:
         return finish("withhold", "panel_indirect_claim")
-    if decision["effect"] not in ("refutes", "qualifies") or decision["surviving_scenario"].strip() != "none":
+    scenario = decision["surviving_scenario"].strip()
+    # A directly documented rule can qualify an implied entitlement. Reviewers
+    # classify the excerpt and reader impact separately, not with identical labels.
+    qualified = (scenario == "only_with_added_condition" and decision["effect"] == "qualifies"
+                 and (coverage[key]["relation"] == "qualification"
+                      or (coverage[key]["relation"] == "direct" and audit.get("impact") == "qualification")))
+    if decision["effect"] not in ("refutes", "qualifies") or (scenario != "none" and not qualified):
         return finish("withhold", "panel_unresolved_premise")
-    span = decision["note_span"].strip()
-    prose = re.sub(r"https?://\S+", "", note.note_text)
-    clause = coverage[key]["note_span"].strip()
-    if clause not in prose or span not in prose or not (span in clause or clause in span):
+    span = display_key(decision["note_span"])
+    clause = display_key(coverage[key]["note_span"])
+    if span not in prose or not (span in clause or clause in span):
         return finish("withhold", "panel_missing_span")
     # Agreement between reviewers cannot replace the original source-to-clause mapping.
-    wording = normalized(claims[key]["wording"]).rstrip(".,;:!?。，；：！？")
-    if not wording or wording not in normalized(span) or wording not in normalized(clause):
+    if not _quotes_claim(claims[key], span, prose):
         return finish("withhold", "panel_claim_span_mismatch")
     return finish("approved")

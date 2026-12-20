@@ -633,13 +633,16 @@ def _verify_note(post_description: str, draft: str, images=(), page_actions=None
             "reach, projected impact or prevalence. Use other for unrelated types. "
             "For reach_claim copy verbatim the phrase in the original about the number, proportion "
             "or prevalence of people or entities affected by the disputed policy or phenomenon "
-            "(including qualitative quantifiers). Empty string if no such claim is addressed. "
+            "(including qualitative quantifiers). A group name alone does not quantify reach. "
+            "Use an empty string for eligibility or other claims that do not assert prevalence. "
             "For reach_finding copy the words in the draft that report how many are affected. "
             "Leave empty if it only lists cutoffs, definitions or conditions, even numerical ones. "
             "Quote the author's actual assertion in target_claim including qualifiers. "
             "correction contradicts it; qualification supplies a specific material missing condition "
             "where the wording or list implies sufficiency, even if some cases qualify. "
-            "Do not demand a universal assertion to clarify such an implication. "
+            "Do not demand a universal assertion to clarify such an implication. Judge the particular "
+            "claim being corrected. A material exception to one listed entitlement is a qualification "
+            "even when the remaining items or the overall opinion stay unchanged. "
             "background adds related facts without changing that assertion. If the author asserts "
             "an amount, frequency, or effect, giving a definition or eligibility test alone without "
             "establishing the actual amount, frequency or effect is background. "
@@ -680,9 +683,12 @@ def _verify_note(post_description: str, draft: str, images=(), page_actions=None
             impact = result["impact"]
             reach = result.get("reach_claim") or ""
             finding = result.get("reach_finding") or ""
+            entitlement = (impact == "qualification" and result.get("claim_type") == "rule_or_entitlement"
+                           and result.get("finding_type") == "rule_only" and relation == "direct_evidence")
             if (result.get("claim_type") == "population_or_effect" and result.get("finding_type") == "rule_only"
                     or result.get("claim_type") == "motive_or_judgment" and result.get("finding_type") == "action_only"
-                    or (isinstance(reach, str) and reach.strip() and reach in original[1 if len(original) == 3 else 0]
+                    or (not entitlement and isinstance(reach, str) and reach.strip()
+                        and reach in original[1 if len(original) == 3 else 0]
                         and not (isinstance(finding, str) and finding.strip() and finding in draft))):
                 impact = "background"
             material_review.update(impact=impact, claim_type=result.get("claim_type"),

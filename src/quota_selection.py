@@ -79,7 +79,9 @@ def eligible(draft, route, *, wide):
     if review and review.basis == "single_pass":
         grounded = (review.relation in DIRECT or
                     (review.relation == "documented_limitation" and review.verified_qualification is True))
-        return wide and grounded and draft.all_citations_opened
+        return (wide and grounded and draft.all_citations_opened
+                and review.panel_digest == review.digest
+                and review.source_kind in ("firsthand", "attributed_report"))
     if draft.outcome == "positive":
         return True
     if not review:

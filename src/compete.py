@@ -78,8 +78,9 @@ from note_writer.write_note import (
 from replay_feedback_revisions import TRAITS
 from retry_yield import read_events
 
-START = datetime(2026, 12, 12, tzinfo=UTC).timestamp()
-END = datetime(2027, 2, 6, tzinfo=UTC).timestamp()
+# Registration and scoring close at end of day AoE (UTC-12), per noteagents.org/faq.html.
+START = datetime(2026, 12, 12, 12, tzinfo=UTC).timestamp()
+END = datetime(2027, 2, 6, 12, tzinfo=UTC).timestamp()
 RATINGS_END = END + 7 * 86400
 
 
@@ -1103,7 +1104,7 @@ def send_next_ready(db, log, mode, budget=None, *, selected_post=None):
                          and public_quota.current_review.get() is not None
                          and public_quota.fresh_approval(note, public_source_review.get_original_for_review(note.post_id)))
                 if reuse:
-                    audit["review_path"] = ("single_pass" if public_quota.current_review.get()[1].quota_review.basis == "single_pass"
+                    audit["review_path"] = ("ranked_panel" if public_quota.current_review.get()[1].quota_review.basis == "single_pass"
                                             else "verified_pair")
                     verdict = "approved"
                 else:

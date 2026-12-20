@@ -28,6 +28,7 @@ def get_all_test_notes_written() -> list[dict]:
 def get_notes_written(test_mode: bool) -> list[dict]:
     notes: list[dict] = []
     pagination_token = None
+    seen_tokens = set()
     fields = (
         "id,info,status,test_result" if test_mode else "id,info,status,scoring_status"
     )
@@ -45,6 +46,9 @@ def get_notes_written(test_mode: bool) -> list[dict]:
         pagination_token = (resp.get("meta") or {}).get("next_token")
         if not pagination_token:
             return notes
+        if pagination_token in seen_tokens:
+            raise ValueError("Repeated pagination token in notes_written, account history incomplete")
+        seen_tokens.add(pagination_token)
 
 
 def _evaluation_outcomes(note: dict) -> list[dict]:

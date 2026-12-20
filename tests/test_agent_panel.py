@@ -1,6 +1,7 @@
 import json
 from datetime import UTC, datetime
 from hashlib import sha256
+from threading import Barrier, Event
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -35,13 +36,18 @@ class AgentPanelTests(TestCase):
             "claim_review": {"verdict": "supported", "subject_match": "established", "claims": [self.claim]},
             "score": "PRIVATE_SCORE", "cited_finding": "WRITER_HINT",
         }
-        self.context = dict(verdict="potentially_misleading", author_meaning="Unconditional eligibility", target_kind="standing_rule",
-                            reason="The venue lists a restriction.")
-        self.coverage = {"C1": dict(finding="supported", reference="C1.E1", reason="The rule applies here.",
-                                    relation="qualification", record_kind="standing_rule", timing="established", note_span=self.claim["wording"])}
-        self.judge = dict(verdict="approve", central_claim="C1", reader_change="Residents also need a pass.",
-                          effect="qualifies", surviving_scenario="none", note_span=self.claim["wording"],
-                          reason="Visitors learn what they must bring.")
+        self.context = {"verdict": "potentially_misleading", "author_meaning": "Unconditional eligibility",
+                        "target_kind": "standing_rule", "reason": "The venue lists a restriction."}
+        self.coverage = {"C1": {
+            "finding": "supported", "reference": "C1.E1", "reason": "The rule applies here.",
+            "relation": "qualification", "record_kind": "standing_rule", "timing": "established",
+            "note_span": self.claim["wording"], "source_span": "Only pass holders may enter.",
+            "alignment": "matched", "date_basis": "none", "figures": "none",
+        }}
+        self.judge = {"verdict": "approve", "central_claim": "C1", "reader_change": "Residents also need a pass.",
+                      "source_kind": "firsthand",
+                      "effect": "qualifies", "surviving_scenario": "none", "note_span": self.claim["wording"],
+                      "reason": "Visitors learn what they must bring."}
         self.ask = self.enterContext(patch.object(panel, "get_grok_search_json_response"))
 
     def run_panel(self, *responses):
@@ -53,7 +59,7 @@ class AgentPanelTests(TestCase):
         self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "approved")
         self.assertEqual(self.ask.call_count, 3)
         requests = self.ask.call_args_list
-        self.assertEqual([r.kwargs["search"] for r in requests], [True, False, False])
+        self.assertEqual([r.kwargs["search"] for r in requests], [False, False, False])
         for r in requests:
             self.assertEqual(r.kwargs["model_override"], "mock-model")
             self.assertIn("preview frame", r.kwargs["images"][0][0])
@@ -89,8 +95,14 @@ class AgentPanelTests(TestCase):
                 if role != "judge":
                     self.assertNotIn("judge", self.audit["agent_panel"])
 
+    def test_clear_premise_can_be_checked_by_evidence_agent_without_a_second_search(self):
+        reader = dict(self.context, verdict="checkable_premise")
+        self.assertEqual(self.run_panel(reader, self.coverage, self.judge), "approved")
+        self.assertFalse(self.ask.call_args_list[0].kwargs["search"])
+        self.assertEqual(self.run_panel(reader, self.coverage, dict(self.judge, verdict="withhold")), "withhold")
+        self.assertEqual(self.run_panel(dict(reader, author_meaning=""), self.coverage, self.judge), "retry")
+
     def test_parallel_reviewers_keep_independent_vetoes(self):
-        from threading import Barrier
         barrier = Barrier(2, timeout=3)
 
         def vote(prompt, schema, **kwargs):
@@ -102,6 +114,69 @@ class AgentPanelTests(TestCase):
         self.assertEqual(panel.review(self.post, self.note, self.audit, parallel=True), "withhold")
         self.assertEqual(self.audit["reason"], "panel_evidence")
         self.assertEqual(self.ask.call_count, 2)
+
+    def test_parallel_veto_does_not_wait_for_a_stalled_peer(self):
+        for veto in ("context", "evidence"):
+            with self.subTest(veto=veto):
+                barrier = Barrier(2, timeout=3)
+                released, finished = Event(), Event()
+
+                def respond(prompt, schema, *, barrier=barrier, veto=veto, released=released, finished=finished, **kwargs):
+                    barrier.wait()
+                    if schema is panel.CONTEXT and veto == "context":
+                        return dict(self.context, verdict="accurate_in_context")
+                    if schema is not panel.CONTEXT and veto == "evidence":
+                        return {"C1": dict(self.coverage["C1"], finding="scope_mismatch")}
+                    released.wait(1)
+                    finished.set()
+                    return self.context if schema is panel.CONTEXT else self.coverage
+
+                self.ask.side_effect = respond
+                try:
+                    self.assertEqual(panel.review(self.post, self.note, self.audit, parallel=True), "withhold")
+                    self.assertEqual(self.audit["reason"], "panel_" + veto)
+                    self.assertFalse(finished.is_set())
+                finally:
+                    released.set()
+                    self.assertTrue(finished.wait(3))
+                self.assertNotIn("judge", self.audit["agent_panel"])
+
+    def test_parallel_transport_failure_cannot_erase_an_explicit_veto(self):
+        def respond(prompt, schema, **kwargs):
+            if schema is panel.CONTEXT:
+                raise TimeoutError("SECRET_INPUT")
+            return {"C1": dict(self.coverage["C1"], finding="unsupported")}
+
+        self.ask.side_effect = respond
+        self.assertEqual(panel.review(self.post, self.note, self.audit, parallel=True), "withhold")
+        self.assertEqual(self.audit["reason"], "panel_evidence")
+        self.assertNotIn("SECRET_INPUT", str(self.audit))
+
+    def test_review_deadline_excludes_late_approvals_without_losing_completed_reports(self):
+        for stalled in ("context", "evidence", "judge"):
+            released, finished = Event(), Event()
+
+            def respond(prompt, schema, *, stalled=stalled, released=released, finished=finished, **kwargs):
+                role = ("context" if schema is panel.CONTEXT else
+                        "judge" if "central_claim" in schema["properties"] else "evidence")
+                if role == stalled:
+                    released.wait(1)
+                    finished.set()
+                return {"context": self.context, "evidence": self.coverage, "judge": self.judge}[role]
+
+            self.ask.side_effect = respond
+            with self.subTest(stalled=stalled):
+                try:
+                    self.assertEqual(panel.review(self.post, self.note, self.audit, parallel=True, timeout=.1), "retry")
+                    self.assertEqual(self.audit["reason"], f"panel_{stalled}_error")
+                    self.assertEqual(self.audit["agent_panel"]["error"], "TimeoutError")
+                    self.assertFalse(finished.is_set())
+                finally:
+                    released.set()
+                    self.assertTrue(finished.wait(3))
+                report = self.audit["agent_panel"]
+                self.assertNotIn("judge", report)
+                self.assertIn("evidence" if stalled == "context" else "context", report)
 
     def test_parallel_handoff_requires_both_reports_and_uses_exact_reference_options(self):
         def respond(prompt, schema, **kwargs):
@@ -132,6 +207,8 @@ class AgentPanelTests(TestCase):
             {"source": "https://venue.example/rules", "location": "passage 2", "excerpt": "Passes cost $5."}]})
         self.note.note_text = "Entry requires a pass. The pass costs $5. https://venue.example/rules"
         complete = dict(self.coverage, C2=dict(self.coverage["C1"], reference="C2.E1", reason="Exact price.",
+                                                alignment="matched", date_basis="none", figures="literal",
+                                                source_span="Passes cost $5.",
                                                 relation="background", note_span="The pass costs $5."))
         self.assertEqual(self.run_panel(self.context, complete, self.judge), "approved")
         self.assertEqual(self.run_panel(self.context, complete, dict(
@@ -145,6 +222,9 @@ class AgentPanelTests(TestCase):
         self.assertEqual(self.run_panel(self.context, gap, self.judge), "withhold")
         self.assertEqual(self.audit["agent_panel"]["failed_claims"], ["C2"])
         self.assertEqual(self.ask.call_count, 2)
+        swapped = dict(complete, C2=dict(complete["C2"], note_span="Entry requires a pass."))
+        self.assertEqual(self.run_panel(self.context, swapped, self.judge), "withhold")
+        self.assertEqual(self.audit["agent_panel"]["failed_claims"], ["C2"])
 
     def test_agreeing_reviewers_cannot_substitute_another_clause_or_drop_a_limit(self):
         for post, correction, background, fragment in [
@@ -156,14 +236,14 @@ class AgentPanelTests(TestCase):
                 self.context["author_meaning"] = post
                 self.note.note_text = f"{correction} {background} https://venue.example/rules"
                 self.audit["claim_review"]["claims"] = [
-                    dict(wording=text, evidence=[dict(source="https://venue.example/rules",
-                                                      location="rules", excerpt=text)])
+                    {"wording": text, "evidence": [{"source": "https://venue.example/rules",
+                                                    "location": "rules", "excerpt": text}]}
                     for text in (correction, background)
                 ]
                 report = dict(self.coverage, C2=dict(self.coverage["C1"], reference="C2.E1",
-                                                     relation="background", note_span=background))
+                                                     relation="background", note_span=background, source_span=background))
                 for quoted in (background, fragment, correction):
-                    report["C1"] = dict(self.coverage["C1"], note_span=quoted)
+                    report["C1"] = dict(self.coverage["C1"], note_span=quoted, source_span=correction)
                     result = self.run_panel(self.context, report, dict(self.judge, note_span=quoted))
                     self.assertEqual(result, "approved" if quoted == correction else "withhold")
 
@@ -173,14 +253,16 @@ class AgentPanelTests(TestCase):
         self.context["target_kind"] = "event"
         self.context["author_meaning"] = "The performer died yesterday."
         self.audit["claim_review"]["claims"] = [
-            dict(wording=wording, evidence=[dict(source="https://example.org/profile",
-                                                location="profile", excerpt=excerpt)])
+            {"wording": wording, "evidence": [{"source": "https://example.org/profile",
+                                               "location": "profile", "excerpt": excerpt}]}
             for wording, excerpt in [("Born in 1958.", "Born 1958"), ("Active since 1979.", "1979–present")]
         ]
         coverage = {
             "C1": dict(self.coverage["C1"], relation="background", timing="time_independent",
+                       alignment="matched", date_basis="event", figures="literal", source_span="Born 1958",
                        note_span="Born in 1958.", reason="Birth year only."),
             "C2": dict(self.coverage["C1"], reference="C2.E1", relation="proxy", timing="gap",
+                       alignment="matched", date_basis="event", figures="literal", source_span="1979–present",
                        note_span="Active since 1979.", reason="Undated range could be stale."),
         }
         for relation, expected in [("proxy", "panel_no_correction"), ("direct", "panel_time_gap")]:
@@ -200,9 +282,93 @@ class AgentPanelTests(TestCase):
         self.note.note_text = "The show went ahead. https://venue.example/archive"
         self.claim.update(wording="The show went ahead.")
         self.claim["evidence"][0].update(excerpt="The show went ahead.", source="https://venue.example/archive")
-        self.coverage["C1"].update(record_kind="event_record", relation="direct", note_span=self.claim["wording"])
+        self.coverage["C1"].update(record_kind="event_record", relation="direct",
+                                   note_span=self.claim["wording"], source_span="The show went ahead.")
         self.judge.update(effect="refutes", note_span=self.claim["wording"], reader_change="It took place.")
         self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "approved")
+        self.coverage["C1"]["alignment"] = "wrong_stage"
+        self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "withhold")
+
+    def dated_vote(self):
+        self.post.post.text = "North approved the proposal before the hearing."
+        wording = "On 12 April, North approved it by 8 votes."
+        excerpt = "Published 17 April. North held a hearing on 10 April. On 12 April, North approved it by 8 votes."
+        self.claim.update(wording=wording)
+        self.claim["evidence"][0].update(excerpt=excerpt)
+        self.note.note_text = wording + " https://venue.example/rules"
+        self.context.update(target_kind="event", author_meaning=self.post.post.text)
+        self.coverage["C1"].update(
+            record_kind="event_record", relation="direct", note_span=wording, reason="Vote after hearing.",
+            alignment="matched", date_basis="event", figures="literal", source_span=wording,
+        )
+        self.judge.update(effect="refutes", note_span=wording, reader_change="Approval followed the hearing.")
+
+    def test_dates_and_figures_are_bound_to_the_selected_event_not_another_sentence(self):
+        self.dated_vote()
+        self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "approved")
+        for find, replace in (("12 April", "17 April"), ("12 April", "10 April"),
+                              ("8 votes", "18 votes"), ("8 votes", "8% of votes")):
+            with self.subTest(replacement=replace):
+                self.dated_vote()
+                self.note.note_text = self.note.note_text.replace(find, replace)
+                wording = self.claim["wording"] = self.claim["wording"].replace(find, replace)
+                self.judge["note_span"] = self.coverage["C1"]["note_span"] = wording
+                self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "withhold")
+                self.assertEqual(self.audit["agent_panel"]["failed_claims"], ["C1"])
+                self.assertNotIn("judge", self.audit["agent_panel"])
+
+    def test_post_timestamp_alone_cannot_document_a_disputed_event(self):
+        self.dated_vote()
+        wording = self.claim["wording"] = "The vote took place on 12 April."
+        self.note.note_text = wording + " https://venue.example/rules"
+        self.claim["evidence"][0].update(location="posted_utc", excerpt="12 April")
+        self.coverage["C1"].update(note_span=wording, source_span="12 April", record_kind="dated_observation")
+        self.judge["note_span"] = wording
+        self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "withhold")
+        self.assertNotIn("judge", self.audit["agent_panel"])
+
+    def test_supported_claim_with_missing_source_span_is_a_retryable_incomplete_report(self):
+        self.coverage["C1"]["source_span"] = " "
+        self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "retry")
+        self.assertEqual(self.audit["reason"], "panel_evidence_error")
+
+    def test_agreement_on_support_cannot_override_a_specific_scope_conflict(self):
+        self.dated_vote()
+        for changes in ({"alignment": "different_subject"}, {"alignment": "different_event"},
+                        {"alignment": "wrong_stage"}, {"date_basis": "publication_only"},
+                        {"date_basis": "unresolved"}, {"figures": "mismatch"}, {"figures": "none"},
+                        {"source_span": "On 12 April, South approved it by 8 votes."}):
+            with self.subTest(changes=changes):
+                coverage = {"C1": dict(self.coverage["C1"], **changes)}
+                self.assertEqual(self.run_panel(self.context, coverage, self.judge), "withhold")
+                self.assertEqual(self.audit["reason"], "panel_evidence")
+                self.assertNotIn("judge", self.audit["agent_panel"])
+
+    def test_literal_numerals_cannot_trade_places_or_count_twice(self):
+        for quote in ("On 8 April, North approved it by 12 votes.", "On 12 April, North approved it unanimously."):
+            with self.subTest(quote=quote):
+                self.dated_vote()
+                if "unanimously" in quote:
+                    self.note.note_text = self.note.note_text.replace("8 votes", "12 votes")
+                    self.claim["wording"] = self.claim["wording"].replace("8 votes", "12 votes")
+                    self.coverage["C1"]["note_span"] = self.judge["note_span"] = self.claim["wording"]
+                self.claim["evidence"][0]["excerpt"] = self.coverage["C1"]["source_span"] = quote
+                self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "withhold")
+
+    def test_primary_review_requires_the_decisive_reference_to_be_the_verified_primary_body(self):
+        self.dated_vote()
+        source = self.claim["evidence"][0]
+        self.audit["claim_review"].update(primary_source=source["source"], central_claim=self.claim["wording"])
+        self.claim["evidence"].append(dict(source, source="https://paper.example/coverage"))
+        self.note.note_text += " https://paper.example/coverage"
+        self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "approved")
+        self.assertNotIn("primary_source", self.ask.call_args_list[1].args[0])
+        for other in (dict(source, location="posted_utc"), self.claim["evidence"][1]):
+            with self.subTest(other=other):
+                self.claim["evidence"][1] = other
+                self.coverage["C1"]["reference"] = "C1.E2"
+                self.assertEqual(self.run_panel(self.context, self.coverage, self.judge), "withhold")
+                self.assertEqual(self.audit["reason"], "panel_primary_mismatch")
 
     def test_approval_cannot_add_missing_conclusions_or_ignore_a_surviving_premise(self):
         for changes, expected in [
@@ -214,6 +380,28 @@ class AgentPanelTests(TestCase):
             with self.subTest(changes=changes):
                 self.assertEqual(self.run_panel(self.context, self.coverage, dict(self.judge, **changes)), "withhold")
                 self.assertEqual(self.audit["reason"], expected)
+
+    def test_a_separate_condition_is_not_a_counterexample_to_its_necessity(self):
+        extra = dict(self.judge, surviving_scenario="only_with_added_condition",
+                     reason="Residents who separately obtain the pass can still enter.")
+        self.assertEqual(self.run_panel(self.context, self.coverage, extra), "approved")
+        self.assertEqual(self.run_panel(self.context, self.coverage, dict(extra, effect="refutes")), "withhold")
+        for case in ("same_premise", "uncertain"):
+            self.assertEqual(self.run_panel(self.context, self.coverage,
+                                            dict(extra, surviving_scenario=case)), "withhold")
+        self.coverage["C1"]["relation"] = "direct"
+        self.assertEqual(self.run_panel(self.context, self.coverage, extra), "withhold")
+        # A directly documented condition can still qualify the implied entitlement.
+        self.audit["impact"] = "qualification"
+        self.assertEqual(self.run_panel(self.context, self.coverage, extra), "approved")
+        self.audit["impact"] = "background"
+        self.assertEqual(self.run_panel(self.context, self.coverage, extra), "withhold")
+
+    def test_synthesis_requires_explicitly_grounded_source(self):
+        for kind, expected in (("firsthand", "approved"), ("attributed_report", "approved"),
+                               ("unresolved", "withhold")):
+            self.assertEqual(self.run_panel(self.context, self.coverage, dict(self.judge, source_kind=kind)),
+                             expected)
 
     def test_synthesis_needs_a_known_correction_and_reader_change(self):
         for change in ({"central_claim": "C9"}, {"reader_change": " "}):

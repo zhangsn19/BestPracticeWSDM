@@ -19,6 +19,13 @@ C = "https://example.org/original"
 
 
 class SourceRecordTests(TestCase):
+    def test_extracts_list_conditions_in_order_but_excludes_menus(self):
+        page = PageText()
+        page.feed("<body><nav><ul><li>Sign in</li></ul></nav>"
+                  "<main><p>Bring one of these:</p><ul><li>Current <b>passport</b></li>"
+                  "<li>Photo ID</li></ul></main><footer><li>News</li></footer></body>")
+        self.assertEqual(page.blocks, ["Bring one of these:", "Current passport", "Photo ID"])
+
     def test_selects_source_order_neighbors_and_excludes_navigation(self):
         page = PageText()
         page.feed(
