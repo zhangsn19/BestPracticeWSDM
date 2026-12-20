@@ -103,6 +103,12 @@ def evaluation_signal(score):
     return logistic(score / 2) if isfinite(score) else 0.0
 
 
+def comparison_fraction(model_score, early_growth):
+    """Reserve more comparison time for weaker drafts. Always allow a second contender."""
+    confidence = logistic(model_score) if isfinite(model_score) else 0.
+    return 1. - confidence * (.60 + .15 * _unit(early_growth))
+
+
 def draft_priority(model_score, source_count, opened_count, evidence_supported,
                    context_complete, citation_match):
     """Combine writer score and review signals for ordering; never bypass send checks."""

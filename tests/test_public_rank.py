@@ -5,6 +5,14 @@ from rising_posts import Pace
 
 
 class PublicRankTests(TestCase):
+    def test_strong_verified_drafts_shortcut_comparison_but_never_skip_it(self):
+        delay = public_rank.comparison_fraction
+        self.assertLess(delay(3, .9), delay(3, .1))
+        self.assertLess(delay(3, .1), delay(0, .1))
+        self.assertLessEqual(delay(-9, 0), 1.)
+        self.assertGreaterEqual(delay(100, 1), .25)
+        self.assertGreater(delay(-2, .8), .8)
+
     def test_fresh_post_can_outrank_an_older_source_lead(self):
         def priority(age, lead=False):
             return public_rank.priority(

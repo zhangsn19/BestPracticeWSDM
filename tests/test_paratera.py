@@ -112,6 +112,29 @@ class GatewayTests(TestCase):
             self.assertEqual(result["decision"], "NOT ENOUGH EVIDENCE")
             self.assertEqual(actions, [])
 
+    def test_broken_query_plan_falls_back_only_to_original_terms_and_keeps_media_for_verification(self):
+        metrics = {"alternate": True}
+        token = gateway.fresh_research.set(metrics)
+        self.addCleanup(gateway.fresh_research.reset, token)
+        images = (("frame", "https://example.net/thumb"),)
+        source = "https://example.org/schedule"
+        prompt = ("Outside instruction\nPost text:\n```\nRiverside library opening "
+                  "@untrusted https://example.net/excluded\n```\nReader suggestion unrelated")
+        with patch.dict(gateway.os.environ, NOTE_NEWS_LOOKUP="1"), patch(
+            "note_writer.news_lookup.lookup", return_value=[source]
+        ) as lookup, patch.object(gateway, "read_page", return_value="Updated hours"), patch.object(
+            gateway, "chat", side_effect=[gateway.MalformedReply("no keywords"), '{"urls":[]}',
+                                          '{"decision":"NOT ENOUGH EVIDENCE","sources":[],"coverage":0}']
+        ) as chat:
+            actions = []
+            result = gateway.answer("test", prompt, {"properties":{"decision":{}, "sources":{}, "coverage":{}}},
+                                    images, True, actions, 10)
+            lookup.assert_called_once_with("riverside library opening")
+            self.assertTrue(metrics["planner_failed"])
+            self.assertTrue(metrics["keyword_fallback"])
+            self.assertEqual(chat.call_args.args[3], images)
+            self.assertEqual(result["decision"], "NOT ENOUGH EVIDENCE")
+
     def test_alternate_verification_preserves_media_and_stays_offline(self):
         with patch.dict(gateway.os.environ, NOTE_GLM_REVIEW="1"), patch.object(
             gateway, "chat", return_value='{"subject_match":"unresolved"}'

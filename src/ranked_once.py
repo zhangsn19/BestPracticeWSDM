@@ -484,7 +484,12 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
                     record(args.log, event="ranked_check", post_id=pid, score=draft.score,
                            draft_hash=selection.digest(draft), passed=False)
             if ready and deadline is None:
-                deadline = min(stop, time.monotonic() + COMPARISON_SECONDS)
+                _, first, _ = max(ready, key=lambda item: item[0])
+                growth = public_rank.growth_signal(pace.get(first.note.post_id))
+                window = COMPARISON_SECONDS * public_rank.comparison_fraction(first.score, growth)
+                deadline = min(stop, time.monotonic() + window)
+                record(args.log, event="ranked_comparison", seconds=round(window, 2),
+                       pending=len(pending), ready=len(ready))
             if ready and (not pending or len(ready) >= min(4, budget + 1) or time.monotonic() >= deadline):
                 if not publish_ready(ready):
                     break
