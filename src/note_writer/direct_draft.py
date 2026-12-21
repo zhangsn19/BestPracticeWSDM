@@ -38,6 +38,8 @@ supporting every part of the proposed correction. Explain in reason how it chang
 Match person, event, date, jurisdiction, units, exclusions and procedural stage at posting time.
 Use same_context for a direct match. Use documented_link only when the passage explicitly links
 the incidents and parties. Never infer shared identity, motive, absence or private conduct.
+For differences in names, check whether both could describe the same item. A category, alias
+or program name alone cannot exclude a specific member or establish its exact name.
 Abstain for unlinked or unresolved events, accurate claims, unclear referents, opinions or questions
 without a factual premise, later updates, unsupported inferences and facts only asserted by others.
 In prose write one short neutral sentence in the author's language naming the subject and corrected

@@ -39,6 +39,27 @@ class PanelScopeRecoveryTests(TestCase):
         self.assertTrue(all(call.kwargs["search"] is False for call in ask.call_args_list))
         return decision
 
+    def test_category_does_not_contradict_a_specific_member(self):
+        post = "El tren utilizado es el Roble."
+        wording = "Se usó un tren de la serie Bosque, no el Roble."
+        excerpt = "The trip used a train in our Forest series."
+        self.assertEqual(self.review(post, wording, excerpt, alignment="compatible_labels"), "withhold")
+        self.assertEqual(self.audit["reason"], "panel_evidence")
+        self.assertIn("compatible_labels", self.prompts[1])
+        self.assertIn("same level", self.prompts[1])
+        self.assertEqual(self.review(post, wording, excerpt,
+                                     judge={"surviving_scenario": "same_premise"}), "withhold")
+        self.assertIn("both labels", self.prompts[2])
+        self.assertEqual(self.review(post, wording,
+                                     "Roble was replaced for this trip by a train from the Forest series."), "approved")
+
+    def test_distinct_roles_can_be_corrected_with_an_explicit_record(self):
+        self.assertEqual(self.review(
+            "Marsh ran the research fellowship.",
+            "The College ran the fellowship. Marsh funded it.",
+            "The College ran the fellowship. Marsh was solely a funder.",
+        ), "approved")
+
     def test_relative_estimate_cannot_supply_a_calendar_month(self):
         post = "The archive opened this year."
         note = "The archive opened in April 2023."

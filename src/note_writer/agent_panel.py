@@ -78,7 +78,7 @@ def evidence_schema(claims):
             "reference": {"type": "string", "enum": [*refs, "none"]},
             "source_span": STRING,
             "alignment": {"type": "string", "enum": [
-                "matched", "different_subject", "different_event", "wrong_stage", "unresolved",
+                "matched", "different_subject", "different_event", "wrong_stage", "compatible_labels", "unresolved",
             ]},
             "event_link": {"type": "string", "enum": [
                 "same_context", "documented_link", "unlinked", "unresolved",
@@ -148,6 +148,11 @@ EVIDENCE_TASK = (
     "only what the account said. For a claim about who appears in the media, require evidence identifying "
     "the person and, if disputed, linking them to or distinguishing them from the author. Without it "
     "use alignment=unresolved. Different account names alone cannot distinguish people. "
+    "For a naming correction, compare identifiers at the same level. If the draft contradicts "
+    "one label using a compatible family name, alias, umbrella program or membership description, "
+    "use alignment=compatible_labels. For an exclusion require source_span to establish that "
+    "the two labels cannot both apply here. Explicitly documented roles or replacements can "
+    "establish a correction. "
     "Listing items together does not prove each item meets a separate condition. For a Note's universal "
     "claim require an explicit finding covering the full set or complete item-by-item evidence. "
     "Use scope_mismatch for a generalization beyond the documented items. "
@@ -180,6 +185,8 @@ JUDGE_TASK = (
     "but cannot supply a missing one. Do not treat a quoted allegation as the author's own assertion. "
     "If two events share a participant, establish the identities and roles of the other people separately. "
     "Test the specific misleading implication addressed by the Note, including one item in a list. "
+    "Could both labels describe the same entity in different roles or at different levels? "
+    "If the correction requires exclusivity and that possibility remains, use same_premise. "
     "Even one counterexample can refute a universal claim. Could another date fit the estimate? "
     "Could an untested item fail the condition? Withhold if the mapped evidence allows an alternative "
     "that makes the Note false. "
