@@ -53,6 +53,8 @@ Add `--public-source-rediscovery` to the ranked command above with `NOTE_SCORE_R
 
 The planner generates up to two short keyword searches, including the language of the event where useful. Bing News and a regional Google News fallback provide article links. The reader checks up to six distinct pages and selects up to two to reopen. It ignores aliases of the recorded draft citations and known leads. At least one newly opened link must be cited. The same evidence, exact-text panel, language, quota and receipt checks still apply. Search results alone cannot qualify a Note.
 
+With `--public-web-recovery`, a post that returned zero readable pages in that extra news attempt can receive one general web query via DuckDuckGo HTML. The agent sends only short search terms. It opens up to four distinct sites and applies the same citation and review requirements. This pass keeps its own per-account attempt record, sends at most one search every three seconds and stops new web searches if the provider denies access. It can incur additional model calls. The ordinary feed, cooldown and session cap are unchanged.
+
 ### Standard public session without ranked mode
 
 Run only one writer for the account. Use the persistent database and publisher configuration from your deployment. The following command can publish real Notes and consume model credits. Use `--workers 16` for the largest initial screen.

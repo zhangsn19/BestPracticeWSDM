@@ -241,7 +241,7 @@ def retry_links(log, selected):
 
 
 def research(assess, post, log, policy, model, alternate, reader_posts=(), prior_urls=(), *,
-             helper_blocks=None, rediscover=False):
+             helper_blocks=None, rediscover=False, web_recovery=False):
     from note_writer.paratera import fresh_research
     metrics = {"alternate": True} if alternate else None
     token = fresh_research.set(metrics)
@@ -250,7 +250,9 @@ def research(assess, post, log, policy, model, alternate, reader_posts=(), prior
             from note_writer.rediscovery import discover
 
             metrics["rediscovery"] = True
-            urls = discover(post, prior_urls, model, metrics)
+            if web_recovery:
+                metrics["web_recovery"] = True
+            urls = discover(post, prior_urls, model, metrics, web=web_recovery)
             if not urls:
                 return Draft("NOT ENOUGH EVIDENCE")
             direct = writer_session.direct(post, log, urls, model, helper_blocks)
@@ -320,6 +322,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
         retries.update(recovery - unresolved)
     weights = {}
     extra = set()
+    web_pass = set()
     if scored_retry:
         db.execute("CREATE TABLE IF NOT EXISTS ranked_narrow_retry(post TEXT PRIMARY KEY, checked REAL)")
         # Cool down repeats instead of permanently removing a post on the second attempt.
@@ -332,9 +335,19 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
             db.execute("CREATE TABLE IF NOT EXISTS ranked_source_retry(post TEXT PRIMARY KEY, checked REAL)")
             used = {row[0] for row in db.execute("SELECT post FROM ranked_source_retry")}
             extra = (done & attempted & eligible(q.read_events(args.log))) - used - retries
+            if getattr(args, "public_web_recovery", False):
+                from note_writer import web_lookup
+
+                if web_lookup.available():
+                    db.execute("CREATE TABLE IF NOT EXISTS ranked_web_retry(post TEXT PRIMARY KEY, checked REAL)")
+                    searched = {row[0] for row in db.execute("SELECT post FROM ranked_web_retry")}
+                    unread = eligible(q.read_events(args.log), unread_only=True)
+                    web_pass = (done & attempted & used & unread) - searched - retries
+                    extra.update(web_pass)
             revisit.update(extra)
     supplied = set(helpers.sources) - helpers.used if helpers else set()
     extra.difference_update(supplied)
+    web_pass.intersection_update(extra)
     seen = (attempted - retries - revisit - supplied) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
     # Every unsubmitted, in-quota post remains rankable. Age, lead availability,
     # and missing context lower priority smoothly instead of deleting candidates.
@@ -380,7 +393,10 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
     ordering = sorted(priorities, key=lambda pid: (pid in supplied, priorities[pid]), reverse=True)
     fast = sorted(saved, key=lambda pid: (public_rank.evaluation_signal(saved[pid].score)
                                          + initial_scores[pid]), reverse=True)[:max(1, width // 2)]
-    selected = list(dict.fromkeys(fast + ordering))[:2 * width]
+    candidates = dict.fromkeys(fast + ordering)
+    # Keep the single rate-limited search queue within one worker wave.
+    web_wave = set([pid for pid in candidates if pid in web_pass][:width])
+    selected = [pid for pid in candidates if pid not in web_pass or pid in web_wave][:2 * width]
     if helpers:
         helpers.used.update(supplied.intersection(selected))
     saved = {k: saved[k] for k in selected if k in saved}
@@ -400,7 +416,10 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
         if extra:
             db.executemany("INSERT OR IGNORE INTO ranked_source_retry VALUES(?,?)",
                            [(pid, now) for pid in started if pid in extra])
-        elif revisit:
+            if web_pass:
+                db.executemany("INSERT OR IGNORE INTO ranked_web_retry VALUES(?,?)",
+                               [(pid, now) for pid in started if pid in web_pass])
+        elif revisit and not scored_retry:
             db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry_wide VALUES(?,?)",
                            [(pid, now) for pid in started if pid in revisit])
             db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry VALUES(?,?)",
@@ -411,6 +430,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
         db.executemany("INSERT OR IGNORE INTO ranked_once_attempt VALUES(?,?)", [(pid,now) for pid in started])
     record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget,
            rediscovery=len(extra.intersection(selected)),
+           web_recovery=len(web_pass.intersection(selected)),
            alternate=len(revisit.intersection(selected)), available_alternate=len(revisit.intersection(visible)))
     source_hosts = tuple(dict.fromkeys([*(args.public_scope_publisher or ()),
                                         *(getattr(args, "public_review_publisher", None) or ())]))
@@ -519,7 +539,8 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
                                   narrow if pid in revisit else policy, model, pid in revisit,
                                   reader_posts.get(pid, ()), previous.get(pid, ()),
                                   **({"helper_blocks": vetoed} if helpers else {}),
-                                  **({"rediscover": True} if pid in extra else {}))
+                                  **({"rediscover": True} if pid in extra else {}),
+                                  **({"web_recovery": True} if pid in web_pass else {}))
                 pending[job] = (pid, None)
                 scheduled[pid] = job
         # Compare drafts across both research waves. Do not let the wait for

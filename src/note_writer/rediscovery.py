@@ -111,8 +111,11 @@ def plan(item, model):
     return list(pairs.values())
 
 
-def discover(item, prior_urls, model, metrics):
+def discover(item, prior_urls, model, metrics, *, web=False):
     plans = plan(item, model)
+    if web:
+        # Only a single, sanitized local-language query goes to the web index.
+        plans = plans[:1]
     metrics["queries"] = len(plans)
     urls = []
     context_urls = [
@@ -125,6 +128,10 @@ def discover(item, prior_urls, model, metrics):
 
     def lookup(pair):
         try:
+            if web:
+                from note_writer import web_lookup
+
+                return web_lookup.lookup(pair[0])
             return recovery_lookup(pair[0], language=pair[1])
         except (ValueError, requests.RequestException, OSError):
             return []
@@ -171,15 +178,21 @@ def discover(item, prior_urls, model, metrics):
     return sorted(bodies, key=relevance, reverse=True)[:2]
 
 
-def eligible(events):
+def eligible(events, *, unread_only=False):
     """Revisit unresolved research, never a sent or explicitly ineligible post."""
     candidates, closed, ineligible = set(), set(), set()
+    unread = set()
     for row in events:
         pid, kind = row.get("post_id"), row.get("event")
         if not pid or row.get("mode", "public") != "public":
             continue
         if kind == "draft_attempt":
             candidates.add(pid)
+        elif unread_only and kind == "alternate_research" and row.get("rediscovery"):
+            if row.get("new_pages_opened") == 0 and not row.get("web_recovery"):
+                unread.add(pid)
+            else:
+                unread.discard(pid)
         elif (
             kind == "evaluation_error"
             and row.get("reason") == "IneligibleEvaluationError"
@@ -191,7 +204,7 @@ def eligible(events):
             kind == "submission_error" and row.get("reason") == "post_full"
         ):
             closed.add(pid)
-    return candidates - closed - ineligible
+    return (candidates & unread if unread_only else candidates) - closed - ineligible
 
 
 def known_urls(events, selected):

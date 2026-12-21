@@ -32,6 +32,81 @@ def example(pid, now):
 
 
 class DiscoveryTests(TestCase):
+    def test_web_attempt_requires_a_new_readable_body_and_reuses_verification(self):
+        official = "https://library.example/hours"
+        with (
+            patch.object(
+                rd, "plan", return_value=[("Hillside hours", "en"), ("hours", "en")]
+            ),
+            patch.object(rd, "recovery_lookup") as news,
+            patch(
+                "note_writer.web_lookup.lookup",
+                return_value=[
+                    "https://news.example/same",
+                    "https://news.example/unreadable",
+                    official,
+                ],
+            ) as web,
+            patch.object(
+                rd.paratera,
+                "read_page",
+                side_effect=lambda u, q: "Hillside hours" if u == official else None,
+            ),
+            patch.object(writer_session, "direct", return_value=None),
+            patch.object(ranked_once, "record") as log,
+        ):
+
+            def assess(*args, **kwargs):
+                self.assertEqual(kwargs["prior_urls"], (official,))
+                return Draft(
+                    "positive",
+                    SimpleNamespace(note_text="Evidence https://news.example/same"),
+                    0.7,
+                )
+
+            result = ranked_once.research(
+                assess,
+                self.item,
+                Path("unused"),
+                "policy",
+                "model",
+                True,
+                rediscover=True,
+                web_recovery=True,
+                helper_blocks=set(),
+            )
+            self.assertIsNone(result.note)
+            news.assert_not_called()
+            web.assert_called_once_with("Hillside hours")
+            self.assertTrue(log.call_args.kwargs["web_recovery"])
+            self.assertEqual(log.call_args.kwargs["new_pages_opened"], 1)
+
+    def test_only_explicit_news_misses_allow_a_web_attempt(self):
+        events = [{"event": "draft_attempt", "post_id": n} for n in "1234567"]
+        for n, count in zip("12345", (0, 1, 0, 0, 0)):
+            events.append(
+                {
+                    "event": "alternate_research",
+                    "rediscovery": True,
+                    "post_id": n,
+                    "new_pages_opened": count,
+                }
+            )
+        events.extend(
+            [
+                {"event": "submitted", "post_id": "3"},
+                {"event": "submission_error", "reason": "post_full", "post_id": "4"},
+                {
+                    "event": "evaluation_error",
+                    "reason": "IneligibleEvaluationError",
+                    "post_id": "5",
+                },
+                {"event": "alternate_research", "post_id": "6", "new_pages_opened": 0},
+                {"event": "alternate_research", "rediscovery": True, "post_id": "7"},
+            ]
+        )
+        self.assertEqual(rd.eligible(events, unread_only=True), {"1"})
+
     def test_fresh_draft_reaches_normal_scoring_with_a_negative_score(self):
         source = "https://news.example/revised-timetable"
         draft = Draft(
@@ -272,12 +347,38 @@ class DiscoveryTests(TestCase):
                 all(call.kwargs.get("rediscover") for call in worker.call_args_list)
             )
             self.assertEqual(attempt(), 0)
+            for pid, count in (("11", 0), ("15", 2)):
+                compete.record(
+                    log,
+                    event="alternate_research",
+                    post_id=pid,
+                    rediscovery=True,
+                    new_pages_opened=count,
+                )
+            self.assertEqual(attempt(), 0)
+            args.public_web_recovery = True
+            with patch("note_writer.web_lookup.available", return_value=False):
+                self.assertEqual(attempt(), 0)
+            with patch("note_writer.web_lookup.available", return_value=True):
+                self.assertEqual(attempt(), 1)
+                self.assertTrue(worker.call_args.kwargs["web_recovery"])
+                self.assertEqual(worker.call_args.args[1].post.post_id, "11")
+                self.assertEqual(attempt(), 0)
             self.assertEqual(
                 db.execute("SELECT max(checked) FROM ranked_narrow_retry").fetchone()[
                     0
                 ],
                 now - 600,
             )
+            # The first ordinary retry after the cooldown must not require
+            # tables belonging to the separate, disabled wide-retry mode.
+            db.execute(
+                "UPDATE ranked_narrow_retry SET checked=? WHERE post='11'",
+                (now - 22000,),
+            )
+            self.assertEqual(attempt(), 1)
+            self.assertFalse(worker.call_args.kwargs.get("rediscover", False))
+            self.assertFalse(worker.call_args.kwargs.get("web_recovery", False))
         events = [json.loads(line) for line in log.read_text().splitlines()]
         self.assertEqual(
             next(r for r in events if r["event"] == "public_quota_batch")[
