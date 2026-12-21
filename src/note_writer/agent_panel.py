@@ -100,7 +100,7 @@ CONTEXT_TASK = (
     "Separate subjective rankings from the factual events they presuppose. An opinion about "
     "an occurrence can assert that the occurrence took place. Check that premise in context. "
     "Classify the disputed assertion itself as event for an occurrence or change of state, "
-    "standing_rule for general conditions or schedules, other otherwise. "
+    "standing_rule for general conditions or schedules including upcoming opening times, other otherwise. "
     "Read only the author's own text. Return up to three distinct checkable assertions in author_spans. "
     "Copy each complete assertion verbatim as a continuous span in its original language, without URLs. "
     "A caption naming an event, person or place may make a factual assertion. Reactions, insults and "
@@ -112,7 +112,10 @@ CONTEXT_TASK = (
     "strongest fair reading of what the author personally asserts. Read for meaning without external "
     "search. An independent evidence reviewer checks the facts. Use checkable_premise for a clear, "
     "material assertion whose truth needs external evidence. Specify the actual disputed predicate "
-    "in author_meaning. Use unresolved if you cannot determine what the post means or crucial context "
+    "in author_meaning. A short caption identifying an object, participant or role can be a "
+    "checkable_premise. Lack of external verification alone does not make the meaning ambiguous. "
+    "Reserve accurate_in_context for issues resolved by the post itself. Use unresolved if you "
+    "cannot determine what the post means or crucial context "
     "is missing. Consider the exact posting time, especially scores during a live event versus "
     "season records or final results. Do not attribute a quoted claim to someone questioning it. "
     "Identify irony, opinion, genuine questions and personal observations. Use potentially_misleading "
@@ -126,6 +129,9 @@ EVIDENCE_TASK = (
     "specific occurrence, dated_observation for a time-anchored observation, standing_rule for standing "
     "requirements or schedules, other otherwise. A standing requirement with no disputed change "
     "can establish an ordinary rule without a date. An open interval is never a dated observation. "
+    "An explicit account of the same occurrence at the asserted precision is an event_record "
+    "with timing=established. A stated weekday suffices if the event is independently identified. "
+    "If multiple occurrences fit, a recurring schedule or a publication date cannot establish which one. "
     "Copy the complete corresponding clause verbatim from the Note into note_span, without URLs. "
     "Independently classify each clause against the original. A supported fact may be background. "
     "Use direct for a fact answering the disputed predicate, qualification for a material limit, "
@@ -298,7 +304,26 @@ def _collapsed_count(phrase, passage):
     return False
 
 
-def _supported(claim, report, prose):
+def _unmapped_label(author, wording, passage):
+    """Do not rule out an author's named item solely by quoting a broader label."""
+    text = display_key(wording)
+    family = re.search(r"(?i)\b(?:famil(?:y|ia)|series?|gama|range|program(?:me|a)?|"
+                       r"categor(?:y|ía)|collection|colección|brand|marca)\b", text)
+    for contrast in re.finditer(r'(?i)(?:[,;:—]\s*(?:not|no|pas|nicht)|\b(?:rather than|instead of|'
+                                r'en vez de|en lugar de))\s+', text):
+        tail = text[contrast.end():]
+        # Quoted identifiers or capitalized member names in an explicit family comparison.
+        hit = re.match(r"""(?:[^\W\d_][\w-]*\s+){0,4}?["'«“「『]([^"'»”」』\n]{2,64})["'»”」』]""", tail)
+        if not hit and family:
+            hit = re.match(r"(?:[a-záéíóúñü]+\s+){0,4}([A-ZÀ-Þ][\w-]+)", tail)
+        if hit:
+            label = r"(?<!\w)" + re.escape(hit[1].casefold()) + r"(?!\w)"
+            if re.search(label, display_key(author).casefold()) and not re.search(label, passage.casefold()):
+                return True
+    return False
+
+
+def _supported(claim, report, prose, author):
     if report["finding"] != "supported":
         return False
     if (report["event_link"] not in ("same_context", "documented_link")
@@ -310,7 +335,7 @@ def _supported(claim, report, prose):
     span = excerpt_key(report["source_span"])
     if not contains_excerpt(excerpt_key(source["excerpt"]), span):
         return False
-    if _collapsed_count(claim["wording"], span):
+    if _collapsed_count(claim["wording"], span) or _unmapped_label(author, report["note_span"], span):
         return False
     # Match the selected event, not a different row, a URL or a publication header.
     number = r"(?<!\d)[+−-]?\d+(?:[.,]\d+)*(?:\s*[%％‰])?"
@@ -419,7 +444,8 @@ def review(post, note, audit, *, model=None, parallel=False, timeout=REVIEW_TIME
                     if not spans or not all(author_contains(post.post.text, s) for s in spans):
                         return finish("withhold", "panel_author_span")
                 else:
-                    gaps = [key for key, check in report.items() if not _supported(claims[key], check, prose)]
+                    gaps = [key for key, check in report.items()
+                            if not _supported(claims[key], check, prose, post.post.text)]
                     if gaps:
                         panel["failed_claims"] = gaps
                         return finish("withhold", "panel_evidence")

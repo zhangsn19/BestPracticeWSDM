@@ -60,6 +60,7 @@ class PanelRecoveryTests(TestCase):
             ([{"verdict": "no_factual_assertion"}], "panel_context"),
             ([self.context, {"C1": {"finding": "scope_mismatch"}}], "panel_evidence"),
             ([self.context, {"C1": {"finding": "supported", "event_link": "unlinked"}}], "panel_evidence"),
+            ([self.context, {"C1": {"alignment": "compatible_labels"}}], "panel_evidence"),
             ([self.context, coverage, {"verdict": "withhold"}], "panel_judge"),
         ]:
             with self.subTest(replies=replies):

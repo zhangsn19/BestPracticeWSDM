@@ -325,7 +325,8 @@ def _panel_reply_complete(role, shape, result):
             if isinstance(report, dict) and (
                 report.get("finding") in ("scope_mismatch", "unsupported", "unresolved")
                 or report.get("event_link") in ("unlinked", "unresolved")
-                or report.get("alignment") in ("different_subject", "different_event", "wrong_stage", "unresolved")
+                or report.get("alignment") in ("different_subject", "different_event", "wrong_stage",
+                                              "compatible_labels", "unresolved")
                 or report.get("date_basis") in ("publication_only", "mismatch", "unresolved")
                 or report.get("figures") in ("mismatch", "unresolved")
             ):

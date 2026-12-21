@@ -7,7 +7,7 @@ from note_writer import agent_panel as panel
 
 
 class PanelScopeRecoveryTests(TestCase):
-    def review(self, assertion, wording, excerpt, *, judge=None, **evidence):
+    def review(self, assertion, wording, excerpt, *, judge=None, target_kind="other", **evidence):
         post = PostWithContext(post=Post(post_id="1", author_id="A", text=assertion, media=[],
                                          created_at="2026-04-20T12:00:00Z"))
         url = "https://archive.example/record"
@@ -19,7 +19,7 @@ class PanelScopeRecoveryTests(TestCase):
             "central_claim": wording, "primary_source": url,
         }}
         context = {
-            "author_spans": [assertion], "author_meaning": assertion, "target_kind": "other",
+            "author_spans": [assertion], "author_meaning": assertion, "target_kind": target_kind,
             "verdict": "checkable_premise", "reason": "Check the author's claim.",
         }
         check = {
@@ -47,11 +47,40 @@ class PanelScopeRecoveryTests(TestCase):
         self.assertEqual(self.audit["reason"], "panel_evidence")
         self.assertIn("compatible_labels", self.prompts[1])
         self.assertIn("same level", self.prompts[1])
-        self.assertEqual(self.review(post, wording, excerpt,
+        self.assertEqual(self.review(post, wording, "The fleet includes Roble. We used a Forest series train.",
                                      judge={"surviving_scenario": "same_premise"}), "withhold")
         self.assertIn("both labels", self.prompts[2])
         self.assertEqual(self.review(post, wording,
                                      "Roble was replaced for this trip by a train from the Forest series."), "approved")
+
+    def test_approval_cannot_exclude_a_named_member_absent_from_the_source(self):
+        # Simulate agreement on an unjustified exclusion in two languages.
+        for post, note, text in [
+            ("El barco utilizado fue el Alba.", "Se usó un barco de la serie Azul, no el Alba.",
+             "El barco utilizado fue de la serie Azul."),
+            ("They deployed Cedar-X.", "The lab reports a family trial, not a trial of “Cedar-X”.",
+             "The lab tested a member of our family of devices."),
+            ("Lanzaron el dispositivo Rayo.", "Lo llaman «Norte», no un dispositivo «Rayo».",
+             "Se presentó una unidad de la gama Norte."),
+        ]:
+            with self.subTest(post=post):
+                self.assertEqual(self.review(post, note, text, alignment="matched"), "withhold")
+                self.assertEqual(self.audit["reason"], "panel_evidence")
+        self.assertEqual(self.review("They deployed Cedar-X.", "The trial used Elm, not Cedar-X.",
+                                     "Elm was used instead of Cedar-X."), "approved")
+
+    def test_occurrence_precision_cannot_be_supplied_by_a_recurring_rule(self):
+        post = "The festival ended on Monday."
+        note = "The festival ended on Tuesday."
+        self.assertEqual(self.review(post, note, "The festival ended on Tuesday.",
+                                     target_kind="event", record_kind="event_record",
+                                     date_basis="event"), "approved")
+        self.assertIn("short caption", self.prompts[0])
+        self.assertIn("same occurrence", self.prompts[1])
+        self.assertEqual(self.review(post, note, "The festival usually ends on Tuesday.",
+                                     target_kind="event", record_kind="standing_rule",
+                                     timing="time_independent"), "withhold")
+        self.assertEqual(self.audit["reason"], "panel_time_gap")
 
     def test_distinct_roles_can_be_corrected_with_an_explicit_record(self):
         self.assertEqual(self.review(
