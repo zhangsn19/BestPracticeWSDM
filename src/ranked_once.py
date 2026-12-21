@@ -240,11 +240,30 @@ def retry_links(log, selected):
     return links
 
 
-def research(assess, post, log, policy, model, alternate, reader_posts=(), prior_urls=(), *, helper_blocks=None):
+def research(assess, post, log, policy, model, alternate, reader_posts=(), prior_urls=(), *,
+             helper_blocks=None, rediscover=False):
     from note_writer.paratera import fresh_research
     metrics = {"alternate": True} if alternate else None
     token = fresh_research.set(metrics)
     try:
+        if rediscover:
+            from note_writer.rediscovery import discover
+
+            metrics["rediscovery"] = True
+            urls = discover(post, prior_urls, model, metrics)
+            if not urls:
+                return Draft("NOT ENOUGH EVIDENCE")
+            direct = writer_session.direct(post, log, urls, model, helper_blocks)
+            if direct:
+                return direct
+            # Full research may find additional context, but it cannot substitute the old
+            # draft or its sources for a newly opened article in this extra attempt.
+            result = assess(post, log, policy, mode="public", trace_stage="new_source_research",
+                            research_model=model, verification_model=model, prior_urls=tuple(urls))
+            if result.note and not set(urls).intersection(citation_links(result.note.note_text)):
+                metrics["no_new_citation"] = True
+                return Draft("NOT ENOUGH EVIDENCE")
+            return result
         if helper_blocks is not None:
             leads, _ = request_leads(post)
             urls = tuple(dict.fromkeys([*prior_urls, *leads]))[:2]
@@ -300,13 +319,22 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
         revisit.update(recovery & unresolved)
         retries.update(recovery - unresolved)
     weights = {}
+    extra = set()
     if scored_retry:
         db.execute("CREATE TABLE IF NOT EXISTS ranked_narrow_retry(post TEXT PRIMARY KEY, checked REAL)")
         # Cool down repeats instead of permanently removing a post on the second attempt.
         done = {row[0] for row in db.execute("SELECT post FROM ranked_narrow_retry WHERE checked>?", (now-21600,))}
         weights = retry_weights(args.log)
         revisit = {pid for pid in attempted - done - retries if weights.get(pid, .6) > 0}
+        if helpers and getattr(args, "public_source_rediscovery", False):
+            from note_writer.rediscovery import eligible
+
+            db.execute("CREATE TABLE IF NOT EXISTS ranked_source_retry(post TEXT PRIMARY KEY, checked REAL)")
+            used = {row[0] for row in db.execute("SELECT post FROM ranked_source_retry")}
+            extra = (done & attempted & eligible(q.read_events(args.log))) - used - retries
+            revisit.update(extra)
     supplied = set(helpers.sources) - helpers.used if helpers else set()
+    extra.difference_update(supplied)
     seen = (attempted - retries - revisit - supplied) | {row[0] for row in db.execute("SELECT post FROM submissions WHERE mode='public'")}
     # Every unsubmitted, in-quota post remains rankable. Age, lead availability,
     # and missing context lower priority smoothly instead of deleting candidates.
@@ -341,7 +369,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
     # Keep two waves in flight. Technical retries compete with fresh discoveries
     # instead of monopolising the whole research pool. One draft per post.
     vetoed = material_vetoes(args.log)
-    reusable = {pid for pid in visible if pid not in attempted or pid in recover or pid in reserves} - supplied
+    reusable = {pid for pid in visible if pid not in attempted or pid in recover or pid in reserves} - supplied - extra
     saved = {}
     for draft in previews(args.log, reusable):
         pid = draft.note.post_id
@@ -368,7 +396,10 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
                            [(pid, now) for pid in started if pid in recovery])
         if scored_retry:
             db.executemany("INSERT OR REPLACE INTO ranked_narrow_retry VALUES(?,?)",
-                           [(pid, now) for pid in started if pid in revisit or pid in retries])
+                           [(pid, now) for pid in started if pid not in extra and (pid in revisit or pid in retries)])
+        if extra:
+            db.executemany("INSERT OR IGNORE INTO ranked_source_retry VALUES(?,?)",
+                           [(pid, now) for pid in started if pid in extra])
         elif revisit:
             db.executemany("INSERT OR IGNORE INTO ranked_evidence_retry_wide VALUES(?,?)",
                            [(pid, now) for pid in started if pid in revisit])
@@ -379,6 +410,7 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
                            [(pid, now) for pid in started if pid in retries])
         db.executemany("INSERT OR IGNORE INTO ranked_once_attempt VALUES(?,?)", [(pid,now) for pid in started])
     record(args.log, event="public_quota_batch", selected=len(selected), saved=len(saved), remaining=budget,
+           rediscovery=len(extra.intersection(selected)),
            alternate=len(revisit.intersection(selected)), available_alternate=len(revisit.intersection(visible)))
     source_hosts = tuple(dict.fromkeys([*(args.public_scope_publisher or ()),
                                         *(getattr(args, "public_review_publisher", None) or ())]))
@@ -469,18 +501,25 @@ def run(db, args, posts, assess, remember, flush, end, serving, budget, horizon,
             review(draft)
         if fresh:
             reader_posts = {}
-            previous = retry_links(args.log, revisit.intersection(fresh))
+            previous = retry_links(args.log, revisit.intersection(fresh) - extra)
+            if extra.intersection(fresh):
+                from note_writer.rediscovery import known_urls
+
+                history = args.log.with_name("draft-previews.jsonl")
+                previous.update(known_urls(q.read_events(history) if history.is_file() else (),
+                                           extra.intersection(fresh)))
             if helpers:
                 previous.update({pid: helpers.sources[pid] for pid in supplied.intersection(fresh)})
             if os.getenv("NOTE_SOURCE_FIRST") == "1":
                 stats = {}
-                reader_posts = reader_post_batch([visible[pid] for pid in fresh], stats)
+                reader_posts = reader_post_batch([visible[pid] for pid in fresh if pid not in extra], stats)
                 record(args.log, event="reader_post_lookup", candidates=len(reader_posts), **stats)
             for pid in fresh:
                 job = pool.submit(research, assess, visible[pid], args.log,
                                   narrow if pid in revisit else policy, model, pid in revisit,
                                   reader_posts.get(pid, ()), previous.get(pid, ()),
-                                  **({"helper_blocks": vetoed} if helpers else {}))
+                                  **({"helper_blocks": vetoed} if helpers else {}),
+                                  **({"rediscover": True} if pid in extra else {}))
                 pending[job] = (pid, None)
                 scheduled[pid] = job
         # Compare drafts across both research waves. Do not let the wait for

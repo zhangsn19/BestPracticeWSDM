@@ -47,6 +47,12 @@ On Paratera the helper uses GLM-5.1 for direct drafts and text reviews, with Qwe
 
 Contest sessions use the default feed. Keep both personal options disabled under the [contest rules](https://wsdmcup2027.github.io/). For a separate non-contest deployment, `--personal-feed-language` accepts `all` or a two-letter code and refreshes originals through the same feed. Only that mode accepts `--personal-sources PATH`, a private JSON object mapping eligible post IDs to lists of HTTPS source leads. Every lead still requires verification. Use separate credentials and storage for separate accounts.
 
+### Additional source discovery during cooldown
+
+Add `--public-source-rediscovery` to the ranked command above with `NOTE_SCORE_RETRY=1`. This optional mode gives an unresolved post one extra research attempt in the same account database while its ordinary retry is cooling down. It preserves the original cooldown, respects X eligibility and existing submissions, and excludes cached drafts from this pass. It can incur extra model and search requests.
+
+The planner generates up to two short keyword searches, including the language of the event where useful. Bing News and a regional Google News fallback provide article links. The reader checks up to six distinct pages and selects up to two to reopen. It ignores aliases of the recorded draft citations and known leads. At least one newly opened link must be cited. The same evidence, exact-text panel, language, quota and receipt checks still apply. Search results alone cannot qualify a Note.
+
 ### Standard public session without ranked mode
 
 Run only one writer for the account. Use the persistent database and publisher configuration from your deployment. The following command can publish real Notes and consume model credits. Use `--workers 16` for the largest initial screen.

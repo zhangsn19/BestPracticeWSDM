@@ -2849,6 +2849,8 @@ if __name__ == "__main__":
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--writer-helpers", action="store_true",
                         help="Require a fresh ranked approval, language checks and a matching X receipt per send.")
+    parser.add_argument("--public-source-rediscovery", action="store_true",
+                        help="One independent news search per unresolved post during research cooldown.")
     parser.add_argument("--personal-feed-language", help="Non-contest accounts only. Use all or a two-letter code.")
     parser.add_argument("--personal-sources", type=Path, help="Personal feed only. Optional JSON of source leads.")
     os.umask(0o077)
@@ -2874,6 +2876,9 @@ if __name__ == "__main__":
         parser.error("--personal-sources requires --personal-feed-language")
     if args.personal_feed_language is not None and not args.writer_helpers:
         parser.error("--personal-feed-language requires --writer-helpers")
+    if args.public_source_rediscovery and (not args.writer_helpers or not args.public_multi_agent
+                                          or os.getenv("NOTE_SCORE_RETRY", "1") != "1"):
+        parser.error("--public-source-rediscovery requires --writer-helpers, --public-multi-agent and NOTE_SCORE_RETRY=1")
     if args.writer_helpers:
         if not args.public_expand_review:
             parser.error("--writer-helpers requires --public-expand-review")

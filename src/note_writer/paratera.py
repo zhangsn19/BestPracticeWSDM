@@ -5,6 +5,7 @@ import json
 import os
 import re
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from functools import lru_cache
@@ -23,6 +24,8 @@ fresh_research = ContextVar("fresh_research", default=None)
 BASE = "https://llmapi.paratera.com/v1"
 SEARCH = "Qwen3.6-Plus"
 WRITER = "MiniMax-M3"
+PAGE_LIMIT = 1024 * 1024
+PAGE_READ_TIMEOUT = 6
 URL = re.compile(r'''https?://[^\s<>"'\\]+''')
 
 
@@ -40,13 +43,45 @@ def _public_ip(host):
     return None
 
 
+def _page_body(res):
+    encoding = res.headers.get("Content-Encoding", "identity").strip().lower()
+    if encoding == "identity":
+        return res.read(PAGE_LIMIT, decode_content=False)
+    if encoding not in ("gzip", "deflate"):
+        return None
+
+    # Limit wire bytes independently of decoded bytes. read1 lets us check the
+    # elapsed time even when small chunks keep resetting the socket timeout.
+    wire = bytearray()
+    deadline = time.monotonic() + PAGE_READ_TIMEOUT
+    while len(wire) <= PAGE_LIMIT:
+        chunk = res.read1(min(65536, PAGE_LIMIT + 1 - len(wire)), decode_content=False)
+        if time.monotonic() > deadline:
+            return None
+        if not chunk:
+            break
+        wire.extend(chunk)
+    if len(wire) > PAGE_LIMIT:
+        return None
+
+    # Accept exactly one complete gzip or zlib-wrapped HTTP deflate stream.
+    decoder = zlib.decompressobj(zlib.MAX_WBITS + (16 if encoding == "gzip" else 0))
+    raw = decoder.decompress(wire, PAGE_LIMIT + 1)
+    if len(raw) > PAGE_LIMIT or not decoder.eof or decoder.unused_data:
+        return None
+    return raw
+
+
 def read_page(url, question, *, index=False):
     current = url
     try:
+        base_host = (urlsplit(url).hostname or "").removeprefix("www.")
         for _ in range(3):
             dest = urlsplit(current)
             host = dest.hostname
             if not host or dest.scheme != "https" or dest.netloc.lower() != host or len(current) > 2048:
+                return None
+            if host.removeprefix("www.") != base_host:
                 return None
             ip = _public_ip(host)
             if not ip:
@@ -56,19 +91,21 @@ def read_page(url, question, *, index=False):
                 path = requests.utils.requote_uri((dest.path or "/") + ("?" + dest.query if dest.query else ""))
                 if path.startswith("//"):
                     return None
-                with conn.request("GET", path, headers={"Host": host, "User-Agent": "WSDM-NoteWriter-Research/1.0",
-                                  "Accept-Encoding": "identity"}, redirect=False, retries=False,
-                                  timeout=urllib3.Timeout(connect=4, read=6), preload_content=False) as res:
+                headers = {
+                    "Host": host,
+                    "User-Agent": "WSDM-NoteWriter-Research/1.0",
+                    "Accept-Encoding": "identity, gzip;q=0.9, deflate;q=0.9",
+                }
+                with conn.request("GET", path, headers=headers, redirect=False, retries=False,
+                                  timeout=urllib3.Timeout(connect=4, read=PAGE_READ_TIMEOUT), preload_content=False) as res:
                     if res.status in (301, 302, 303, 307, 308):
                         current = urljoin(current, res.headers["Location"])
-                        if urlsplit(current).hostname != host:
-                            return None
                         continue
                     if res.status != 200 or "html" not in res.headers.get("Content-Type", "").lower():
                         return None
-                    if res.headers.get("Content-Encoding", "identity").lower() != "identity":
+                    raw = _page_body(res)
+                    if raw is None:
                         return None
-                    raw = res.read(1024 * 1024)
             if index:
                 return raw.decode("utf-8", errors="replace")
             parser = PageText()
@@ -83,7 +120,7 @@ def read_page(url, question, *, index=False):
             if len(text) < 100:
                 return None
             return text[:8000] + ("\n" + "\n".join(nearby) if len(text) > 8000 else "")
-    except (ValueError, KeyError, TypeError, OSError, urllib3.exceptions.HTTPError):
+    except (ValueError, KeyError, TypeError, OSError, urllib3.exceptions.HTTPError, zlib.error):
         return None
     return None
 
